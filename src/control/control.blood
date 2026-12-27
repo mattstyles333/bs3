@@ -20,6 +20,17 @@ pub enum Flaw {
     SameVoter
 }
 
+/// How long a machine may be silent before it counts as down, and then as gone.
+@derive(Copy, Eq, Show)
+pub struct Timing {
+    pub silent_us: u64
+    pub gone_us: u64
+}
+
+pub fn Timing.lan() -> Timing { Timing { silent_us: SILENT, gone_us: GONE } }
+/// For machines in different places, far apart.
+pub fn Timing.wan() -> Timing { Timing { silent_us: 30 * SECOND, gone_us: 1800 * SECOND } }
+
 priv struct Seen { at: u64, have: u64, disks: Vec<(u32, base.DiskStat)>, disks_at: Map<u32, u64> }
 priv struct Relay { id: u64, to: base.Addr, to_id: u64, until: u64 }
 priv struct Answer { to: base.Addr, id: u64, msg: base.Msg }
@@ -38,6 +49,7 @@ pub struct Control {
     pub release: str
     pub per_disk: u64
     pub flaw: Flaw
+    pub timing: Timing
     now: base.Now
 
     /// Cluster state from the log, up to entry `at`. Behind, or empty, on a machine that doesn't vote.
@@ -114,7 +126,7 @@ priv struct Look { short: bool, stuck: u64, usable: u64, could: Option<u32>, pro
 
 pub fn Control.new(me: base.Addr, move state: base.Cluster, seed: u64) -> Control {
     Control {
-        me, seed, key: [], lanes: 1, level: LEVEL, release: "", per_disk: place.PER_DISK, flaw: .None, now: base.Now { mono: 0, wall: 0 },
+        me, seed, key: [], lanes: 1, level: LEVEL, release: "", per_disk: place.PER_DISK, flaw: .None, timing: Timing.lan(), now: base.Now { mono: 0, wall: 0 },
         log: base.Cluster.empty(), at: NIL, state: move state, load: .None, ahead: .None, fresh: false, seal: restore.Seal.new(), sworn: [], saving: [], safe: [], vows: 0, vow_out: 0, vow_kept: 0, anew: false, unlogged: .None, mine: .None, told: false, say: [], stop: false,
         beat: 0, step_due: 0, beats: 0, stats: Map.new(), broken: [], failed: .None, stopped: .None, began: 0, offers: [], wish: .None, joined: .None, relays: [], seq: seed >> 1,
         term: .None, led_at: 0, open: 0, queue: [], answers: [], asked: [], guests: [], welcome: [], releases: Map.new(), seen: Map.new(), outs: [], settled: [], settled_ver: 0,
@@ -122,6 +134,8 @@ pub fn Control.new(me: base.Addr, move state: base.Cluster, seed: u64) -> Contro
         founding: [], expect: [],
     }
 }
+
+pub fn Control.set_timing(mut c: Control, t: Timing) { c.timing = t }
 
 pub fn Control.resume(me: base.Addr, move state: base.Cluster, at: base.LogPos, seed: u64) -> Control {
     let a = Control.new(me, state.clone(), seed)

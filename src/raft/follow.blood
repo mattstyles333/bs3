@@ -38,7 +38,7 @@ priv fn gone(r: Raft) -> bool { r.now.mono < r.gone_until }
 /// To say that it has nothing at all makes the leader send its checkpoint. All else goes on as usual meanwhile.
 priv fn ask_newer(mut r: Raft, to: base.Voter, mut out: base.Out) {
     if !gone(r) || (r.gone_term == r.hard.term && r.now.mono < r.gone_ask) { return }
-    r.gone_ask = r.now.mono + PATIENCE
+    r.gone_ask = r.now.mono + r.timing.patience_us
     r.gone_term = r.hard.term
     refuse(mut r, to, 0, mut out)
 }

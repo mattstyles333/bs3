@@ -6,6 +6,27 @@ const GONE_FOR: u64 = 10_000_000
 const APPEND_MAX: u64 = 1_048_576
 const WINDOW: u64 = 8_388_608
 
+/// How fast a voter expects its peers to be. Every voter of a cluster should use the same.
+@derive(Copy, Eq, Show)
+pub struct Timing {
+    /// Between two heartbeats of the leader.
+    pub beat_us: u64
+    /// Silence before an election starts, up to twice as long by chance. A leader without a majority this long steps down.
+    pub patience_us: u64
+    /// How long a lost checkpoint keeps this voter from leading.
+    pub gone_for_us: u64
+    /// Bytes of entries in one append.
+    pub append_max: u64
+    /// Bytes of entries that may be on the way to one peer.
+    pub window: u64
+}
+
+pub fn Timing.lan() -> Timing { Timing { beat_us: BEAT, patience_us: PATIENCE, gone_for_us: GONE_FOR, append_max: APPEND_MAX, window: WINDOW } }
+/// For voters in different places, far apart.
+pub fn Timing.wan() -> Timing { Timing { beat_us: 500_000, patience_us: 5_000_000, gone_for_us: 30_000_000, append_max: 2_097_152, window: 33_554_432 } }
+/// An election must not start before several heartbeats were missed.
+pub fn Timing.valid(t: Timing) -> bool { t.beat_us > 0 && t.beat_us <= t.patience_us / 4 }
+
 @derive(Copy, Eq, Show)
 pub enum Part { Follower, Asking, Candidate, Leader }
 
@@ -50,6 +71,7 @@ pub struct Raft {
     pub me: base.Voter
     seed: u64
     pub flaw: Flaw
+    pub timing: Timing
     pub batch: u64
     piece: u64
     started: bool
@@ -116,7 +138,7 @@ pub fn Raft.new(me: base.Voter, move found: base.Found, state: base.Cluster, see
     let last = log.last()
     let alone = found.start.index == 0 && !found.doubt && state.voters.len() == 1 && state.voters[0].id == me.id
     Raft {
-        me, seed, flaw: .None, batch: APPEND_MAX, piece: PIECE_MAX, started: false, broken: false, now: base.Now { mono: 0, wall: 0 }, seq: 0, going: false, stats_due: 0,
+        me, seed, flaw: .None, timing: Timing.lan(), batch: APPEND_MAX, piece: PIECE_MAX, started: false, broken: false, now: base.Now { mono: 0, wall: 0 }, seq: 0, going: false, stats_due: 0,
         log, checkpoint: found.checkpoint, first_voters: if alone { .Some([me]) } else { .None },
         hard: found.hard, commit: found.start.index, agreed: found.start.index, wrote: last.index, durable: last.index,
         doubt: found.doubt, noted: found.noted, saves: [], hard_done: found.hard, doubt_done: found.doubt, gates: [], trim: .None, gone_until: 0, gone_ask: 0, gone_term: 0,
@@ -124,6 +146,14 @@ pub fn Raft.new(me: base.Voter, move found: base.Found, state: base.Cluster, see
         peers: [], own: 0, led: false, beat_due: 0, waits: [], read_round: 0, target: .None, handing: false,
         generation: state.generation, store: found.checkpoint.is_some() || !state.groups.is_empty(), ships: [], ship_next: found.start, shipped: 0,
     }
+}
+
+/// Best before the first mail. Later, the deadlines that already run stay as they are.
+pub fn Raft.set_timing(mut r: Raft, t: Timing)
+    requires t.valid()
+{
+    r.timing = t
+    r.batch = t.append_max
 }
 
 /// The disks of a voter in a cluster that begins with several voters at once. Real clusters begin with one, and
@@ -211,12 +241,12 @@ priv fn on_broken(mut r: Raft, mut out: base.Out) {
     std.hash.mix64(r.seed) % span
 }
 
-priv fn rest(mut r: Raft) { r.deadline = r.now.mono + PATIENCE + roll(mut r, PATIENCE) }
+priv fn rest(mut r: Raft) { r.deadline = r.now.mono + r.timing.patience_us + roll(mut r, r.timing.patience_us) }
 
 priv fn commit_to(mut r: Raft, to: u64, mut out: base.Out) {
     let end = std.num.min(to, r.log.last().index)
     while r.commit < end {
-        let upto = std.num.min(end, r.log.fit(r.commit, 4 * APPEND_MAX))
+        let upto = std.num.min(end, r.log.fit(r.commit, 4 * r.timing.append_max))
         let entries = r.log.some(r.commit, upto)
         r.commit = upto
         let mine: Vec<base.Entry> = []
@@ -280,7 +310,7 @@ priv fn on_log_req(mut r: Raft, from: base.Addr, id: u64, move q: base.LogReq, m
             try_trim(mut r, mut out)
         }
         .Gone { checkpoint } => if r.checkpoint == .Some(checkpoint) && r.flaw != .KeepsGone {
-            r.gone_until = r.now.mono + GONE_FOR
+            r.gone_until = r.now.mono + r.timing.gone_for_us
             confirm(mut r, true, mut out)
             hand_over_gone(mut r, mut out)
         } else if from == base.at(r.me.node, .Control) { start_control(r, mut out) },

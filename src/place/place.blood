@@ -257,3 +257,100 @@ pub fn example(machines: u32, per: u32) -> base.Cluster {
     apply(mut c, .SetPromise { m: p.promise })
     c
 }
+
+/// How the cluster stands against the loss of whole zones.
+@derive(Eq, Show)
+pub struct ZoneHealth {
+    /// Named zones with a machine that is up or waiting.
+    pub zones: u32
+    /// Any so many zones can be lost at once, and the voters keep a majority and every group enough shards.
+    pub zone_promise: u32
+    /// With two zones or more: no zone holds more shards of a group than the group can lose.
+    pub strict_ok: bool
+    pub note: str
+}
+
+/// The fewest parts whose loss leaves less than `need`. 0 if there is less already.
+priv fn breaks(parts: Vec<u64>, have: u64, need: u64) -> u64 {
+    if have < need { return 0 }
+    let sorted = parts.clone()
+    sorted.sort_by { a, b => b.cmp(a) }
+    let left = have
+    let n: u64 = 0
+    for x in sorted {
+        left -= x
+        n += 1
+        if left < need { break }
+    }
+    n
+}
+
+/// Zones don't overlap, so taking the fullest ones first is exact. Machines without a zone may be anywhere, so they
+/// count as one more zone that can be lost, as placement does. Machines that are down are lost already.
+pub fn zone_health(c: base.Cluster) -> ZoneHealth {
+    let names: Set<str> = Set.new()
+    let domain: Map<str, u64> = Map.new()
+    let homes: Map<u32, (u64, bool)> = Map.new()
+    let unzoned = false
+    for n in c.nodes {
+        let z = domain.lookup(n.zone) ?? domain.len()
+        if z == domain.len() { domain.insert(n.zone.clone(), z) }
+        homes.insert(n.id, (z, !(n.state is .Down)))
+        if (n.state is .Up) || (n.state is .Waiting) {
+            if n.zone.is_empty() { unzoned = true } else { let _ = names.insert(n.zone.clone()) }
+        }
+    }
+    let zones = names.len()
+    let disks: Map<u32, (u64, bool)> = Map.new()
+    for d in c.disks {
+        let h = homes.lookup(d.node) ?? (0, false)
+        disks.insert(d.id, (h.0, h.1 && ((d.state is .Up) || (d.state is .Leaving))))
+    }
+    let none: Vec<u64> = []
+    for _ in 0..domain.len() { none.push(0) }
+
+    let votes = none.clone()
+    let have: u64 = 0
+    for v in c.voters {
+        if homes.lookup(v.node) is .Some(h) && h.1 { votes[h.0] += 1; have += 1 }
+    }
+    let quorum = breaks(votes, have, c.voters.len() / 2 + 1)
+
+    let data = std.u64.MAX
+    let need: u64 = 0
+    let strict_ok = true
+    for g in c.groups {
+        let k = g.code.data()
+        let whole = g.disks.len() == g.code.total() && g.from.len() == g.disks.len()
+        if !whole { strict_ok = false; data = 0; need = k; continue }
+        // While shards move, old blobs are read from the old places and new ones are in the new places.
+        for at in [g.disks.clone(), g.from.clone()] {
+            let all = none.clone()
+            let up = none.clone()
+            let there: u64 = 0
+            for d in at {
+                let .Some(h) = disks.lookup(d) else { continue }
+                all[h.0] += 1
+                if h.1 { up[h.0] += 1; there += 1 }
+            }
+            if zones >= 2 && all.any({ x => x > g.code.total() - k }) { strict_ok = false }
+            let b = breaks(up, there, k)
+            if b < data { data = b; need = k }
+        }
+    }
+
+    let first = std.num.min(quorum, data)
+    let zone_promise = first.saturating_sub(1).to_u32()
+    let note = if c.voters.is_empty() { "no voters yet" }
+        else if zones == 0 { "no zones set: give each machine a --zone" }
+        else if quorum == 0 { "the voters have no majority now" }
+        else if data == 0 { "a group has too few shards now" }
+        else if zones == 1 { "1 zone: losing it loses everything; add a 2nd and 3rd zone" }
+        else if quorum == 1 && zones == 2 { "2 zones: losing the larger voter zone loses quorum; add a 3rd zone or witness" }
+        else if quorum == 1 { "$zones zones: losing one zone can lose quorum; spread the voters over more zones" }
+        else if data == 1 { "$zones zones: losing one zone can leave a group with fewer than $need shards" }
+        else { "$zones zones: any $zone_promise can be lost" }
+    if unzoned && zones > 0 { note.push("; machines without a zone count as one more zone") }
+    if !strict_ok { note.push("; a group has more shards in one zone than it can lose") }
+    ZoneHealth { zones: zones.to_u32(), zone_promise, strict_ok, note: move note }
+}
