@@ -1,76 +1,43 @@
 """Draws logo.svg for the README and the web console's icon.svg.
-Same lettering, red, dither and hatching as bench/chart.svg.
-Needs: pip install fonttools brotli numpy scipy pillow; npm pack @fontsource/dm-mono, unpacked.
-Usage: python3 logo/make.py package/files, then src/console/embed.sh"""
-import io, sys
+Plain shapes only: no text, fonts, gradients or url(), which the console refuses.
+Usage: python3 logo/make.py, then src/console/embed.sh"""
 from pathlib import Path
-import numpy as np
-from fontTools.ttLib import TTFont
-from PIL import Image, ImageDraw, ImageFont
-from scipy import ndimage as nd
 
-src, root = sys.argv[1], Path(__file__).resolve().parent.parent
-RED, BG = '#d13d47', '#0c0c0c'
-f = TTFont(f'{src}/dm-mono-latin-500-normal.woff2'); f.flavor = None
-b = io.BytesIO(); f.save(b); b.seek(0)
-S = 10                                    # samples per cell
-font = ImageFont.truetype(b, 88 * S)
-BAYER = np.array([[0,8,2,10],[12,4,14,6],[3,11,1,9],[15,7,13,5]])
+ROOT = Path(__file__).resolve().parent.parent
+CARD, BORDER = '#0f141c', '#2b3545'
+RED, WHITE, BLUE, INK = '#e63946', '#eef2f7', '#3b82f6', '#f8fafc'
 
-def glyph(c):
-    im = Image.new('L', (90 * S, 110 * S)); ImageDraw.Draw(im).text((18 * S, 0), c, 255, font)
-    m = np.array(im) > 127
-    m = nd.distance_transform_edt(~m) < 1.7 * S          # a little heavier than Medium
-    return m[S//2::S, S//2::S]
+# The mark: a stack of three storage layers, drawn in a 128 x 128 box.
+MARK = f'''<path fill="{RED}" d="M64 19L108 43L64 67L20 43Z"/>
+<path fill="{WHITE}" d="M20 51L64 75L108 51V64L64 88L20 64Z"/>
+<path fill="{BLUE}" d="M20 72L64 96L108 72V85L64 109L20 85Z"/>'''
 
-def crop(m):
-    x = np.where(m.any(0))[0]; return m[:, x[0]:x[-1] + 1]
+# Letters are 60 high. B is filled; S and 3 are strokes of the same weight.
+B = ('M0 0H27C38 0 44.5 6.500 44.5 15.500C44.5 21.500 41.500 26 36.500 28.500C43 30.500 47 36 47 43.500'
+     'C47 53.500 39.500 60 28 60H0ZM12.500 12V23.500H26C30 23.500 32 21.200 32 17.750S30 12 26 12Z'
+     'M12.500 35V48H27C31.800 48 34.500 45.500 34.500 41.500S31.800 35 27 35Z')
+S = ('M39.500 13.500C36 8.500 30 6 23 6C13.500 6 7 10.500 7 17.500C7 24.500 13 27.300 23.500 29.700'
+     'C34.500 32.200 40 35.500 40 42.500C40 49.500 33 54 23 54C15.500 54 9 51 5 45.500')
+THREE = ('M5.500 13.500C9 8.800 14.500 6 22 6C31 6 37 10.700 37 17.700C37 24.700 31 29.500 21.500 29.500H14'
+         'M21.500 29.500C32 29.500 38.500 34.500 38.500 42C38.500 49.200 32 54 22 54C14.500 54 8.500 51.500 4.500 46.500')
 
-s, z = crop(glyph('s')), crop(glyph('0'))
-gap = 7
-m = np.hstack([s, np.zeros((s.shape[0], gap), bool), z])
-ys = np.where(m.any(1))[0]; m = m[ys[0]:ys[-1] + 1]
-H, W = m.shape
-hole = nd.binary_fill_holes(m) & ~m
-hole[:, :s.shape[1] + gap] = False
-edge = m & ~nd.binary_erosion(m, np.ones((3, 3)))
-Y, X = np.mgrid[:H, :W]
-v = .74 + .22 * np.sin(X / 11 + Y / 8) + .16 * np.sin(X / 6 - Y / 10 + 1)
-red = m & (edge | (v > (BAYER[Y % 4, X % 4] + .5) / 16))
 
-def path(a, ox, oy):
-    d = ''
-    for y in range(H):
-        x = 0
-        while x < W:
-            if a[y, x]:
-                e = x
-                while e < W and a[y, e]: e += 1
-                d += f'M{x+ox} {y+oy}h{e-x}v1h{x-e}z'; x = e
-            else: x += 1
-    return d
+def stroke(d, x, colour):
+    return f'<path transform="translate({x} 30)" fill="none" stroke="{colour}" stroke-width="12" d="{d}"/>'
 
-def hatch(a, ox, oy):
-    """Diagonal lines across the cells of `a`. No SVG pattern: the console refuses files with url()."""
-    d = ''
-    for c in range(3 - (ox + oy) % 4, H + W, 4):
-        x = max(0, c - H + 1)
-        while x < W and x <= c:
-            e = x
-            while e < W and e <= c and a[c - e, e]: e += 1
-            if e > x: d += f'M{x+ox} {c-x+1+oy}l{e-x} {x-e}'
-            x = max(e, x + 1)
-    return d
 
-def svg(name, w, h, ox, oy, bg):
-    tile = f'<rect width="{w}" height="{h}" rx="{round(w*.16)}" fill="{BG}"/>' if bg else ''
-    grey = '#5a5a5a' if bg else '#8a8a8a'
-    (root / name).write_text(f'''<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {h}" width="{w*2}" height="{h*2}" role="img" aria-label="s0">
-{tile}<path stroke="{grey}" stroke-width=".7" d="{hatch(hole, ox, oy)}"/>
-<path fill="{RED}" shape-rendering="crispEdges" d="{path(red, ox, oy)}"/>
+def svg(name, width, height, radius, body):
+    (ROOT / name).write_text(f'''<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {width} {height}" width="{width}" height="{height}" role="img" aria-label="BS3">
+<rect x="1" y="1" width="{width - 2}" height="{height - 2}" rx="{radius}" fill="{CARD}" stroke="{BORDER}" stroke-width="2"/>
+{body}
 </svg>
 ''')
 
-svg('logo/logo.svg', W + 4, H + 4, 2, 2, False)
-q = max(W, H) + 26
-svg('src/console/site/icon.svg', q, q, (q - W) // 2, (q - H) // 2, True)
+
+svg('logo/logo.svg', 360, 120, 22, '\n'.join([
+    f'<g transform="translate(29.500 4.960) scale(0.86)">\n{MARK}\n</g>',
+    f'<path transform="translate(148 30)" fill="{INK}" fill-rule="evenodd" d="{B}"/>',
+    stroke(S, 208, INK),
+    stroke(THREE, 268, RED),
+]))
+svg('src/console/site/icon.svg', 128, 128, 26, MARK)

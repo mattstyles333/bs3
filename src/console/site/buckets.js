@@ -91,6 +91,14 @@ const RULES = {
     <MaxAgeSeconds>3600</MaxAgeSeconds>
   </CORSRule>
 </CORSConfiguration>`],
+  website: ["Static website", "Serve this bucket as a website. Visitors can read only what a policy lets everyone read.", `<WebsiteConfiguration>
+  <IndexDocument>
+    <Suffix>index.html</Suffix>
+  </IndexDocument>
+  <ErrorDocument>
+    <Key>404.html</Key>
+  </ErrorDocument>
+</WebsiteConfiguration>`],
   encryption: ["Encryption", "Encrypt new objects, even if the client doesn't ask for it. The server needs a key file for this.", `<ServerSideEncryptionConfiguration>
   <Rule>
     <ApplyServerSideEncryptionByDefault><SSEAlgorithm>AES256</SSEAlgorithm></ApplyServerSideEncryptionByDefault>

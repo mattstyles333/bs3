@@ -88,7 +88,7 @@ async function addMachine() {
   const n = h("input", { type: "number", min: "1", max: "1000", value: "1", required: true })
   let made
   await dialog("Add machines", field("How many", n, "One token can let in several machines."), { yes: "Create token", act: async () => { made = await api.admin("token.create", { count: n.value }) } })
-  if (made) await dialog("Start the new machine with this token", [h("p", null, h("strong", null, "Copy it now."), " It is never shown again, and whoever has it can join."), secret("Token", made.token), h("pre", null, "s0 server --data /mnt/disk1 --internal ITS-PRIVATE-ADDRESS:9001 --join TOKEN")], { yes: "", no: "I have copied it" })
+  if (made) await dialog("Start the new machine with this token", [h("p", null, h("strong", null, "Copy it now."), " It is never shown again, and whoever has it can join."), secret("Token", made.token), h("pre", null, "bs3 server --data /mnt/disk1 --internal ITS-PRIVATE-ADDRESS:9001 --join TOKEN")], { yes: "", no: "I have copied it" })
 }
 
 async function replace(m, machines, done) {

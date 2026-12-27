@@ -33,14 +33,14 @@ function show() {
   const [make, place] = PAGES[page] ?? PAGES[""]
   const main = h("main", { id: "main", tabindex: "-1" })
   fill(app, h("a.skip", { href: "#main", onclick: (e) => { e.preventDefault(); main.focus() } }, "Skip to content"),
-    h("aside", null, h("a.brand", { href: "#/" }, h("img", { src: "icon.svg", alt: "s0", width: "48", height: "48" })),
+    h("aside", null, h("a.brand", { href: "#/" }, h("img", { src: "icon.svg", alt: "BS3", width: "48", height: "48" })),
       h("nav", { "aria-label": "Main" }, MENU.map(([to, label]) => h("a", { href: `#/${to}`, "aria-current": to === place ? "page" : undefined }, label))),
       h("div.who", null, h("span", { title: who }, who), button("Sign out", () => leave()))),
     main)
   let name = first
   try { name = decodeURIComponent(first) } catch {}
   fill(main, make({ signal: leaving.signal, refresh: show, who }, name, rest.join("/")))
-  document.title = `${main.querySelector("h1")?.textContent ?? "s0"} · s0 console`
+  document.title = `${main.querySelector("h1")?.textContent ?? "BS3"} · BS3 console`
 }
 
 function leave(why) {
@@ -55,7 +55,7 @@ function showSignIn(why) {
   const secret = h("input", { name: "password", type: "password", autocomplete: "current-password", required: true })
   const wrong = h("p.wrong", { role: "alert", hidden: !why }, why)
   const go = h("button.main", { type: "submit" }, "Sign in")
-  const form = h("form.card", null, h("img", { src: "icon.svg", alt: "", width: "72", height: "72" }), h("h1", null, "Sign in to s0"),
+  const form = h("form.card", null, h("img", { src: "icon.svg", alt: "", width: "72", height: "72" }), h("h1", null, "Sign in to BS3"),
     field("Access key", access), field("Secret key", secret), wrong, go,
     h("p.hint", null, "Your secret key stays in this tab. Reloading the page signs you out."))
   form.addEventListener("submit", async (e) => {
@@ -76,7 +76,7 @@ function showSignIn(why) {
     }
   })
   fill(app, h("main.signin", null, form))
-  document.title = "Sign in · s0 console"
+  document.title = "Sign in · BS3 console"
   access.focus()
 }
 
