@@ -77,6 +77,7 @@ fn Vfs.send_part(v: Vfs, mut s: Stage, n: u64) needs { base.Outbound, std.sys.Cl
     let moved = std.num.min(s.charged, n)
     s.charged -= moved
     let _ = v.buffered.fetch_add(n - moved, .AcqRel)
+    let _ = v.uploading.fetch_add(n, .AcqRel)
     let ticket = v.tickets.fetch_add(1, .AcqRel)
     s.pending.push(Flight { ticket, index: s.parts.len() })
     s.parts.push("")

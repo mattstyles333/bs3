@@ -16,8 +16,12 @@ pub struct Vfs {
     /// The lock of an inode's buffer, `ino % GATES`, held across requests. A rename takes all of them.
     /// Order: a gate, then `writes` or `meta`.
     gates: Vec<std.sync.Mutex<u64>>
-    /// Uploads and reads ahead, for the threads in `work`.
+    /// Part uploads and reads ahead, for the threads in `work`: apart, so that a read never waits
+    /// behind the parts.
     jobs: std.sync.Channel<Job>
+    reads: std.sync.Channel<Job>
+    /// The bytes of the parts on their way.
+    uploading: std.sync.Atomic<u64>
     done: std.sync.Mutex<Map<u64, Done>>
     /// Rung when a job ends.
     ticks: std.sync.Channel<u64>
@@ -35,13 +39,14 @@ pub fn Vfs.new(c: MountConfig) -> Vfs needs { base.Outbound, std.sys.Clock } fai
     }
     let gates: Vec<std.sync.Mutex<u64>> = []
     for i in 0..GATES { gates.push(std.sync.Mutex.new(i)) }
-    Vfs { config: c.clone(), backend, meta: std.sync.Mutex.new(Meta.new(c.cache_mb)), writes: std.sync.Mutex.new<Map<u64, Stage>>(Map.new()), gates, jobs: std.sync.Channel.new(0), done: std.sync.Mutex.new<Map<u64, Done>>(Map.new()), ticks: std.sync.Channel.new(64), tickets: std.sync.Atomic.new(1u64), buffered: std.sync.Atomic.new(0u64) }
+    Vfs { config: c.clone(), backend, meta: std.sync.Mutex.new(Meta.new(c.cache_mb)), writes: std.sync.Mutex.new<Map<u64, Stage>>(Map.new()), gates, jobs: std.sync.Channel.new(0), reads: std.sync.Channel.new(0), uploading: std.sync.Atomic.new(0u64), done: std.sync.Mutex.new<Map<u64, Done>>(Map.new()), ticks: std.sync.Channel.new(64), tickets: std.sync.Atomic.new(1u64), buffered: std.sync.Atomic.new(0u64) }
 }
 
 pub fn Vfs.close(move v: Vfs) {
-    let Vfs { config: _, backend: _, meta, writes, gates, jobs, done, ticks, tickets: _, buffered: _ } = v
+    let Vfs { config: _, backend: _, meta, writes, gates, jobs, reads, uploading: _, done, ticks, tickets: _, buffered: _ } = v
     std.Vec.drain_with(move gates) { move m => let _ = std.sync.Mutex.into_inner(move m) }
     std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move reads)
     std.sync.Channel.release(move ticks)
     let _ = std.sync.Mutex.into_inner(move done)
     let _ = std.sync.Mutex.into_inner(move meta)
@@ -413,7 +418,7 @@ fn Vfs.read_remote(v: Vfs, ino: u64, fh: u64, n: Node, offset: u64, size: u64) -
 }
 
 /// Fetches the window that holds `at`, keeps it as it came, and appends what `out` wants of it.
-/// Zero when another read is fetching it: the caller looks again.
+/// While another is fetching it, waits for that.
 fn Vfs.fetch_window(v: Vfs, ino: u64, key: str, window: str, size: u64, at: u64, end: u64, mut out: Vec<u8>) -> u64 needs { base.Outbound, std.sys.Clock } fails { FsErr } {
     let index = at / WINDOW
     let start = index * WINDOW
@@ -435,7 +440,8 @@ fn Vfs.fetch_window(v: Vfs, ino: u64, key: str, window: str, size: u64, at: u64,
             let take = if skip >= data.len() { 0 } else { std.num.min(data.len() - skip, end - at) }
             if take > 0 { out.push_bytes(data[skip..skip + take]) }
             v.meta.with { mut m =>
-                m.blocks.put(window, move data)
+                // A short answer isn't the window, so it isn't kept.
+                if data.len() == std.num.min(WINDOW, size - start) { m.blocks.put(window, move data) }
                 let _ = m.loading.remove(window)
             }
             take
@@ -479,7 +485,7 @@ fn Vfs.read_ahead(v: Vfs, ino: u64, key: str, version: str, size: u64, index: u6
         }
         if !take { continue }
         let job = Job { put: false, ticket: 0, key: key.clone(), id: window.clone(), number: 0, body: [], from: start, len: std.num.min(WINDOW, size - start) }
-        if v.jobs.try_send(move job) is .Err(_) { v.meta.with { mut m => let _ = m.loading.remove(window) } }
+        if v.reads.try_send(move job) is .Err(_) { v.meta.with { mut m => let _ = m.loading.remove(window) } }
     }
 }
 
@@ -611,11 +617,7 @@ fn Vfs.write_held(v: Vfs, ino: u64, offset: u64, data: [u8]) needs { base.Outbou
         let held = end - s.tail_start
         let grows = if s.streaming { std.num.min(held, part_size(s.parts.len())) } else { held }
         if grows > s.charged {
-            let more = grows - s.charged
-            if v.buffered.fetch_add(more, .AcqRel) + more > BUFFERED_MAX {
-                let _ = v.buffered.fetch_sub(more, .AcqRel)
-                code = ENOSPC
-            } else { s.charged = grows }
+            if (try v.reserve(mut s, grows)) is .Err(e) { code = e.errno }
         }
     }
     if code != 0 { v.keep(ino, move s); fail FsErr { errno: code } }
@@ -627,6 +629,20 @@ fn Vfs.write_held(v: Vfs, ino: u64, offset: u64, data: [u8]) needs { base.Outbou
     v.staged(ino, s.size(), true)
     v.keep(ino, move s)
     done?
+}
+
+/// Counts the buffer as `grows` bytes. Over the cap it waits for parts on their way, this file's or
+/// others', and refuses only when none is left to wait for.
+fn Vfs.reserve(v: Vfs, mut s: Stage, grows: u64) fails { FsErr } {
+    let more = grows - s.charged
+    loop {
+        if v.buffered.fetch_add(more, .AcqRel) + more <= BUFFERED_MAX { break }
+        let _ = v.buffered.fetch_sub(more, .AcqRel)
+        if !s.pending.is_empty() { v.join_part(mut s)? }
+        else if v.uploading.load(.Acquire) > 0 { v.tick() }
+        else { fail FsErr { errno: ENOSPC } }
+    }
+    s.charged = grows
 }
 
 /// Puts `data` at `at` in the buffer, and sends each part that is full. A part goes only once there is

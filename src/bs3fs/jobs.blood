@@ -1,7 +1,9 @@
 namespace bs3fs
 
 /// How many threads run `Vfs.work`.
-pub const BACKGROUND: u64 = 8
+pub const BACKGROUND: u64 = 10
+/// How many of them read ahead.
+const READERS: u64 = 2
 
 /// How long a waiter sleeps between looks, at most.
 const TICK_NS: u64 = 1_000_000
@@ -12,16 +14,20 @@ struct Job { put: bool, ticket: u64, key: str, id: str, number: u64, body: Vec<u
 /// How a part upload ended: its ETag, or an errno.
 struct Done { etag: str, errno: i32 }
 
-/// Runs background work until `Vfs.stop`.
-pub fn Vfs.work(v: Vfs) needs { base.Outbound, std.sys.Clock } {
+/// Runs background work until `Vfs.stop`. `seat` is `0..BACKGROUND`.
+pub fn Vfs.work(v: Vfs, seat: u64) needs { base.Outbound, std.sys.Clock } {
     loop {
-        let .Ok(job) = try v.jobs.recv() else { return }
+        let next = if seat < READERS { try v.reads.recv() } else { try v.jobs.recv() }
+        let .Ok(job) = next else { return }
         v.run_job(move job)
     }
 }
 
 /// Ends the workers, once nothing more will be queued.
-pub fn Vfs.stop(v: Vfs) { std.sync.Channel.close(v.jobs) }
+pub fn Vfs.stop(v: Vfs) {
+    std.sync.Channel.close(v.jobs)
+    std.sync.Channel.close(v.reads)
+}
 
 fn Vfs.run_job(v: Vfs, move job: Job) needs { base.Outbound, std.sys.Clock } {
     let Job { put, ticket, key, id, number, body, from, len } = job
@@ -30,6 +36,7 @@ fn Vfs.run_job(v: Vfs, move job: Job) needs { base.Outbound, std.sys.Clock } {
         let done = try v.backend.upload_part(key, id, number, move body)
         let done = match done { .Ok(etag) => Done { etag: etag.clone(), errno: 0 }, .Err(e) => Done { etag: "", errno: e.errno } }
         let _ = v.buffered.fetch_sub(n, .AcqRel)
+        let _ = v.uploading.fetch_sub(n, .AcqRel)
         v.done.with { mut d => d.insert(ticket, move done) }
         let _ = v.ticks.try_send(ticket)
     } else {
@@ -37,7 +44,8 @@ fn Vfs.run_job(v: Vfs, move job: Job) needs { base.Outbound, std.sys.Clock } {
         let got = try v.backend.get_range(key, from, len)
         v.meta.with { mut m =>
             match got {
-                .Ok(data) => m.blocks.put(id, move data),
+                // A short answer isn't the window, so it isn't kept.
+                .Ok(data) => if data.len() == len { m.blocks.put(id, move data) },
                 .Err(_) => {}
             }
             let _ = m.loading.remove(id)

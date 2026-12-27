@@ -74,6 +74,16 @@ priv fn serve_files(v: bs3fs.Vfs, opts: fuse.MountOpts) -> u8 needs { base.Outbo
     provide { Files(v) } { fuse.serve(opts) }
 }
 
+/// One fork for each background seat: they block for as long as the mount lives, so none may share one.
+priv fn work_from(v: bs3fs.Vfs, seat: u64) needs { base.Outbound, std.sys.Clock, std.tasks.Tasks } {
+    if seat + 1 == bs3fs.BACKGROUND { bs3fs.Vfs.work(v, seat); return }
+    scope {
+        let one = fork { bs3fs.Vfs.work(v, seat) }
+        work_from(v, seat + 1)
+        std.tasks.Task.join_ok(move one)
+    }
+}
+
 /// The client of an `https://` mount: kept-alive, and it may reach a server on a private address.
 priv fn https_client() -> http.ClientReactorConfig {
     let c = http.ClientReactorConfig.with_allow_private_ips(http.ClientReactorConfig.with_allow_http(http.ClientReactorConfig.default(), true), true)
@@ -92,7 +102,7 @@ priv fn run_mount(args: [str]) -> u8 needs { fuse.Scm, std.tasks.Tasks, std.sys.
             let code: u8 = 1
             // The workers that upload parts and read ahead live as long as the mount.
             scope {
-                let background = fork { std.tasks.parallel_for(bs3fs.BACKGROUND) { _ => bs3fs.Vfs.work(v) } }
+                let background = fork { work_from(v, 0) }
                 code = serve_files(v, opts)
                 bs3fs.Vfs.stop(v)
                 std.tasks.Task.join_ok(move background)
