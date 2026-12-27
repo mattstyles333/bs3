@@ -106,16 +106,24 @@ priv fn next_leg(a: S3, mut d: Down) fails { base.Fault } {
 }
 
 priv fn object_headers(o: Op, x: base.Object) -> Vec<(str, str)> {
-    let h: Vec<(str, str)> = [("etag", "\"${x.etag}\""), ("last-modified", http_date(x.modified_ms)), ("accept-ranges", "bytes")]
+    let etag = std.bytes.Bytes.with_capacity(x.etag.len() + 2)
+    etag.push_byte('"')
+    etag.push_str(x.etag)
+    etag.push_byte('"')
+    let h = Vec.with_capacity<(str, str)>(8 + x.headers.len())
+    h.push(("etag", (move etag).into_str_lossy()))
+    h.push(("last-modified", http_date(x.modified_ms)))
+    h.push(("accept-ranges", "bytes"))
     let typed = false
-    let asked = o.r.args.any { q => q.0.starts_with("response-") }
+    let asked = !o.r.args.is_empty() && o.r.args.any { q => q.0.starts_with("response-") }
     for s in x.headers {
         if asked && o.r.arg("response-${s.0}").is_some() { continue }
         if s.0 == "content-type" { typed = true }
         h.push(s.clone())
     }
-    for q in o.r.args {
-        if q.0.starts_with("response-") {
+    if asked {
+        for q in o.r.args {
+            if !q.0.starts_with("response-") { continue }
             if q.0 == "response-content-type" { typed = true }
             h.push((cut(q.0, 9, q.0.len()), q.1.clone()))
         }
@@ -143,10 +151,12 @@ priv fn send_object(mut a: S3, mut o: Op, move x: base.Object, latest: bool, now
         for m in x.headers { h.push(m.clone()) }
         return reply(mut a, mut o, base.Answer { status: e.status, headers: move h, body: move e.body }, mut out)
     }
-    for q in o.r.args {
-        if !q.0.starts_with("response-") { continue }
-        if o.r.who.user.is_empty() { fail refuse("InvalidRequest", "Request specific response headers cannot be used for anonymous GET requests.") }
-        for i in 0..q.1.len() { if q.1.byte(i) < ' ' || q.1.byte(i) == 127 { fail refuse("InvalidArgument", "Header value cannot be represented") } }
+    if !o.r.args.is_empty() {
+        for q in o.r.args {
+            if !q.0.starts_with("response-") { continue }
+            if o.r.who.user.is_empty() { fail refuse("InvalidRequest", "Request specific response headers cannot be used for anonymous GET requests.") }
+            for i in 0..q.1.len() { if q.1.byte(i) < ' ' || q.1.byte(i) == 127 { fail refuse("InvalidArgument", "Header value cannot be represented") } }
+        }
     }
     let h = object_headers(o, x)
     h.push(("x-bs3-mtime-ms", "${x.modified_ms}"))
