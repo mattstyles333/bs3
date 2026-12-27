@@ -16,8 +16,14 @@ pub struct Vfs {
     /// The lock of an inode's buffer, `ino % GATES`, held across requests. A rename takes all of them.
     /// Order: a gate, then `writes` or `meta`.
     gates: Vec<std.sync.Mutex<u64>>
-    /// One fetch at a time for one stretch of one file, so that neighbouring reads share it.
-    fetches: Vec<std.sync.Mutex<u64>>
+    /// Uploads and reads ahead, for the threads in `work`.
+    jobs: std.sync.Channel<Job>
+    done: std.sync.Mutex<Map<u64, Done>>
+    /// Rung when a job ends.
+    ticks: std.sync.Channel<u64>
+    tickets: std.sync.Atomic<u64>
+    /// The bytes held in write buffers and in parts on their way.
+    buffered: std.sync.Atomic<u64>
 }
 
 /// Asks the server which protocol it speaks, unless the mode says it.
@@ -28,22 +34,32 @@ pub fn Vfs.new(c: MountConfig) -> Vfs needs { base.Outbound, std.sys.Clock } fai
         if c.mode is .Native && !backend.native { fail FsErr { errno: EINVAL } }
     }
     let gates: Vec<std.sync.Mutex<u64>> = []
-    let fetches: Vec<std.sync.Mutex<u64>> = []
-    for i in 0..GATES { gates.push(std.sync.Mutex.new(i)); fetches.push(std.sync.Mutex.new(i)) }
-    Vfs { config: c.clone(), backend, meta: std.sync.Mutex.new(Meta.new(c.cache_mb)), writes: std.sync.Mutex.new<Map<u64, Stage>>(Map.new()), gates, fetches }
+    for i in 0..GATES { gates.push(std.sync.Mutex.new(i)) }
+    Vfs { config: c.clone(), backend, meta: std.sync.Mutex.new(Meta.new(c.cache_mb)), writes: std.sync.Mutex.new<Map<u64, Stage>>(Map.new()), gates, jobs: std.sync.Channel.new(0), done: std.sync.Mutex.new<Map<u64, Done>>(Map.new()), ticks: std.sync.Channel.new(64), tickets: std.sync.Atomic.new(1u64), buffered: std.sync.Atomic.new(0u64) }
 }
 
 pub fn Vfs.close(move v: Vfs) {
-    let Vfs { config: _, backend: _, meta, writes, gates, fetches } = v
+    let Vfs { config: _, backend: _, meta, writes, gates, jobs, done, ticks, tickets: _, buffered: _ } = v
     std.Vec.drain_with(move gates) { move m => let _ = std.sync.Mutex.into_inner(move m) }
-    std.Vec.drain_with(move fetches) { move m => let _ = std.sync.Mutex.into_inner(move m) }
+    std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move ticks)
+    let _ = std.sync.Mutex.into_inner(move done)
     let _ = std.sync.Mutex.into_inner(move meta)
     let _ = std.sync.Mutex.into_inner(move writes)
 }
 
 fn Vfs.take(v: Vfs, ino: u64) -> Option<Stage> { v.writes.with { mut w => w.remove(ino) } }
 
-fn Vfs.keep(v: Vfs, ino: u64, move s: Stage) { v.writes.with { mut w => w.insert(ino, move s) } }
+fn Vfs.keep(v: Vfs, ino: u64, move s: Stage) {
+    v.charge(mut s)
+    v.writes.with { mut w => w.insert(ino, move s) }
+}
+
+/// Lets a buffer go.
+fn Vfs.drop_stage(v: Vfs, move s: Stage) {
+    v.drain_parts(mut s)
+    let _ = v.buffered.fetch_sub(s.charged, .AcqRel)
+}
 
 pub fn Vfs.attr_ttl_s(v: Vfs) -> u64 { v.config.attr_ttl_s }
 
@@ -289,7 +305,7 @@ pub fn Vfs.releasedir(v: Vfs, ino: u64, fh: u64) { v.meta.with { mut m => let _ 
 fn Vfs.handle(v: Vfs, ino: u64, write: bool) -> u64 {
     v.meta.with { mut m =>
         m.last_fh += 1
-        m.handles.insert(m.last_fh, Handle { ino, write, next: 0, window: 0 })
+        m.handles.insert(m.last_fh, Handle { ino, write, next: 0, streak: 0 })
         m.last_fh
     }
 }
@@ -348,61 +364,123 @@ fn Vfs.read_staged(v: Vfs, ino: u64, offset: u64, size: u64) -> Option<Vec<u8>> 
     .None
 }
 
-/// From the block cache, or in one ranged GET that reaches further the longer a file is read in order.
+/// From the block cache. Reads in order take whole windows and have the next ones fetched ahead;
+/// others fetch only the small blocks they touch.
 fn Vfs.read_remote(v: Vfs, ino: u64, fh: u64, n: Node, offset: u64, size: u64) -> Vec<u8> needs { base.Outbound, std.sys.Clock } fails { FsErr } {
     if offset >= n.size || size == 0 { return [] }
     let end = std.num.min(offset + size, n.size)
     let key = v.full(n.key)
     if v.config.cache_mb == 0 { return v.backend.get_range(key, offset, end - offset)? }
-    let limit = std.num.min(AHEAD_MAX, v.config.cache_mb * 262_144)
     // Reads in order reach the workers slightly out of order, so near the end of the last one counts.
-    let ahead = v.meta.with { mut m =>
-        let ahead: u64 = 0
+    let in_order = v.meta.with { mut m =>
+        let in_order = false
         if m.handles.lookup(fh) is .Some(was) {
             let h = was
-            let ordered = offset <= h.next + 4 * CHUNK && end + 4 * CHUNK >= h.next
-            h.window = if ordered { std.num.min(limit, std.num.max(CHUNK, h.window * 2)) } else { 0 }
-            h.next = if ordered { std.num.max(h.next, end) } else { end }
-            ahead = h.window
+            let near = offset <= h.next + 4 * CHUNK && end + 4 * CHUNK >= h.next
+            h.streak = if near { h.streak + 1 } else { 0 }
+            h.next = if near { std.num.max(h.next, end) } else { end }
+            in_order = near && (h.streak >= 2 || offset == 0)
             m.handles.insert(fh, move h)
         }
-        ahead
+        in_order
     }
+    let windows = v.config.cache_mb * 1_048_576 >= (PREFETCH + 2) * WINDOW
     let version = "$ino:${n.etag}:${n.size}:${n.mtime_ms}:"
     let out: Vec<u8> = Vec.with_capacity(end - offset)
     let at = offset
     while at < end {
-        let index = at / CHUNK
-        let skip = at - index * CHUNK
-        let block = "$version$index"
-        let took = v.meta.with { mut m => m.blocks.read_into(block, skip, end - at, mut out) }
-        let got = if took is .Some(k) { k }
-            else if ahead == 0 { v.fetch(n, key, version, index, end, 0, skip, mut out)? }
-            else { v.fetches[(ino + at / AHEAD_MAX) % GATES].with { mut _g => v.fetch(n, key, version, index, end, ahead, skip, mut out)? } }
+        let index = at / WINDOW
+        let window = "${version}w$index"
+        let small = "${version}s${at / SMALL}"
+        let (took, coming) = v.meta.with { mut m =>
+            let took = m.blocks.read_into(window, at - index * WINDOW, end - at, mut out)
+            let took = if took.is_some() { took } else { m.blocks.read_into(small, at % SMALL, end - at, mut out) }
+            (took, m.loading.contains(window))
+        }
+        if took is .Some(got) {
+            if got == 0 { break }
+            at += got
+            continue
+        }
+        if coming { v.tick(); continue }
+        let got = if in_order && windows { v.fetch_window(ino, key, window, n.size, at, end, mut out)? }
+            else { v.fetch_small(key, version, n.size, at, end, mut out)? }
         if got == 0 { break }
         at += got
     }
+    if in_order && windows { v.read_ahead(ino, key, version, n.size, (end - 1) / WINDOW) }
     out
 }
 
-/// Fetches from block `index` on into the cache, and appends what `out` wants of it.
-fn Vfs.fetch(v: Vfs, n: Node, key: str, version: str, index: u64, end: u64, ahead: u64, skip: u64, mut out: Vec<u8>) -> u64 needs { base.Outbound, std.sys.Clock } fails { FsErr } {
-    let start = index * CHUNK
-    let want_of = end - start - skip
-    let there = v.meta.with { mut m => m.blocks.read_into("$version$index", skip, want_of, mut out) }
-    if there is .Some(k) { return k }
-    let want = std.num.min(n.size, ((end + ahead + CHUNK - 1) / CHUNK) * CHUNK) - start
+/// Fetches the window that holds `at`, keeps it as it came, and appends what `out` wants of it.
+/// Zero when another read is fetching it: the caller looks again.
+fn Vfs.fetch_window(v: Vfs, ino: u64, key: str, window: str, size: u64, at: u64, end: u64, mut out: Vec<u8>) -> u64 needs { base.Outbound, std.sys.Clock } fails { FsErr } {
+    let index = at / WINDOW
+    let start = index * WINDOW
+    let skip = at - start
+    loop {
+        let (took, ours) = v.meta.with { mut m =>
+            let took = m.blocks.read_into(window, skip, end - at, mut out)
+            let ours = took.is_none() && !m.loading.contains(window)
+            if ours { m.loading.insert(window.clone(), ino) }
+            (took, ours)
+        }
+        if took is .Some(k) { return k }
+        if ours { break }
+        v.tick()
+    }
+    let got = try v.backend.get_range(key, start, std.num.min(WINDOW, size - start))
+    match got {
+        .Ok(data) => {
+            let take = if skip >= data.len() { 0 } else { std.num.min(data.len() - skip, end - at) }
+            if take > 0 { out.push_bytes(data[skip..skip + take]) }
+            v.meta.with { mut m =>
+                m.blocks.put(window, move data)
+                let _ = m.loading.remove(window)
+            }
+            take
+        }
+        .Err(e) => {
+            v.meta.with { mut m => let _ = m.loading.remove(window) }
+            fail e
+        }
+    }
+}
+
+/// Fetches only the small blocks that `at..end` touches, within one window.
+fn Vfs.fetch_small(v: Vfs, key: str, version: str, size: u64, at: u64, end: u64, mut out: Vec<u8>) -> u64 needs { base.Outbound, std.sys.Clock } fails { FsErr } {
+    let start = (at / SMALL) * SMALL
+    let want = std.num.min(size, ((end + SMALL - 1) / SMALL) * SMALL) - start
     let got = v.backend.get_range(key, start, want)?
+    let skip = at - start
+    let take = if skip >= got.len() { 0 } else { std.num.min(got.len() - skip, end - at) }
+    if take > 0 { out.push_bytes(got[skip..skip + take]) }
     let from: u64 = 0
     while from < got.len() {
-        let data = base.copy_of(got[from..std.num.min(from + CHUNK, got.len())])
-        v.meta.with { mut m => m.blocks.put("$version${index + from / CHUNK}", move data) }
-        from += CHUNK
+        let data = base.copy_of(got[from..std.num.min(from + SMALL, got.len())])
+        v.meta.with { mut m => m.blocks.put("${version}s${(start + from) / SMALL}", move data) }
+        from += SMALL
     }
-    if skip >= got.len() { return 0 }
-    let take = std.num.min(got.len() - skip, want_of)
-    out.push_bytes(got[skip..skip + take])
     take
+}
+
+/// Has the windows after `index` fetched, at most `PREFETCH` at a time for one file.
+fn Vfs.read_ahead(v: Vfs, ino: u64, key: str, version: str, size: u64, index: u64) {
+    for i in 1..=PREFETCH {
+        let start = (index + i) * WINDOW
+        if start >= size { return }
+        let window = "${version}w${index + i}"
+        let take = v.meta.with { mut m =>
+            let mine: u64 = 0
+            for k in m.loading.keys_view() { if m.loading.lookup(k) == .Some(ino) { mine += 1 } }
+            let take = mine < PREFETCH && !m.blocks.contains(window) && !m.loading.contains(window)
+            if take { m.loading.insert(window.clone(), ino) }
+            take
+        }
+        if !take { continue }
+        let job = Job { put: false, ticket: 0, key: key.clone(), id: window.clone(), number: 0, body: [], from: start, len: std.num.min(WINDOW, size - start) }
+        if v.jobs.try_send(move job) is .Err(_) { v.meta.with { mut m => let _ = m.loading.remove(window) } }
+    }
 }
 
 /// The buffer of a file, filled from the server when its content is needed to change it.
@@ -451,7 +529,7 @@ fn Vfs.commit_into(v: Vfs, ino: u64, move s: Stage) needs { base.Outbound, std.s
         return
     }
     if s.id.is_empty() { s.key = v.full(n.key) }
-    let done = try v.backend.commit(mut s)
+    let done = try v.commit(mut s)
     match done {
         .Ok((etag, whole)) => {
             let size = s.size()
@@ -466,7 +544,7 @@ fn Vfs.commit_into(v: Vfs, ino: u64, move s: Stage) needs { base.Outbound, std.s
                 }
                 m.touched(n.key)
             }
-            if whole { v.keep(ino, move s) }
+            if whole { v.keep(ino, move s) } else { v.drop_stage(move s) }
         }
         .Err(e) => {
             v.keep(ino, move s)
@@ -477,7 +555,10 @@ fn Vfs.commit_into(v: Vfs, ino: u64, move s: Stage) needs { base.Outbound, std.s
 
 /// Drops the buffer of a file that has no name anymore.
 fn Vfs.discard(v: Vfs, ino: u64, move s: Stage) needs { base.Outbound, std.sys.Clock } {
+    // Parts still on their way must land before the abort, or they would be left behind.
+    v.drain_parts(mut s)
     if !s.id.is_empty() { let _ = v.backend.abort_upload(s.key, s.id) }
+    v.drop_stage(move s)
     v.meta.with { mut m => if m.nodes.lookup(ino) is .Some(n) { n.local = false; m.nodes.insert(ino, move n) } }
 }
 
@@ -504,7 +585,7 @@ fn Vfs.truncate_held(v: Vfs, ino: u64, size: u64, now_too: bool) needs { base.Ou
     else {
         v.commit_into(ino, move s)?
         let writing = v.meta.with { mut m => m.writing(ino) }
-        if !writing { let _ = v.take(ino) }
+        if !writing && v.take(ino) is .Some(left) { v.drop_stage(move left) }
     }
 }
 
@@ -523,29 +604,54 @@ fn Vfs.write_held(v: Vfs, ino: u64, offset: u64, data: [u8]) needs { base.Outbou
         v.commit_into(ino, move s)?
         s = v.take_stage(ino, offset)?
     }
-    let held = v.writes.with { mut w =>
-        let held: u64 = 0
-        for k in w.keys_view() { if w.get_view(k) is .Some(o) { held += o.tail.len() } }
-        held
+    // A streamed buffer holds no more than one part; the rest is counted as it is sent.
+    let code: i32 = s.failed
+    if code == 0 && ((!s.streaming && end > LOADED_MAX) || (offset > s.size() && offset - s.size() > LOADED_MAX)) { code = EFBIG }
+    if code == 0 {
+        let held = end - s.tail_start
+        let grows = if s.streaming { std.num.min(held, part_size(s.parts.len())) } else { held }
+        if grows > s.charged {
+            let more = grows - s.charged
+            if v.buffered.fetch_add(more, .AcqRel) + more > BUFFERED_MAX {
+                let _ = v.buffered.fetch_sub(more, .AcqRel)
+                code = ENOSPC
+            } else { s.charged = grows }
+        }
     }
-    let code: i32 = 0
-    if (!s.streaming && end > LOADED_MAX) || (offset > s.size() && offset - s.size() > LOADED_MAX) { code = EFBIG }
-    else if held + (end - s.tail_start) > BUFFERED_MAX { code = ENOSPC }
     if code != 0 { v.keep(ino, move s); fail FsErr { errno: code } }
-    let at = offset - s.tail_start
+    if s.streaming && s.key.is_empty() { s.key = v.full(v.node(ino)?.key) }
+    let done = try v.fill(mut s, offset - s.tail_start, data)
+    // Part of this write may be missing, so nothing of the file may be committed any more.
+    if done is .Err(e) { s.failed = e.errno }
+    s.dirty = true
+    v.staged(ino, s.size(), true)
+    v.keep(ino, move s)
+    done?
+}
+
+/// Puts `data` at `at` in the buffer, and sends each part that is full. A part goes only once there is
+/// more behind it, so that a file of exactly one part is still a single PUT.
+fn Vfs.fill(v: Vfs, mut s: Stage, at: u64, data: [u8]) needs { base.Outbound, std.sys.Clock } fails { FsErr } {
+    if at == s.tail.len() && s.streaming {
+        let from: u64 = 0
+        while s.tail.len() + (data.len() - from) > part_size(s.parts.len()) {
+            let part = part_size(s.parts.len())
+            if s.tail.len() < part {
+                let room = part - s.tail.len()
+                s.tail.push_bytes(data[from..from + room])
+                from += room
+            }
+            v.send_part(mut s, part)?
+        }
+        s.tail.push_bytes(data[from..data.len()])
+        return
+    }
     if at == s.tail.len() { s.tail.push_bytes(data) }
     else {
         if at + data.len() > s.tail.len() { resize(mut s.tail, at + data.len()) }
         s.tail.copy_from_slice(at, data, 0, data.len())
     }
-    s.dirty = true
-    v.staged(ino, s.size(), true)
-    // More than a part, so that a file of exactly one part is still a single PUT.
-    while s.streaming && s.tail.len() > part_size(s.parts.len()) {
-        if s.id.is_empty() { s.key = v.full(v.node(ino)?.key) }
-        if (try v.backend.push_part(mut s, part_size(s.parts.len()))) is .Err(e) { v.keep(ino, move s); fail e }
-    }
-    v.keep(ino, move s)
+    while s.streaming && s.tail.len() > part_size(s.parts.len()) { v.send_part(mut s, part_size(s.parts.len()))? }
 }
 
 pub fn Vfs.flush(v: Vfs, ino: u64, fh: u64) needs { base.Outbound, std.sys.Clock } fails { FsErr } {
@@ -565,7 +671,9 @@ fn Vfs.release_held(v: Vfs, ino: u64, fh: u64) needs { base.Outbound, std.sys.Cl
     if others { return }
     let .Some(s) = v.take(ino) else { return }
     let done = try v.commit_into(ino, move s)
-    if v.take(ino) is .Some(left) && left.dirty { v.discard(ino, move left) }
+    if v.take(ino) is .Some(left) {
+        if left.dirty { v.discard(ino, move left) } else { v.drop_stage(move left) }
+    }
     done?
 }
 

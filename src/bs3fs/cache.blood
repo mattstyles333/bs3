@@ -1,12 +1,17 @@
 namespace bs3fs
 
 const CHUNK: u64 = 262_144
-const AHEAD_MAX: u64 = 8_388_608
+/// Sequential reads fetch and keep one window at a time, whole, as it came off the wire.
+const WINDOW: u64 = 4_194_304
+/// Random reads fetch only the small blocks they touch.
+const SMALL: u64 = 65_536
+/// The windows fetched ahead of one file.
+const PREFETCH: u64 = 2
 
-/// Read blocks of `CHUNK` bytes, the oldest go first. The key names the version of the object.
-pub struct Blocks { map: Map<str, Vec<u8>>, order: std.VecDeque<str>, max: u64 }
+/// Read blocks, the oldest go first, bounded by their bytes. A key names the version of the object.
+pub struct Blocks { map: Map<str, Vec<u8>>, order: std.VecDeque<str>, bytes: u64, max: u64 }
 
-pub fn Blocks.new(cache_mb: u64) -> Blocks { Blocks { map: Map.new(), order: std.VecDeque.new<str>(), max: cache_mb * 4 } }
+pub fn Blocks.new(cache_mb: u64) -> Blocks { Blocks { map: Map.new(), order: std.VecDeque.new<str>(), bytes: 0, max: cache_mb * 1_048_576 } }
 
 /// Appends at most `take` bytes of a block, from `skip` on. How many, or `.None` when it isn't here.
 pub fn Blocks.read_into(b: Blocks, key: str, skip: u64, take: u64, mut out: Vec<u8>) -> Option<u64> {
@@ -17,14 +22,16 @@ pub fn Blocks.read_into(b: Blocks, key: str, skip: u64, take: u64, mut out: Vec<
     .Some(n)
 }
 
+pub fn Blocks.contains(b: Blocks, key: str) -> bool { b.map.contains(key) }
+
 pub fn Blocks.put(mut b: Blocks, key: str, move data: Vec<u8>) {
-    if b.max == 0 { return }
-    if !b.map.contains(key) {
-        while b.map.len() >= b.max {
-            let .Some(oldest) = b.order.pop_front() else { break }
-            let _ = b.map.remove(oldest)
-        }
-        b.order.push_back(key.clone())
+    let n = data.len()
+    if n > b.max || b.map.contains(key) { return }
+    while b.bytes + n > b.max {
+        let .Some(oldest) = b.order.pop_front() else { break }
+        if b.map.remove(oldest) is .Some(old) { b.bytes -= old.len() }
     }
+    b.bytes += n
+    b.order.push_back(key.clone())
     b.map.insert(key.clone(), move data)
 }

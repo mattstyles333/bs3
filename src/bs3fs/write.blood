@@ -5,8 +5,16 @@ const PART: u64 = 8_388_608
 const LOADED_MAX: u64 = 268_435_456
 const BUFFERED_MAX: u64 = 536_870_912
 const PARTS_MAX: u64 = 10_000
+/// The part uploads of one file that may be on their way at once.
+const IN_FLIGHT: u64 = 4
 
-/// The unwritten end of one file. The bytes before `tail_start` are already parts of the upload `id`.
+/// A part on its way: its job, and its place in `parts`.
+@derive(Copy)
+struct Flight { ticket: u64, index: u64 }
+
+/// The unwritten end of one file. The bytes before `tail_start` are already parts of the upload `id`,
+/// done or in `pending`. After a failed part `failed` holds the errno and nothing more is written.
+/// `charged` is what this buffer counts against `BUFFERED_MAX`.
 struct Stage {
     tail_start: u64
     tail: Vec<u8>
@@ -15,35 +23,89 @@ struct Stage {
     parts: Vec<str>
     dirty: bool
     streaming: bool
+    pending: Vec<Flight>
+    charged: u64
+    failed: i32
 }
 
-fn Stage.empty(dirty: bool) -> Stage { Stage { tail_start: 0, tail: [], id: "", key: "", parts: [], dirty, streaming: true } }
+fn Stage.empty(dirty: bool) -> Stage { Stage { tail_start: 0, tail: [], id: "", key: "", parts: [], dirty, streaming: true, pending: [], charged: 0, failed: 0 } }
 
 fn Stage.size(s: Stage) -> u64 { s.tail_start + s.tail.len() }
 
 /// Parts grow as a file does, so that 10,000 of them are enough for any object.
 fn part_size(done: u64) -> u64 { PART * (1 + done / 1000) }
 
-fn Backend.push_part(b: Backend, mut s: Stage, n: u64) needs { base.Outbound, std.sys.Clock } fails { FsErr } {
+/// Counts the buffer as it is now.
+fn Vfs.charge(v: Vfs, mut s: Stage) {
+    let now = s.tail.len()
+    if now >= s.charged { let _ = v.buffered.fetch_add(now - s.charged, .AcqRel) }
+    else { let _ = v.buffered.fetch_sub(s.charged - now, .AcqRel) }
+    s.charged = now
+}
+
+/// Waits for the oldest part on its way. A failed one poisons the buffer.
+fn Vfs.join_part(v: Vfs, mut s: Stage) fails { FsErr } {
+    let .Ok(flight) = try s.pending.remove(0) else { return }
+    let done = v.wait_part(flight.ticket)
+    if done.errno != 0 { s.failed = done.errno; fail FsErr { errno: done.errno } }
+    s.parts[flight.index] = done.etag.clone()
+}
+
+fn Vfs.join_parts(v: Vfs, mut s: Stage) fails { FsErr } {
+    while !s.pending.is_empty() { v.join_part(mut s)? }
+    if s.failed != 0 { fail FsErr { errno: s.failed } }
+}
+
+/// Waits for what is on its way, whatever comes of it.
+fn Vfs.drain_parts(v: Vfs, mut s: Stage) {
+    // A failed part is already noted in `failed`.
+    while !s.pending.is_empty() { if (try v.join_part(mut s)) is .Err(_) { continue } }
+}
+
+/// Hands the first `n` bytes of the buffer to a worker as the next part.
+fn Vfs.send_part(v: Vfs, mut s: Stage, n: u64) needs { base.Outbound, std.sys.Clock } fails { FsErr } {
+    if s.failed != 0 { fail FsErr { errno: s.failed } }
     if s.parts.len() >= PARTS_MAX { fail FsErr { errno: EFBIG } }
-    if s.id.is_empty() { s.id = b.start_upload(s.key)? }
-    let etag = b.upload_part(s.key, s.id, s.parts.len() + 1, base.copy_of(s.tail[0..n]))?
-    s.parts.push(etag)
-    let rest: Vec<u8> = Vec.with_capacity(if s.streaming { n + 1_048_576 } else { s.tail.len() - n })
-    rest.push_bytes(s.tail[n..s.tail.len()])
-    s.tail = move rest
+    if s.id.is_empty() { s.id = v.backend.start_upload(s.key)? }
+    while s.pending.len() >= IN_FLIGHT { v.join_part(mut s)? }
+    let whole = n == s.tail.len()
+    let rest: Vec<u8> = Vec.with_capacity(if whole { if s.streaming { part_size(s.parts.len() + 1) } else { 0 } } else { s.tail.len() - n })
+    if !whole { rest.push_bytes(s.tail[n..s.tail.len()]) }
+    let body = std.mem.replace(mut s.tail, move rest)
+    if !whole { body = base.copy_of(body[0..n]) }
+    // The part's bytes stay counted until its worker has sent them.
+    let moved = std.num.min(s.charged, n)
+    s.charged -= moved
+    let _ = v.buffered.fetch_add(n - moved, .AcqRel)
+    let ticket = v.tickets.fetch_add(1, .AcqRel)
+    s.pending.push(Flight { ticket, index: s.parts.len() })
+    s.parts.push("")
     s.tail_start += n
+    let job = Job { put: true, ticket, key: s.key.clone(), id: s.id.clone(), number: s.parts.len(), body: move body, from: 0, len: 0 }
+    if v.jobs.try_send(move job) is .Err(_) { s.failed = EIO; s.pending.clear(); fail FsErr { errno: EIO } }
 }
 
 /// Writes the whole object. The ETag, and whether the buffer still holds all of the file.
-fn Backend.commit(b: Backend, mut s: Stage) -> (str, bool) needs { base.Outbound, std.sys.Clock } fails { FsErr } {
+fn Vfs.commit(v: Vfs, mut s: Stage) -> (str, bool) needs { base.Outbound, std.sys.Clock } fails { FsErr } {
+    if s.failed != 0 { fail FsErr { errno: s.failed } }
     if s.id.is_empty() && s.tail.len() <= PART {
-        let etag = b.put(s.key, s.tail.clone())?
+        let etag = v.backend.put(s.key, s.tail.clone())?
         s.dirty = false
         return (etag, true)
     }
-    while !s.tail.is_empty() { b.push_part(mut s, std.num.min(part_size(s.parts.len()), s.tail.len()))? }
-    let etag = b.complete_upload(s.key, s.id, s.parts)?
+    if s.id.is_empty() { s.id = v.backend.start_upload(s.key)? }
+    s.streaming = false
+    // Each part is copied out of the buffer once, however many there are.
+    let all: Vec<u8> = std.mem.replace(mut s.tail, [])
+    let from: u64 = 0
+    while from < all.len() {
+        let n = std.num.min(part_size(s.parts.len()), all.len() - from)
+        s.tail = if n == all.len() { std.mem.replace(mut all, []) } else { base.copy_of(all[from..from + n]) }
+        if (try v.send_part(mut s, n)) is .Err(e) { s.failed = e.errno; fail e }
+        from += n
+    }
+    v.join_parts(mut s)?
+    let etag = v.backend.complete_upload(s.key, s.id, s.parts)?
     s.dirty = false
     (etag, false)
 }
