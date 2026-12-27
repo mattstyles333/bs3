@@ -235,6 +235,7 @@ priv fn with_docs(move q: base.MetaReq, ver: u64) -> base.MetaReq {
         .CommitIn { req, change, term, .. } => .CommitIn { req, docs: ver, change: move change, term },
         .Lookup { bucket, key, vid, .. } => .Lookup { bucket: move bucket, key: move key, vid: move vid, docs: ver },
         .List { q, .. } => .List { q: move q, docs: ver },
+        .LookupMany { bucket, keys, .. } => .LookupMany { bucket: move bucket, keys: move keys, docs: ver },
         other => other,
     }
 }
