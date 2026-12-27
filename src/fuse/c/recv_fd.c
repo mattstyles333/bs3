@@ -1,4 +1,5 @@
-/* The two calls `fusermount3` needs that Blood cannot make: a socketpair and `SCM_RIGHTS`. */
+/* The calls Blood cannot make: the socketpair and `SCM_RIGHTS` that `fusermount3` needs, and a `writev` of
+   two borrowed slices. */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -7,6 +8,7 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/types.h>
+#include <sys/uio.h>
 #include <unistd.h>
 
 /* `out` gets two native ints: ours (close-on-exec), then the child's (inherited by exec). */
@@ -57,4 +59,13 @@ int bs3_recv_fd(int sock) {
     int fd;
     memcpy(&fd, CMSG_DATA(c), sizeof fd);
     return fd;
+}
+
+/* A `/dev/fuse` reply must arrive in one write. */
+long long bs3_fuse_reply(int fd, const uint8_t *header, size_t header_len, const uint8_t *payload, size_t payload_len) {
+    struct iovec iov[2] = {
+        {.iov_base = (void *)header, .iov_len = header_len},
+        {.iov_base = (void *)payload, .iov_len = payload_len},
+    };
+    return writev(fd, iov, payload_len ? 2 : 1);
 }

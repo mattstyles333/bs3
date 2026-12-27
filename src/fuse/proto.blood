@@ -43,11 +43,13 @@ pub const OP_RENAME2: u32 = 45
 pub const ASYNC_READ: u32 = 1
 pub const BIG_WRITES: u32 = 32
 pub const DONT_MASK: u32 = 64
+/// The kernel drops a file's cached pages when its size or modification time changes.
+pub const AUTO_INVAL_DATA: u32 = 4096
 pub const DO_READDIRPLUS: u32 = 8192
 pub const READDIRPLUS_AUTO: u32 = 16384
 pub const PARALLEL_DIROPS: u32 = 262144
 pub const MAX_PAGES: u32 = 4194304
-pub const WANTED_FLAGS: u32 = ASYNC_READ | BIG_WRITES | DONT_MASK | DO_READDIRPLUS | READDIRPLUS_AUTO | PARALLEL_DIROPS | MAX_PAGES
+pub const WANTED_FLAGS: u32 = ASYNC_READ | BIG_WRITES | DONT_MASK | AUTO_INVAL_DATA | DO_READDIRPLUS | READDIRPLUS_AUTO | PARALLEL_DIROPS | MAX_PAGES
 
 const FATTR_MODE: u32 = 1
 const FATTR_SIZE: u32 = 8
@@ -184,7 +186,7 @@ pub fn parse(opcode: u32, b: [u8]) -> Request fails { Bad } {
         need(b, 8)?
         let count = u32_at(b, 0).to_u64()
         need(b, 8 + count * 16)?
-        let items: Vec<(u64, u64)> = []
+        let items: Vec<(u64, u64)> = Vec.with_capacity(count)
         for i in 0..count { items.push((u64_at(b, 8 + i * 16), u64_at(b, 16 + i * 16))) }
         .BatchForget { items }
     } else if opcode == OP_GETATTR {
@@ -304,8 +306,8 @@ pub fn encode_init(o: InitOut, mut out: std.bytes.Bytes) {
     out.push_u32_le(o.minor)
     out.push_u32_le(o.max_readahead)
     out.push_u32_le(o.flags)
-    out.push_u16_le(64) // max_background
-    out.push_u16_le(48) // congestion_threshold
+    out.push_u16_le(128) // max_background
+    out.push_u16_le(96) // congestion_threshold
     out.push_u32_le(o.max_write)
     out.push_u32_le(1) // time_gran
     out.push_u16_le(o.max_pages)
@@ -390,7 +392,7 @@ pub fn encode_dirent(d: DirEntry, plus: bool, mut out: std.bytes.Bytes) {
     let kind = if d.kind > 15 { d.kind >> 12 } else { d.kind }
     if plus {
         if d.attr is .Some(a) {
-            encode_entry(EntryOut { ino: d.ino, generation: 0, entry_ttl_s: 1, attr_ttl_s: 1, attr: a }, mut out)
+            encode_entry(EntryOut { ino: d.ino, generation: 0, entry_ttl_s: d.ttl_s, attr_ttl_s: d.ttl_s, attr: a }, mut out)
         } else {
             pad(mut out, ENTRY_OUT_LEN)
         }

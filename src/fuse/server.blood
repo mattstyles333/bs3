@@ -4,6 +4,7 @@ const EINTR: i32 = 4
 const EAGAIN: i32 = 11
 const ENODEV: i32 = 19
 const MOST_WORKERS: u64 = 32
+const REPLY_CAPACITY: u64 = 8192
 
 const ON_DEVICE: u64 = 1
 const ON_SIGNAL: u64 = 2
@@ -11,7 +12,8 @@ const ON_DONE: u64 = 3
 
 /// What a request is answered with.
 priv enum Reply {
-    Data { body: std.bytes.Bytes },
+    /// The answer is in the worker's `out` buffer.
+    Data,
     /// Read data, as the handler gave it.
     Raw { data: Vec<u8> },
     Fail { errno: i32 },
@@ -21,44 +23,39 @@ priv enum Reply {
     Last,
 }
 
-priv fn empty() -> Reply { .Data { body: std.bytes.Bytes.new() } }
-
-priv fn entry_reply(e: EntryOut) -> Reply {
-    let body = std.bytes.Bytes.new()
-    encode_entry(e, mut body)
-    .Data { body }
+priv fn entry_reply(e: EntryOut, mut out: std.bytes.Bytes) -> Reply {
+    encode_entry(e, mut out)
+    .Data
 }
 
-priv fn attr_reply(a: Attr, ttl_s: u64) -> Reply {
-    let body = std.bytes.Bytes.new()
-    encode_attr_out(a, ttl_s, mut body)
-    .Data { body }
+priv fn attr_reply(a: Attr, ttl_s: u64, mut out: std.bytes.Bytes) -> Reply {
+    encode_attr_out(a, ttl_s, mut out)
+    .Data
 }
 
-priv fn open_reply(o: OpenOut) -> Reply {
-    let body = std.bytes.Bytes.new()
-    encode_open(o, mut body)
-    .Data { body }
+priv fn open_reply(o: OpenOut, mut out: std.bytes.Bytes) -> Reply {
+    encode_open(o, mut out)
+    .Data
 }
 
-priv fn listing(ino: u64, fh: u64, offset: u64, size: u32, plus: bool) -> Reply needs { Handler } fails { FuseErr } {
+priv fn listing(ino: u64, fh: u64, offset: u64, size: u32, plus: bool, mut out: std.bytes.Bytes) -> Reply needs { Handler } fails { FuseErr } {
     // The most that could fit: one-letter names.
     let most = size.to_u64() / dirent_len(1, plus)
     let entries = Handler.readdir(ino, fh, offset, plus, most)?
-    let body = std.bytes.Bytes.new()
     let full = false
     for d in entries {
-        if !full && body.len() + dirent_len(d.name.len(), plus) > size.to_u64() { full = true }
-        if !full { encode_dirent(d, plus, mut body) }
+        if !full && out.len() + dirent_len(d.name.len(), plus) > size.to_u64() { full = true }
+        if !full { encode_dirent(d, plus, mut out) }
         // The kernel takes no reference on these, so give the handler's back.
         if plus && d.attr.is_some() && (full || d.name == "." || d.name == "..") { Handler.forget(d.ino, 1) }
     }
-    .Data { body }
+    .Data
 }
 
-priv fn answer(node: u64, req: Request, body: [u8]) -> Reply needs { Handler, std.sys.Clock } fails { FuseErr } {
+/// `out` comes in empty. A `.Data` reply is what was written to it.
+priv fn answer(node: u64, req: Request, body: [u8], mut out: std.bytes.Bytes) -> Reply needs { Handler, std.sys.Clock } fails { FuseErr } {
     match req {
-        .Lookup { name } => entry_reply(Handler.lookup(node, name)?),
+        .Lookup { name } => entry_reply(Handler.lookup(node, name)?, mut out),
         .Forget { nlookup } => {
             Handler.forget(node, nlookup)
             .Silent
@@ -69,64 +66,61 @@ priv fn answer(node: u64, req: Request, body: [u8]) -> Reply needs { Handler, st
         }
         .Getattr { fh } => {
             let (attr, ttl) = Handler.getattr(node, fh)?
-            attr_reply(attr, ttl)
+            attr_reply(attr, ttl, mut out)
         }
         .Setattr { set } => {
             let mtime = if set.mtime_now { Option<u64>.Some(std.sys.Clock.now() / 1_000_000_000) } else { set.mtime_s }
             let (attr, ttl) = Handler.setattr(node, set.size, set.mode, mtime, set.fh)?
-            attr_reply(attr, ttl)
+            attr_reply(attr, ttl, mut out)
         }
-        .Mkdir { name, mode } => entry_reply(Handler.mkdir(node, name, mode)?),
+        .Mkdir { name, mode } => entry_reply(Handler.mkdir(node, name, mode)?, mut out),
         .Unlink { name } => {
             Handler.unlink(node, name)?
-            empty()
+            Reply.Data
         }
         .Rmdir { name } => {
             Handler.rmdir(node, name)?
-            empty()
+            Reply.Data
         }
         .Rename { newdir, flags, name, newname } => {
             Handler.rename(node, name, newdir, newname, flags)?
-            empty()
+            Reply.Data
         }
-        .Open { flags } => open_reply(Handler.open(node, flags)?),
-        .Opendir { flags } => open_reply(Handler.opendir(node, flags)?),
+        .Open { flags } => open_reply(Handler.open(node, flags)?, mut out),
+        .Opendir { flags } => open_reply(Handler.opendir(node, flags)?, mut out),
         .Create { name, mode, flags } => {
             let (e, o) = Handler.create(node, name, mode, flags)?
-            let out = std.bytes.Bytes.new()
             encode_entry(e, mut out)
             encode_open(o, mut out)
-            .Data { body: out }
+            .Data
         }
         .Read { fh, offset, size } => {
             let data = Handler.read(node, fh, offset, size)?
             if data.len() > size.to_u64() { .Fail { errno: EIO } } else { .Raw { data } }
         }
-        .Readdir { fh, offset, size, plus } => listing(node, fh, offset, size, plus)?,
+        .Readdir { fh, offset, size, plus } => listing(node, fh, offset, size, plus, mut out)?,
         .Write { fh, offset, size } => {
             let written = Handler.write(node, fh, offset, body[WRITE_IN_LEN..WRITE_IN_LEN + size.to_u64()])?
-            let out = std.bytes.Bytes.new()
             encode_written(written, mut out)
-            .Data { body: out }
+            .Data
         }
         .Flush { fh } | .Fsync { fh } => {
             Handler.flush(node, fh)?
-            empty()
+            Reply.Data
         }
         .Release { fh } => {
             Handler.release(node, fh)?
-            empty()
+            Reply.Data
         }
         .Releasedir { fh } => {
             Handler.releasedir(node, fh)?
-            empty()
+            Reply.Data
         }
-        .Fsyncdir => empty(),
+        .Fsyncdir => .Data,
         .Statfs => {
             let s = Handler.statfs(node)?
-            let out = std.bytes.Bytes.new()
             encode_statfs(s, mut out)
-            .Data { body: out }
+            .Data
         }
         // `ENOSYS` makes the kernel stop asking and allow.
         .Access { .. } | .Unknown | .Init { .. } => .Fail { errno: ENOSYS },
@@ -135,42 +129,43 @@ priv fn answer(node: u64, req: Request, body: [u8]) -> Reply needs { Handler, st
     }
 }
 
-/// One `write`, which `/dev/fuse` takes as one reply. A reply the kernel no longer waits for (`ENOENT`) is
-/// dropped.
-priv fn send(fd: i32, unique: u64, errno: i32, payload: [u8]) needs { std.os.Libc, std.sys.Stdio } {
-    let message = std.bytes.Bytes.with_capacity(OUT_HEADER_LEN + payload.len())
+/// One `writev` of the header and the payload, which `/dev/fuse` takes as one reply without the two being
+/// copied together. `header` is scratch space. A reply the kernel no longer waits for (`ENOENT`) is dropped.
+priv fn send(fd: i32, unique: u64, errno: i32, payload: [u8], mut header: std.bytes.Bytes) needs { Scm, std.sys.Stdio } {
     let error = if errno == 0 { 0 } else if errno > 0 && errno < 4096 { 0 - errno } else { 0 - EIO }
     let data = if error == 0 { payload } else { [] }
-    encode_header(OutHeader { len: (OUT_HEADER_LEN + data.len()).to_u32(), error, unique }, mut message)
-    message.push_bytes(data)
-    try { let _ = std.os.Libc.write(fd, message.view_of()) ? } catch {
+    header.clear()
+    encode_header(OutHeader { len: (OUT_HEADER_LEN + data.len()).to_u32(), error, unique }, mut header)
+    try { let _ = Scm.reply(fd, header.view_of(), header.len(), data, data.len()) ? } catch {
         std.os.Errno { code } => {
             if code != ENOENT && code != ENODEV { std.sys.Stdio.eprintln("fuse: reply failed: errno $code") }
         }
     }
 }
 
-/// Answers one request. `false` when the mount is gone.
-priv fn handle(fd: i32, request: [u8]) -> bool needs { Handler, std.os.Libc, std.sys.Clock, std.sys.Stdio } {
+/// Answers one request. `false` when the mount is gone. `header` and `out` are the worker's, reused for every
+/// request so that replies allocate nothing.
+priv fn handle(fd: i32, request: [u8], mut header: std.bytes.Bytes, mut out: std.bytes.Bytes) -> bool needs { Handler, Scm, std.sys.Clock, std.sys.Stdio } {
     let head = try parse_header(request)
     let .Ok(h) = head else { return true }
     let body = request[IN_HEADER_LEN..request.len()]
+    out.clear()
     let reply = try {
-        answer(h.nodeid, parse(h.opcode, body)?, body)?
+        answer(h.nodeid, parse(h.opcode, body)?, body, mut out)?
     } catch {
         FuseErr { errno } => Reply.Fail { errno },
         Bad {} => Reply.Fail { errno: EINVAL },
     }
     match reply {
-        .Data { body } => send(fd, h.unique, 0, body.view_of()),
-        .Raw { data } => send(fd, h.unique, 0, data.view_of()),
+        .Data => send(fd, h.unique, 0, out.view_of(), mut header),
+        .Raw { data } => send(fd, h.unique, 0, data.view_of(), mut header),
         .Fail { errno } => {
             // These never get a reply, whatever went wrong.
-            if h.opcode != OP_FORGET && h.opcode != OP_BATCH_FORGET { send(fd, h.unique, errno, []) }
+            if h.opcode != OP_FORGET && h.opcode != OP_BATCH_FORGET { send(fd, h.unique, errno, [], mut header) }
         }
         .Silent => (),
         .Last => {
-            send(fd, h.unique, 0, [])
+            send(fd, h.unique, 0, [], mut header)
             return false
         }
     }
@@ -178,7 +173,7 @@ priv fn handle(fd: i32, request: [u8]) -> bool needs { Handler, std.os.Libc, std
 }
 
 /// Reads and answers until the mount is gone. Waits in `Poll`, which leaves the pool thread to other tasks.
-priv fn work(fd: i32, size: u64) -> bool needs { Handler, std.os.Libc, std.sys.Clock, std.sys.Poll, std.sys.Stdio } {
+priv fn work(fd: i32, size: u64) -> bool needs { Handler, Scm, std.os.Libc, std.sys.Clock, std.sys.Poll, std.sys.Stdio } {
     // Whether this worker ended because the mount is gone, not because of an error.
     let gone = false
     try {
@@ -188,12 +183,15 @@ priv fn work(fd: i32, size: u64) -> bool needs { Handler, std.os.Libc, std.sys.C
         std.sys.Poll.register(mut poll, fd, std.sys.Token { raw: ON_DEVICE }, std.sys.Interest.of(.Readable))?
         let buf = std.bytes.Bytes.zeroed(size)
         let events: Vec<std.sys.PollEvent> = []
+        let header = std.bytes.Bytes.with_capacity(OUT_HEADER_LEN)
+        // Holds the largest directory reply the kernel asks for in one go without growing.
+        let out = std.bytes.Bytes.with_capacity(REPLY_CAPACITY)
         loop () {
             let into = buf.slice_mut(0, size)
             let got = try std.os.Libc.read(fd, mut into)
             match got {
                 .Ok(n) => {
-                    if n <= 0 || !handle(fd, buf.view_range(0, n.to_u64())) {
+                    if n <= 0 || !handle(fd, buf.view_range(0, n.to_u64()), mut header, mut out) {
                         gone = true
                         break
                     }
@@ -221,8 +219,9 @@ priv fn work(fd: i32, size: u64) -> bool needs { Handler, std.os.Libc, std.sys.C
 }
 
 /// The kernel's first request is `INIT`. `true` when it was answered and both sides agree.
-priv fn start(fd: i32, opts: MountOpts) -> Option<InitOut> needs { std.os.Libc, std.sys.Stdio } {
+priv fn start(fd: i32, opts: MountOpts) -> Option<InitOut> needs { Scm, std.os.Libc, std.sys.Stdio } {
     let buf = std.bytes.Bytes.zeroed(8192)
+    let header = std.bytes.Bytes.with_capacity(OUT_HEADER_LEN)
     loop () {
         let into = buf.slice_mut(0, 8192)
         let got = try std.os.Libc.read(fd, mut into)
@@ -235,18 +234,18 @@ priv fn start(fd: i32, opts: MountOpts) -> Option<InitOut> needs { std.os.Libc, 
         }
         let .Ok((h, req)) = parsed else { return .None }
         let .Init { init } = req else {
-            send(fd, h.unique, EIO, [])
+            send(fd, h.unique, EIO, [], mut header)
             return .None
         }
         let out = negotiate(init, opts.max_write, opts.max_readahead)
         if init.major < KERNEL_VERSION || (init.major == KERNEL_VERSION && init.minor < MINOR_OLDEST) {
             std.sys.Stdio.eprintln("fuse: the kernel speaks ${init.major}.${init.minor}, older than 7.31")
-            send(fd, h.unique, EIO, [])
+            send(fd, h.unique, EIO, [], mut header)
             return .None
         }
         let body = std.bytes.Bytes.new()
         encode_init(out, mut body)
-        send(fd, h.unique, 0, body.view_of())
+        send(fd, h.unique, 0, body.view_of(), mut header)
         // A newer major version gets our major back and then asks again.
         if init.major == KERNEL_VERSION { return .Some(out) }
         continue()
@@ -271,7 +270,7 @@ priv fn supervise(mut poll: std.sys.Poller, signals: std.sys.SignalWatcher, done
 }
 
 /// Runs `n` workers on their own descriptors until the mount is gone.
-priv fn run(main: i32, opts: MountOpts, size: u64, signals: std.sys.SignalWatcher) -> bool needs { Handler, std.os.Libc, std.sys.Clock, std.sys.Poll, std.sys.Signals, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+priv fn run(main: i32, opts: MountOpts, size: u64, signals: std.sys.SignalWatcher) -> bool needs { Handler, Scm, std.os.Libc, std.sys.Clock, std.sys.Poll, std.sys.Signals, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
     let n = std.num.min(std.num.max(opts.workers, 1), MOST_WORKERS)
     let poll = std.sys.Poll.open()?
     defer std.sys.Poll.close(mut poll)?
