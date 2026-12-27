@@ -163,6 +163,8 @@ priv struct Todo {
     head: Vec<u8>
     from: Option<u64>
     data: Vec<u8>
+    /// The block sums of a large shard, for `Heads`.
+    own: Vec<u32> = []
 }
 
 priv fn is_read(r: base.DiskReq) -> bool { r is .Read { .. } | .Head { .. } | .Holds { .. } | .Stat | .Check { .. } }
@@ -312,7 +314,7 @@ priv fn group(mut w: Writer, c: Cell, reqs: Vec<base.DiskReq>, i: u64, j: u64, m
                     dirty = true
                     r.kind = .Large
                     r.ext = at
-                    todo.push(Todo { id: head.blob.id, rec: r, head: move packed, from: .None, data: [] })
+                    todo.push(Todo { id: head.blob.id, rec: r, head: move packed, from: .None, data: [], own: head.own.clone() })
                 } else { todo.push(Todo { id: head.blob.id, rec: r, head: move packed, from: .Some(k), data: [] }) }
                 out.push(.Stored)
             }
@@ -348,14 +350,16 @@ priv fn group(mut w: Writer, c: Cell, reqs: Vec<base.DiskReq>, i: u64, j: u64, m
                 w.order += 1
                 let r = Rec { kind: .Small, shard: head.shard, order: w.order, head: packed.len().to_u32(), len: x.got.to_u32(), ext: 0, batch: 0 }
                 let data: Vec<u8> = []
+                let own: Vec<u32> = []
                 if x.ext is .Some((at, size)) {
                     w.counts.shards += x.got
                     if blocks(x.got) < size { w.space.give(at + blocks(x.got), size - blocks(x.got)) }
                     r.kind = .Large
                     r.ext = at
                     dirty = true
+                    own = head.own.clone()
                 } else { data = std.bytes.Bytes.into_vec(std.mem.replace(mut x.tail, std.bytes.Bytes.new())) }
-                todo.push(Todo { id: head.blob.id, rec: r, head: move packed, from: .None, data: move data })
+                todo.push(Todo { id: head.blob.id, rec: r, head: move packed, from: .None, data: move data, own: move own })
                 out.push(.Stored)
             }
             .Drop { id, shard } => {
@@ -385,6 +389,7 @@ priv fn group(mut w: Writer, c: Cell, reqs: Vec<base.DiskReq>, i: u64, j: u64, m
     flush(mut w, 0, log)?
     sync_log(mut w, log)?
     let units = w.site.units()
+    let large: Vec<Known> = []
     Shared.with_mutex(c.v) { mut x =>
         for (id, k) in kill {
             if !x.index.drop(hash_of(id), k.spot.place) { continue }
@@ -394,9 +399,17 @@ priv fn group(mut w: Writer, c: Cell, reqs: Vec<base.DiskReq>, i: u64, j: u64, m
             // Only now may others write there.
             if k.ext is .Some((at, n)) && w.space.all(at, n) { w.space.give(at, n) }
         }
-        for n in 0..todo.len() { show(mut w, mut x, todo[n].id, spots[n], .None) }
+        for n in 0..todo.len() {
+            show(mut w, mut x, todo[n].id, spots[n], .None)
+            if todo[n].rec.kind is .Large {
+                let at = Found1 { spot: spots[n], no: x.segs[spots[n].place / units].no }
+                large.push(Known { id: todo[n].id, shard: todo[n].rec.shard, at, len: todo[n].rec.len.to_u64(), ext: todo[n].rec.ext, own: std.mem.replace(mut todo[n].own, []) })
+            }
+        }
         x.used = w.used()
     }
+    // So that even the first read of a large shard doesn't read the log. Never inside the view's lock.
+    if !large.is_empty() { Shared.with_mutex(c.h) { mut h => for k in move large { h.keep(move k) } } }
 }
 
 priv const DEAD_MAX: u64 = 512

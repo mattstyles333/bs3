@@ -12,9 +12,12 @@ pub struct Config {
 
 pub fn Config.for_size(size: u64) -> Config {
     let spare = std.num.min(size / 4, 1073741824)
-    Config { capacity: size - spare, segment: if size >= 17179869184 { 33554432 } else { 4194304 }, large: base.LARGE_SHARD, spare }
+    Config { capacity: size - spare, segment: if size >= 17179869184 { 33554432 } else { 4194304 }, large: if size >= 17179869184 { LOG_SHARD_END } else { base.LARGE_SHARD }, spare }
 }
 const LOG_MIN: u64 = 8
+/// With 32 MiB segments, shorter shards go into the log: no write and sync of `large`, and one read brings record and
+/// bytes. A record holds 255 units, which leaves more than 3 KiB for the head.
+const LOG_SHARD_END: u64 = 126976
 
 pub struct Paths { pub log: str, pub big: str, pub sup: str }
 priv fn paths_in(dir: str) -> Paths { Paths { log: std.path.join(dir, "log"), big: std.path.join(dir, "large"), sup: std.path.join(dir, "super") } }
