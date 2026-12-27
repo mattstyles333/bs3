@@ -5,13 +5,26 @@ namespace disk
 priv const TRIES: u64 = 8
 
 @derive(Copy, Eq)
-priv struct Found1 { spot: Spot, no: u64 }
+struct Found1 { spot: Spot, no: u64 }
 
 priv fn look(v: Shared<Mutex<View>>, id: base.BlobId, units: u64) -> Vec<Found1> {
     Shared.with_mutex(v) { mut x =>
         let out: Vec<Found1> = []
         for s in spots_of(x, id) { out.push(Found1 { spot: s, no: x.segs[s.place / units].no }) }
         out
+    }
+}
+
+/// Whether the record at `at` is still one of the blob's.
+priv fn has_spot(v: Shared<Mutex<View>>, id: base.BlobId, units: u64, at: Found1) -> bool {
+    Shared.with_mutex(v) { mut x =>
+        let h = hash_of(id)
+        let k: u64 = 0
+        while x.index.nth(h, k) is .Some(s) {
+            if s == at.spot && x.segs[s.place / units].no == at.no { return true }
+            k += 1
+        }
+        false
     }
 }
 
@@ -89,14 +102,28 @@ priv fn get(c: Cell, id: base.BlobId, shard: u8, off: u64, len: u64) -> (u64, Ve
     }?
 }
 
-priv struct Known { id: base.BlobId, shard: u8, at: Found1, len: u64, ext: u64, own: Vec<u32> }
-pub struct Heads { slots: Vec<Option<Known>> }
-priv const SLOTS: u64 = 1024
+struct Known { id: base.BlobId, shard: u8, at: Found1, len: u64, ext: u64, own: Vec<u32> }
+/// `bytes`: what the block sums in the slots take. `sweep`: the next slot to empty when they take too much.
+pub struct Heads { slots: Vec<Option<Known>>, bytes: u64 = 0, sweep: u64 = 0 }
+priv const SLOTS: u64 = 16384
+priv const MAX_BYTES: u64 = 33554432
 fn Heads.new() -> Heads { Heads { slots: [] } }
 priv fn slot_of(id: base.BlobId, shard: u8) -> u64 { (hash_of(id) ^ shard.to_u64()) % SLOTS }
-priv fn Heads.keep(mut h: Heads, move k: Known) {
+priv fn Heads.free(mut h: Heads, i: u64) {
+    if h.slots[i] is .Some(k) { h.bytes -= k.own.len() * 4 }
+    h.slots[i] = .None
+}
+fn Heads.keep(mut h: Heads, move k: Known) {
     while h.slots.len() < SLOTS { h.slots.push(.None) }
     let i = slot_of(k.id, k.shard)
+    h.free(i)
+    let add = k.own.len() * 4
+    if add > MAX_BYTES { return }
+    while h.bytes + add > MAX_BYTES {
+        h.free(h.sweep)
+        h.sweep = (h.sweep + 1) % SLOTS
+    }
+    h.bytes += add
     h.slots[i] = .Some(move k)
 }
 
@@ -118,7 +145,7 @@ priv fn known(c: Cell, id: base.BlobId, shard: u8, off: u64, len: u64) -> Option
     }
     let .Some((at, s)) = found else { return .None }
     // A segment number never repeats, so the same place is the same record.
-    if look(c.v, id, c.site.units()).contains(at) { .Some(move s) } else { .None }
+    if has_spot(c.v, id, c.site.units(), at) { .Some(move s) } else { .None }
 }
 
 priv fn right(s: Span1, move b: std.bytes.Bytes) -> Option<(u64, Vec<u8>)> {

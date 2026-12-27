@@ -135,12 +135,12 @@ priv fn read_whole(fd: std.os.Fd, at: u64, len: u64, align: u64) -> Option<std.b
     .Some(move b)
 }
 
-/// A `large` file that is open for writing. `direct` says whether `O_DIRECT` is set now, `plain` that it can't be.
+/// A `large` or `log` file that is open for writing. `direct` says whether `O_DIRECT` is set now, `plain` that it can't be.
 priv struct Held { path: str, file: std.sys.FileId, flags: i32, direct: bool, plain: bool }
 priv linear struct Idle { path: str, fd: std.os.Fd }
 
 /// What writes keep from one call to the next: a buffer for each direct write that ran at the same time as others, and
-/// the `large` files, which are closed here only when the disk is.
+/// the `large` and `log` files, which are closed here only when the disk is.
 linear struct Spare { bufs: Vec<std.bytes.Bytes>, held: Map<i32, Held>, idle: Vec<Idle> }
 
 fn Spare.shared() -> Shared<Mutex<Spare>> { Shared.new_mutex<Spare>(Spare { bufs: [], held: Map.new(), idle: Vec.new_linear<Idle>() }) }
@@ -176,12 +176,12 @@ priv fn still_there(s: Shared<Mutex<Spare>>, path: str, raw: i32) -> bool needs 
     now.is_some() && Shared.with_mutex(s, { mut x => if x.held.lookup(raw) is .Some(h) { now == .Some(h.file) } else { false } })
 }
 
-priv fn hold(s: Shared<Mutex<Spare>>, path: str, fd: std.os.Fd) needs { std.sys.Fs, Volume } {
+priv fn hold(s: Shared<Mutex<Spare>>, path: str, fd: std.os.Fd, plain: bool) needs { std.sys.Fs, Volume } {
     let raw = fd.borrow().raw_fd()
     let file: Option<std.sys.FileId> = if (try std.sys.Fs.stat_fd(fd)) is .Ok(st) { st.file_id() } else { .None }
     let flags = (try Volume.fcntl(raw, GET_FLAGS, 0)).ok()
     if file is .Some(file) && flags is .Some(flags) {
-        Shared.with_mutex(s) { mut x => x.held.insert(raw, Held { path: path.clone(), file, flags, direct: false, plain: false }) }
+        Shared.with_mutex(s) { mut x => x.held.insert(raw, Held { path: path.clone(), file, flags, direct: false, plain }) }
     }
 }
 
@@ -207,8 +207,10 @@ pub layer std.sys.Fs.Direct(move spare: Shared<Mutex<Spare>>): std.sys.Fs needs 
     let s: Shared<Mutex<Spare>> = move spare
     defer Spare.done(move s)
     fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
-        let large = std.os.target() is .Linux && (how is .ReadWrite) && path.ends_with("/large")
-        if large {
+        // `log` is held only to save the open: it always goes through the page cache.
+        let log = path.ends_with("/log")
+        let kept = std.os.target() is .Linux && (how is .ReadWrite) && (log || path.ends_with("/large"))
+        if kept {
             let had: Option<Idle> = take_idle(s, path)
             if move had is .Some(i) {
                 let fd = Idle.into_fd(move i)
@@ -222,7 +224,7 @@ pub layer std.sys.Fs.Direct(move spare: Shared<Mutex<Spare>>): std.sys.Fs needs 
         // Numbers are used again after a close.
         let raw = fd.borrow().raw_fd()
         Shared.with_mutex(s) { mut x => let _ = x.held.remove(raw) }
-        if large { hold(s, path, fd) }
+        if kept { hold(s, path, fd, log) }
         fd
     }
     fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
