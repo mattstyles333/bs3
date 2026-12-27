@@ -36,10 +36,10 @@ priv enum Page { Live, Ready, Cluster, Metrics }
 
 priv fn page(path: str) -> Option<Page> {
     match path {
-        "/s0/health/live" | "/minio/health/live" => .Some(.Live),
-        "/s0/health/ready" | "/minio/health/ready" => .Some(.Ready),
-        "/s0/health/cluster" | "/minio/health/cluster" => .Some(.Cluster),
-        "/s0/metrics" => .Some(.Metrics),
+        "/s0/health/live" | "/bs3/health/live" | "/minio/health/live" => .Some(.Live),
+        "/s0/health/ready" | "/bs3/health/ready" | "/minio/health/ready" => .Some(.Ready),
+        "/s0/health/cluster" | "/bs3/health/cluster" | "/minio/health/cluster" => .Some(.Cluster),
+        "/s0/metrics" | "/bs3/metrics" => .Some(.Metrics),
         _ => .None,
     }
 }

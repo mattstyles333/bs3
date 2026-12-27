@@ -1,0 +1,67 @@
+# The S3 API, website buckets at <bucket>.<BS3_WEB_DOMAIN>, and custom bucket domains.
+# Blood's own TLS isn't audited yet, so clients never talk to bs3 directly. The Host header reaches bs3 unchanged.
+#   BS3_WEB_DOMAIN          such as web.example.com (same value as `server --web-domain`)
+#   BS3_WEB_TLS             "internal" (default), or "CERT KEY" of a wildcard certificate. Let's Encrypt
+#                           can't issue wildcards without a DNS plugin
+#   BS3_CUSTOM_DOMAINS      regular expression of the custom domains that may get a certificate, such as
+#                           (www\.example\.com|docs\.example\.org). Unset, none does
+#   BS3_CUSTOM_TLS_ISSUER   "acme" (default, needs public port 443 mapped here) or "internal"
+{
+	admin off
+	log {
+		level WARN
+	}
+	auto_https disable_redirects
+	skip_install_trust
+	https_port {$S0_HTTPS_PORT:9443}
+	default_sni {$S0_NAME:localhost}
+	servers {
+		protocols h1 h2
+	}
+	on_demand_tls {
+		# Certificates on demand only for names that the list below allows.
+		ask http://127.0.0.1:9123/ask
+	}
+}
+
+(bs3) {
+	reverse_proxy 127.0.0.1:9000 {
+		# The signature covers the request, so the proxy must not change it.
+		flush_interval -1
+		transport http {
+			compression off
+		}
+	}
+}
+
+https://{$S0_NAME:localhost} {
+	bind {$S0_BIND:127.0.0.1}
+	tls {$S0_TLS:internal}
+	encode /s0/console/* zstd gzip
+	import bs3
+}
+
+https://*.{$BS3_WEB_DOMAIN:web.localhost} {
+	bind {$S0_BIND:127.0.0.1}
+	tls {$BS3_WEB_TLS:internal}
+	encode zstd gzip
+	import bs3
+}
+
+# Any other name: a custom bucket domain.
+https:// {
+	bind {$S0_BIND:127.0.0.1}
+	tls {
+		on_demand
+		issuer {$BS3_CUSTOM_TLS_ISSUER:acme}
+	}
+	encode zstd gzip
+	import bs3
+}
+
+http://127.0.0.1:9123 {
+	bind 127.0.0.1
+	@allowed vars_regexp {query.domain} ^({$BS3_CUSTOM_DOMAINS:none\.invalid})$
+	respond @allowed 200
+	respond 403
+}

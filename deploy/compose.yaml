@@ -1,7 +1,7 @@
 # docker compose up -d, then https://localhost:9443 on this machine only. README.md explains the settings.
 services:
   s0:
-    image: ${S0_IMAGE:-s0:0.1.0}
+    image: ${BS3_IMAGE:-${S0_IMAGE:-bs3:0.1.0}}
     restart: unless-stopped
     stop_grace_period: 30s
     read_only: true
@@ -13,6 +13,13 @@ services:
       S0_KEYS: ${S0_KEYS:-}
       S0_NAME: ${S0_NAME:-localhost}
       S0_TLS: ${S0_TLS:-internal}
+      BS3_METRICS_TOKEN: ${BS3_METRICS_TOKEN:-}
+      S0_METRICS_TOKEN: ${S0_METRICS_TOKEN:-}
+      BS3_WEB_DOMAIN: ${BS3_WEB_DOMAIN:-}
+      BS3_WEB_TLS: ${BS3_WEB_TLS:-internal}
+      BS3_CUSTOM_DOMAINS: ${BS3_CUSTOM_DOMAINS:-none\.invalid}
+      BS3_CUSTOM_TLS_ISSUER: ${BS3_CUSTOM_TLS_ISSUER:-acme}
+      BS3_WAN: ${BS3_WAN:-}
     ports:
       - "${S0_PUBLISH:-127.0.0.1:9443}:9443"
     volumes:

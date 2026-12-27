@@ -1,4 +1,10 @@
-# Installing s0
+# Installing BS3
+
+BS3 is a fork of [s0](https://github.com/subplanehq/s0) (Apache 2.0). Service, file and `S0_*` names below are still s0's, and work. The images are tagged `bs3:0.1.0` and `s0:0.1.0`.
+
+Containers also take `BS3_METRICS_TOKEN`, `BS3_ZONE`, `BS3_WEB_DOMAIN` (switches to `Caddyfile.website`), `BS3_WEB_TLS`, `BS3_CUSTOM_DOMAINS`, `BS3_CUSTOM_TLS_ISSUER` and `BS3_WAN`. All are off unless set.
+
+For Kubernetes with the BS3 names, use `kubernetes/bs3-single.yaml`, `bs3-cluster.yaml` or `bs3-multisite.yaml`, with secrets `bs3-root`, `bs3-keys`, `bs3-tls` in place of the `s0-` ones below, and optionally `kubectl create secret generic bs3-metrics --from-literal=token=$(openssl rand -hex 24)`.
 
 s0 is a preview, and nothing is published yet, so build the packages first. This needs Blood 0.0.22 and Docker:
 

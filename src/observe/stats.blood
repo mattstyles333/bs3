@@ -1,0 +1,51 @@
+namespace observe
+
+// Parts report labelled values through the same `base.Msg.Stats` pairs as everything else. A name is
+// `<kind>|<labels...>`. Build the names only with the functions here, so that `metrics` can read them.
+
+/// Upper bounds of the latency buckets, in milliseconds.
+pub fn latency_bounds_ms() -> Vec<u64> { [1, 5, 10, 25, 50, 100, 250, 500, 1000, 5000] }
+
+/// Requests of one S3 operation and how long they took. Counts only go up.
+pub struct Latency {
+    pub within: Vec<u64>
+    pub count: u64
+    pub sum_ms: u64
+}
+
+pub fn Latency.new() -> Latency {
+    let within: Vec<u64> = []
+    for _ in 0..latency_bounds_ms().len() { within.push(0) }
+    Latency { within, count: 0, sum_ms: 0 }
+}
+
+pub fn Latency.record(mut l: Latency, ms: u64) {
+    let bounds = latency_bounds_ms()
+    for i in 0..bounds.len() { if ms <= bounds[i] { l.within[i] += 1 } }
+    l.count += 1
+    l.sum_ms += ms
+}
+
+/// Adds the pairs of one operation, such as "GetObject", to a `Stats` report.
+pub fn Latency.report(l: Latency, op: str, mut to: Vec<(str, u64)>) {
+    let bounds = latency_bounds_ms()
+    for i in 0..bounds.len() { to.push(("lat|${bounds[i]}|$op", l.within[i])) }
+    to.push(("op|$op", l.count))
+    to.push(("latsum|$op", l.sum_ms))
+}
+
+/// Size and free space of one disk of this machine.
+pub fn report_disk(disk: u32, size: u64, free: u64, mut to: Vec<(str, u64)>) {
+    to.push(("disksize|$disk", size))
+    to.push(("diskfree|$disk", free))
+}
+
+/// How many lost zones never cost a confirmed object.
+pub fn report_zone_promise(promise: u64, mut to: Vec<(str, u64)>) { to.push(("zonepromise|", promise)) }
+
+/// State of replication to one target.
+pub fn report_replication(target: str, lag_ms: u64, pending: u64, errors: u64, mut to: Vec<(str, u64)>) {
+    to.push(("repllag|$target", lag_ms))
+    to.push(("replpending|$target", pending))
+    to.push(("replerrors|$target", errors))
+}
