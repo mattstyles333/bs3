@@ -2,7 +2,7 @@
 
 BS3 is a fork of [s0](https://github.com/subplanehq/s0) (Apache 2.0). Service, file and `S0_*` names below are still s0's, and work. The images are tagged `bs3:0.1.0` and `s0:0.1.0`.
 
-Containers also take `BS3_METRICS_TOKEN`, `BS3_ZONE`, `BS3_WEB_DOMAIN` (switches to `Caddyfile.website`), `BS3_WEB_TLS`, `BS3_CUSTOM_DOMAINS`, `BS3_CUSTOM_TLS_ISSUER` and `BS3_WAN`. All are off unless set.
+Containers also take `BS3_METRICS_TOKEN`, `BS3_ZONE`, `BS3_WEB_DOMAIN` (switches to `Caddyfile.website`), `BS3_WEB_TLS`, `BS3_CUSTOM_DOMAINS`, `BS3_CUSTOM_TLS_ISSUER`, `BS3_WAN` and `BS3_CADDYFILE` (the proxy's configuration file in place of the built-in choice, such as `/etc/s0/Caddyfile.cloudflare`). All are off unless set.
 
 For Kubernetes with the BS3 names, use `kubernetes/bs3-single.yaml`, `bs3-cluster.yaml` or `bs3-multisite.yaml`, with secrets `bs3-root`, `bs3-keys`, `bs3-tls` in place of the `s0-` ones below, and optionally `kubectl create secret generic bs3-metrics --from-literal=token=$(openssl rand -hex 24)`.
 
@@ -13,6 +13,62 @@ deploy/build.sh     # the image s0:0.1.0 and .blood/deploy/s0-0.1.0-linux-x86_64
 ```
 
 Clients connect over HTTPS to a proxy (Caddy) that comes with s0, because Blood's own TLS isn't audited.
+
+## Serving static files via Cloudflare
+
+First give the bucket a website configuration (see the main [README](../README.md#static-websites-including-cloudflare)). Then pick one way in.
+
+Cloudflare's free Universal certificate covers `example.com` and `*.example.com`, not `*.web.example.com`. For bucket names two levels down, order an advanced certificate, or use one-level custom domains (`bs3 domain set cdn.example.com site`). Cloudflare also limits the size of an uploaded request (100 MB on the free plan), so send large uploads to BS3 another way, or in smaller parts.
+
+### Cloudflare Tunnel
+
+No inbound port is open and no certificate is needed on the machine.
+
+```sh
+bs3 server --data /mnt/disk1 --listen 127.0.0.1:9000 --proxy 127.0.0.1 --web-domain web.example.com
+```
+
+```yaml
+# /etc/cloudflared/config.yml
+tunnel: TUNNEL_ID
+credentials-file: /etc/cloudflared/TUNNEL_ID.json
+ingress:
+  - hostname: cdn.example.com
+    service: http://127.0.0.1:9000
+  - hostname: "*.web.example.com"
+    service: http://127.0.0.1:9000
+  - service: http_status:404
+```
+
+`cloudflared tunnel route dns TUNNEL_ID cdn.example.com` makes the DNS record. Leave the Host header as it is: BS3 picks the bucket from it. A tunnel hostname reaches the whole server on port 9000: any name that is not a website gets the S3 API, which still asks for signed requests unless a policy allows anonymous ones.
+
+### Proxied DNS, Full (strict), with Caddy
+
+Make a proxied (orange cloud) DNS record to the machine, set SSL/TLS to **Full (strict)**, and create an Origin CA certificate that covers the names. Put it in a folder that user 10001 can read. Then in `deploy/.env`:
+
+```sh
+S0_PUBLISH=0.0.0.0:443
+BS3_WEB_DOMAIN=web.example.com
+S0_TLS="/certs/origin.pem /certs/origin.key"       # the S3 name
+BS3_WEB_TLS="/certs/origin.pem /certs/origin.key"  # websites and custom domains
+```
+
+`compose.yaml` passes neither `BS3_CADDYFILE` nor a certificate folder, so add both in `compose.override.yaml`:
+
+```yaml
+services:
+  s0:
+    environment:
+      BS3_CADDYFILE: /etc/s0/Caddyfile.cloudflare
+    volumes:
+      - ./certs:/certs:ro
+```
+
+[Caddyfile.cloudflare](Caddyfile.cloudflare) takes the client's address from `Cf-Connecting-Ip`, from Cloudflare's addresses only. It serves custom domains with the same certificate, so `BS3_CUSTOM_DOMAINS` is not used; the certificate must name them. Bypass Cloudflare's cache for the S3 name: Cloudflare can change headers that a signature covers, so use a DNS-only record with a public certificate for S3 clients that run into that or the upload limit.
+
+Allow port 443 only from [Cloudflare's addresses](https://www.cloudflare.com/ips/): an Origin CA certificate is not trusted by browsers that go around Cloudflare. To use public certificates instead, leave `BS3_CADDYFILE` unset: `Caddyfile.website` then gets them for custom domains over ACME.
+
+Cloudflare caches by file name extension and follows `Cache-Control`. Set it on upload (`aws s3 cp --cache-control "public, max-age=3600"`), and purge Cloudflare's cache after you replace a file with a long lifetime.
 
 ## Back up the encryption key
 
