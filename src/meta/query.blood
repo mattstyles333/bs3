@@ -127,7 +127,10 @@ pub fn freed(s: State, mut c: Cache, blobs: Vec<base.BlobId>) -> Vec<Effect> fai
         let at = get(s, mut c, gone_at(b)) catch { Wait { .. } => { waits = true; continue }, _ => ? }
         let .Some(x) = at else { continue }
         if x.len() != 8 { continue }
-        for key in [gone(std.bytes.load_u64_be(x, 0), b), gone_at(b)] { out.push(.Row { key: key.clone(), val: [], dead: true, born: false, old: .Dies }) }
+        let rows = refs(s, mut c, b) catch { Wait { .. } => { waits = true; continue }, _ => ? }
+        rows.push(gone(std.bytes.load_u64_be(x, 0), b))
+        rows.push(gone_at(b))
+        for key in rows { out.push(.Row { key: key.clone(), val: [], dead: true, born: false, old: .Dies }) }
     }
     if waits { fail Wait {} }
     if !listed.is_empty() { out.push(.Freed { blobs: move listed }) }
@@ -163,17 +166,32 @@ pub fn needed(s: State, mut c: Cache, blob: base.BlobId, owner: Vec<u8>) -> bool
     let ids: Vec<u64> = []
     if s.buckets.get_view(bucket) is .Some(b) { ids.push(b.id) }
     for d in s.dropped { if d.1 == bucket { ids.push(d.0) } }
-    for id in ids {
-        let here = current(id, key)
-        let end = here.clone()
-        end.push(0)
-        for w in [(here, end), both(HISTORY, id, key), both(PART, id, key)] {
-            let sc = Scan.new(s, w.0, w.1, std.u64.MAX)
-            sc.old = true
-            while sc.next(s, mut c)? { if names(sc.val(c), w.0[0], blob) { return true } }
-        }
+    for id in ids { if holds(s, mut c, id, key, blob)? { return true } }
+    // A rename may have moved it away from its owner.
+    for r in refs(s, mut c, blob)? {
+        let .Some(to) = parse_blob_ref(r) else { return true }
+        if holds(s, mut c, to.0, to.1, blob)? { return true }
     }
     false
+}
+priv fn holds(s: State, mut c: Cache, id: u64, key: Vec<u8>, blob: base.BlobId) -> bool fails { Wait, Broken } {
+    let here = current(id, key)
+    let end = here.clone()
+    end.push(0)
+    for w in [(here, end), both(HISTORY, id, key), both(PART, id, key)] {
+        let sc = Scan.new(s, w.0, w.1, std.u64.MAX)
+        sc.old = true
+        while sc.next(s, mut c)? { if names(sc.val(c), w.0[0], blob) { return true } }
+    }
+    false
+}
+/// The `BLOB_REF` rows of `blob`.
+priv fn refs(s: State, mut c: Cache, blob: base.BlobId) -> Vec<Vec<u8>> fails { Wait, Broken } {
+    let (from, to) = blob_ref_prefix(blob)
+    let sc = Scan.new(s, from, to, std.u64.MAX)
+    let out: Vec<Vec<u8>> = []
+    while sc.next(s, mut c)? { out.push(sc.key().to_vec()) }
+    out
 }
 priv fn both(kind: u8, id: u64, key: Vec<u8>) -> (Vec<u8>, Vec<u8>) {
     let all = of_key(kind, id, key)
