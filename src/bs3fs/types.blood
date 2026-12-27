@@ -1,0 +1,10 @@
+namespace bs3fs
+
+pub struct FsAttr { pub ino: u64, pub size: u64, pub blocks: u64, pub atime_s: u64, pub mtime_s: u64, pub ctime_s: u64, pub mode: u32, pub nlink: u32, pub uid: u32, pub gid: u32, pub blksize: u32 }
+pub struct FsEntry { pub ino: u64, pub generation: u64, pub entry_ttl_s: u64, pub attr_ttl_s: u64, pub attr: FsAttr }
+/// `kind` is the `d_type` of `readdir(3)`: 4 for a directory, 8 for a file.
+pub struct FsDirEntry { pub ino: u64, pub offset: u64, pub kind: u32, pub name: str, pub attr: Option<FsAttr> }
+@derive(Copy)
+pub struct FsOpen { pub fh: u64, pub flags: u32 }
+@derive(Copy)
+pub struct FsStatfs { pub blocks: u64, pub bfree: u64, pub bavail: u64, pub files: u64, pub ffree: u64, pub bsize: u32, pub namelen: u32, pub frsize: u32 }

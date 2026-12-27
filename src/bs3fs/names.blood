@@ -1,0 +1,121 @@
+namespace bs3fs
+
+/// A directory whose last file went away would vanish with it, so it gets its marker object.
+fn Vfs.keep_dir(v: Vfs, key: str) needs { base.Outbound, std.sys.Clock } fails { FsErr } {
+    if key.is_empty() { return }
+    let prefix = v.dir_prefix(key)
+    if v.backend.list_page(prefix, "", "", 1)?.items.is_empty() { let _ = v.backend.put(prefix, [])? }
+}
+
+pub fn Vfs.unlink(v: Vfs, parent: u64, name: str) needs { base.Outbound, std.sys.Clock } fails { FsErr } {
+    v.writable()?
+    let ino = v.find(parent, name)? ?? (fail FsErr { errno: ENOENT })
+    let n = v.node(ino)?
+    if n.dir { fail FsErr { errno: EISDIR } }
+    v.writes.with { mut w =>
+        v.backend.delete(v.full(n.key))?
+        v.meta.with { mut m => m.unnamed(n.key) }
+        if w.remove(ino) is .Some(s) { v.discard(ino, s) }
+    }
+    v.keep_dir(parent_of(n.key))?
+}
+
+pub fn Vfs.mkdir(v: Vfs, parent: u64, name: str, mode: u32) -> FsEntry needs { base.Outbound, std.sys.Clock } fails { FsErr } {
+    v.writable()?
+    if v.find(parent, name)?.is_some() { fail FsErr { errno: EEXIST } }
+    let key = child_of(v.node(parent)?.key, name)?
+    let _ = v.backend.put(v.dir_prefix(key), [])?
+    let now = wall_ms()
+    let ino = v.meta.with { mut m =>
+        let ino = m.intern(key, Item { key: "", dir: true, size: 0, mtime_ms: now, etag: "" }, now)
+        m.touched(key)
+        ino
+    }
+    v.hand_out(ino)?
+}
+
+/// Whether nothing is in the directory but its own marker.
+fn Vfs.empty_dir(v: Vfs, key: str) -> bool needs { base.Outbound, std.sys.Clock } fails { FsErr } {
+    let prefix = v.dir_prefix(key)
+    for x in v.backend.list_page(prefix, "", "", 2)?.items { if x.key != prefix { return false } }
+    !v.meta.with { mut m =>
+        let below = "$key/"
+        let found = false
+        for k in m.names.keys_view() {
+            if k.starts_with(below) && m.names.lookup(k) is .Some(id) && m.nodes.lookup(id) is .Some(c) && c.local { found = true }
+        }
+        found
+    }
+}
+
+pub fn Vfs.rmdir(v: Vfs, parent: u64, name: str) needs { base.Outbound, std.sys.Clock } fails { FsErr } {
+    v.writable()?
+    let ino = v.find(parent, name)? ?? (fail FsErr { errno: ENOENT })
+    let n = v.node(ino)?
+    if !n.dir { fail FsErr { errno: ENOTDIR } }
+    if !v.empty_dir(n.key)? { fail FsErr { errno: ENOTEMPTY } }
+    v.backend.delete(v.dir_prefix(n.key))?
+    v.meta.with { mut m => m.unnamed(n.key); let _ = m.listings.remove(ino) }
+    v.keep_dir(parent_of(n.key))?
+}
+
+/// Copies everything first and deletes after that, so a failure loses nothing.
+fn Vfs.copy_tree(v: Vfs, from: str, to: str) needs { base.Outbound, std.sys.Clock } fails { FsErr } {
+    let keys: Vec<str> = []
+    let token = ""
+    loop {
+        let page = v.backend.list_page(from, "", token, 1000)?
+        for x in page.items { keys.push(x.key.clone()) }
+        if keys.len() > LIST_MAX { fail FsErr { errno: EFBIG } }
+        if page.next.is_empty() { break }
+        token = page.next.clone()
+    }
+    for k in keys { v.backend.copy_object(k, "$to${k[from.len()..]}")? }
+    for k in keys { v.backend.delete(k)? }
+}
+
+/// `flags` are those of `renameat2(2)`: 1 refuses to replace, exchanging two names isn't possible.
+pub fn Vfs.rename(v: Vfs, parent: u64, name: str, newparent: u64, newname: str, flags: u32) needs { base.Outbound, std.sys.Clock } fails { FsErr } {
+    v.writable()?
+    if (flags & 4_294_967_294) != 0 { fail FsErr { errno: EINVAL } }
+    let ino = v.find(parent, name)? ?? (fail FsErr { errno: ENOENT })
+    let n = v.node(ino)?
+    let to = child_of(v.node(newparent)?.key, newname)?
+    if to == n.key { return }
+    if n.dir && to.starts_with("${n.key}/") { fail FsErr { errno: EINVAL } }
+    let overwrite = (flags & 1) == 0
+    if v.find(newparent, newname)? is .Some(there) {
+        if !overwrite { fail FsErr { errno: EEXIST } }
+        let t = v.node(there)?
+        if n.dir && !t.dir { fail FsErr { errno: ENOTDIR } }
+        if !n.dir && t.dir { fail FsErr { errno: EISDIR } }
+        if t.dir && !v.empty_dir(t.key)? { fail FsErr { errno: ENOTEMPTY } }
+    }
+    v.writes.with { mut w =>
+        let below = "${n.key}/"
+        let pending: Vec<u64> = []
+        v.meta.with { mut m =>
+            for id in w.keys_view() { if m.nodes.lookup(id) is .Some(c) && (id == ino || c.key.starts_with(below) || c.key == to) { pending.push(id) } }
+        }
+        let replaced: Vec<u64> = []
+        for id in pending {
+            if v.node(id)?.key == to { replaced.push(id); continue }
+            if w.remove(id) is .Some(s) { v.commit_into(mut w, id, s.clone())? }
+        }
+        let from = if n.dir { v.dir_prefix(n.key) } else { v.full(n.key) }
+        let dest = if n.dir { v.dir_prefix(to) } else { v.full(to) }
+        let done = v.backend.native && v.backend.rename_native(from, dest, Move { prefix: n.dir, overwrite })?
+        if !done {
+            if n.dir { v.copy_tree(from, dest)? } else {
+                v.backend.copy_object(from, dest)?
+                v.backend.delete(from)?
+            }
+        }
+        for id in replaced { if w.remove(id) is .Some(s) { v.discard(id, s) } }
+        v.meta.with { mut m =>
+            m.moved(n.key, to)
+            m.expire(ino)
+        }
+    }
+    v.keep_dir(parent_of(n.key))?
+}

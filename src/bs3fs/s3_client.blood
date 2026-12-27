@@ -1,0 +1,115 @@
+namespace bs3fs
+
+/// One name below a prefix, or one object.
+pub struct Item { pub key: str, pub dir: bool, pub size: u64, pub mtime_ms: u64, pub etag: str }
+
+pub struct Page { pub items: Vec<Item>, pub next: str }
+
+fn bare(etag: str) -> str { etag.replace("\"", "") }
+
+pub fn Backend.head(b: Backend, key: str) -> Option<Item> needs { base.Outbound, std.sys.Clock } fails { FsErr } {
+    let r = b.send("HEAD", b.object_path(key), [], [], [])?
+    if r.status == 404 { return .None }
+    expect_ok(r)?
+    let size = std.num.parse_u64(header_of(r, "content-length")) catch { _ => fail FsErr { errno: EIO } }
+    .Some(Item { key: key.clone(), dir: false, size, mtime_ms: bucket.parse_http_date(header_of(r, "last-modified")) ?? 0, etag: bare(header_of(r, "etag")) })
+}
+
+/// One page of `ListObjectsV2`. An empty delimiter lists everything below the prefix.
+pub fn Backend.list_page(b: Backend, prefix: str, delimiter: str, token: str, max: u64) -> Page needs { base.Outbound, std.sys.Clock } fails { FsErr } {
+    let args: Vec<(str, str)> = [("list-type", "2"), ("prefix", prefix.clone()), ("max-keys", "$max")]
+    if !delimiter.is_empty() { args.push(("delimiter", delimiter.clone())) }
+    if !token.is_empty() { args.push(("continuation-token", token.clone())) }
+    let r = b.send("GET", b.bucket_path(), args, [], [])?
+    expect_ok(r)?
+    let doc = try { bucket.read(r.body)? } catch { std.Malformed { .. } => fail FsErr { errno: EIO } }
+    let items: Vec<Item> = []
+    for n in doc.kids {
+        if n.name == "Contents" {
+            let size = std.num.parse_u64(n.get_text("Size") ?? "0") ?? 0
+            items.push(Item { key: n.get_text("Key") ?? "", dir: false, size, mtime_ms: bucket.parse_time(n.get_text("LastModified") ?? "") ?? 0, etag: bare(n.get_text("ETag") ?? "") })
+        } else if n.name == "CommonPrefixes" {
+            items.push(Item { key: n.get_text("Prefix") ?? "", dir: true, size: 0, mtime_ms: 0, etag: "" })
+        }
+    }
+    let next = if (doc.get_text("IsTruncated") ?? "") == "true" { doc.get_text("NextContinuationToken") ?? "" } else { "" }
+    Page { items, next }
+}
+
+/// Bytes `from..from + len`, fewer at the end of the object.
+pub fn Backend.get_range(b: Backend, key: str, from: u64, len: u64) -> Vec<u8> needs { base.Outbound, std.sys.Clock } fails { FsErr } {
+    if len == 0 { return [] }
+    let r = b.send("GET", b.object_path(key), [], [("range", "bytes=$from-${from + len - 1}")], [])?
+    if r.status == 416 { return [] }
+    expect_ok(r)?
+    if r.status == 206 { return r.body.clone() }
+    if from >= r.body.len() { return [] }
+    base.copy_of(r.body[from..std.num.min(r.body.len(), from + len)])
+}
+
+pub fn Backend.put(b: Backend, key: str, move body: Vec<u8>) -> str needs { base.Outbound, std.sys.Clock } fails { FsErr } {
+    let r = b.send("PUT", b.object_path(key), [], [], move body)?
+    expect_ok(r)?
+    bare(header_of(r, "etag"))
+}
+
+pub fn Backend.delete(b: Backend, key: str) needs { base.Outbound, std.sys.Clock } fails { FsErr } {
+    let r = b.send("DELETE", b.object_path(key), [], [], [])?
+    if r.status != 404 { expect_ok(r)? }
+}
+
+/// S3 may answer 200 and put the error in the body.
+fn expect_result(r: base.HttpReply, name: str) -> bucket.Node fails { FsErr } {
+    expect_ok(r)?
+    let doc = try { bucket.read(r.body)? } catch { std.Malformed { .. } => fail FsErr { errno: EIO } }
+    if doc.name != name { fail FsErr { errno: EIO } }
+    doc
+}
+
+pub fn Backend.copy_object(b: Backend, from: str, to: str) needs { base.Outbound, std.sys.Clock } fails { FsErr } {
+    let r = b.send("PUT", b.object_path(to), [], [("x-amz-copy-source", b.object_path(from))], [])?
+    let _ = expect_result(r, "CopyObjectResult")?
+}
+
+pub fn Backend.start_upload(b: Backend, key: str) -> str needs { base.Outbound, std.sys.Clock } fails { FsErr } {
+    let r = b.send("POST", b.object_path(key), [("uploads", "")], [], [])?
+    let doc = expect_result(r, "InitiateMultipartUploadResult")?
+    doc.get_text("UploadId") ?? (fail FsErr { errno: EIO })
+}
+
+/// Bytes `from..from + len` of the object itself as a part of its new upload. The part's ETag, quoted.
+pub fn Backend.copy_part(b: Backend, key: str, id: str, number: u64, from: u64, len: u64) -> str needs { base.Outbound, std.sys.Clock } fails { FsErr } {
+    let r = b.send("PUT", b.object_path(key), [("partNumber", "$number"), ("uploadId", id.clone())], [("x-amz-copy-source", b.object_path(key)), ("x-amz-copy-source-range", "bytes=$from-${from + len - 1}")], [])?
+    let doc = expect_result(r, "CopyPartResult")?
+    doc.get_text("ETag") ?? (fail FsErr { errno: EIO })
+}
+
+/// The part's ETag, with its quotes, as the completion wants it back.
+pub fn Backend.upload_part(b: Backend, key: str, id: str, number: u64, move body: Vec<u8>) -> str needs { base.Outbound, std.sys.Clock } fails { FsErr } {
+    let r = b.send("PUT", b.object_path(key), [("partNumber", "$number"), ("uploadId", id.clone())], [], move body)?
+    expect_ok(r)?
+    let etag = header_of(r, "etag")
+    if etag.is_empty() { fail FsErr { errno: EIO } }
+    etag
+}
+
+pub fn Backend.complete_upload(b: Backend, key: str, id: str, parts: Vec<str>) -> str needs { base.Outbound, std.sys.Clock } fails { FsErr } {
+    let x = std.bytes.Bytes.new()
+    x.push_str("<CompleteMultipartUpload>")
+    for i in 0..parts.len() {
+        x.push_str("<Part><PartNumber>")
+        x.push_u64(i + 1)
+        x.push_str("</PartNumber><ETag>")
+        x.push_str(parts[i])
+        x.push_str("</ETag></Part>")
+    }
+    x.push_str("</CompleteMultipartUpload>")
+    let r = b.send("POST", b.object_path(key), [("uploadId", id.clone())], [], std.bytes.Bytes.into_vec(move x))?
+    let doc = expect_result(r, "CompleteMultipartUploadResult")?
+    bare(doc.get_text("ETag") ?? "")
+}
+
+/// Best effort: what is left over, the server's lifecycle rules remove.
+pub fn Backend.abort_upload(b: Backend, key: str, id: str) -> bool needs { base.Outbound, std.sys.Clock } {
+    (try b.send("DELETE", b.object_path(key), [("uploadId", id.clone())], [], [])).is_ok()
+}
