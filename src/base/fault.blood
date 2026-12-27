@@ -23,12 +23,13 @@ pub fn s3_status(code: str) -> u32 {
         "AccessDenied" | "SignatureDoesNotMatch" | "InvalidAccessKeyId" | "RequestTimeTooSkewed" | "ExpiredToken" | "InvalidObjectState" | "AccessForbidden" => 403,
         "NoSuchKey" | "NoSuchBucket" | "NoSuchUpload" | "NoSuchVersion" | "NoSuchBucketPolicy" | "NoSuchLifecycleConfiguration"
             | "NoSuchCORSConfiguration" | "NoSuchTagSet" | "ObjectLockConfigurationNotFoundError" | "ReplicationConfigurationNotFoundError"
-            | "ServerSideEncryptionConfigurationNotFoundError" | "NoSuchObjectLockConfiguration" | "NoSuchPublicAccessBlockConfiguration" => 404,
+            | "ServerSideEncryptionConfigurationNotFoundError" | "NoSuchObjectLockConfiguration" | "NoSuchPublicAccessBlockConfiguration"
+            | "NoSuchWebsiteConfiguration" => 404,
         "MethodNotAllowed" => 405,
-        "BucketAlreadyExists" | "BucketAlreadyOwnedByYou" | "BucketNotEmpty" | "OperationAborted" | "ConditionalRequestConflict" | "InvalidBucketState" => 409,
+        "BucketAlreadyExists" | "BucketAlreadyOwnedByYou" | "BucketNotEmpty" | "OperationAborted" | "ConditionalRequestConflict" | "InvalidBucketState" | "FileExists" => 409,
         "MissingContentLength" => 411,
         "PreconditionFailed" => 412,
-        "RequestEntityTooLarge" => 413,
+        "RequestEntityTooLarge" | "TooManyKeys" => 413,
         "InvalidRange" => 416,
         "InternalError" => 500,
         "NotImplemented" => 501,

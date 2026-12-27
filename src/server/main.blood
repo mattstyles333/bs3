@@ -1,7 +1,7 @@
 namespace server
 
 /// A release that raises `control.LEVEL` gets a new number too: all machines on one release turn the new formats on.
-pub const RELEASE: str = "0.2.0"
+pub const RELEASE: str = "0.3.0"
 
 priv const LOST: str = "s0: this machine's Raft log is gone. It doesn't vote and serves no clients, but its disks still do.\ns0: if most other voters still work, it gets a new vote by itself. If they have lost theirs too: s0 restore --dry-run looks at what is there, and s0 restore brings it back"
 
@@ -11,6 +11,7 @@ pub fn main() -> u8 needs { std.sys.Host, std.os.Libc } {
         std.sys.Stdio.eprintln("s0 $RELEASE")
         return 0
     }
+    if !args.is_empty() && args[0] == "mount" { return provide { fuse.Scm, std.tasks.PoolTasks } { run_mount(args) } }
     if args.is_empty() || args[0] != "server" {
         return provide { http.DnsLookup, http.ClientFetch(cli.DIRECT), cli.Outbound.Direct } { cli.run_command(args) }
     }
@@ -21,6 +22,10 @@ pub fn main() -> u8 needs { std.sys.Host, std.os.Libc } {
     try {
         provide { std.tasks.PoolTasks, web.Peers.Live, disk.Volume, disk.Memory, Limits, http.DnsLookup, http.HostLookup.Cached(notify.NAMES_NS), http.ClientFetch(notify.CLIENT), notify.Outbound.Live } {
             let s = parse(args[1..], std.tasks.Tasks.width())?
+            if s.web_domain.is_empty() { let d = std.text.ascii_lower_str(std.sys.Env.var("BS3_WEB_DOMAIN") ?? ""); s.web_domain = if d.starts_with(".") { d[1..d.len()].clone() } else { d.clone() } }
+            if s.site.is_empty() { s.site = std.sys.Env.var("BS3_SITE") ?? "" }
+            if std.sys.Env.var("BS3_WAN") is .Some(v) && v == "1" { s.wan = true }
+            if std.sys.Env.var("BS3_REPLICATE_FORWARD") is .Some(v) && v == "1" { s.allow_forward = true }
             disk.share_pools(std.num.max(std.tasks.Tasks.width(), 2))
             check_port(s.listen)?
             let ring = open_keys(s)?
@@ -205,12 +210,14 @@ priv fn one_life(s: Settings, ring: crypt.Ring, signals: std.sys.SignalWatcher, 
             let r: Option<raft.Raft> = if shut { .None } else { .Some(raft.Raft.new(v.voter, move found, saved.state, seed_of_life()?)) }
             let store = DiskStore.new(move m, move r, move c, move root, ring, fixed(std.sys.Random.bytes(32)?), saved, lost, disks)
             store.life.day_ms = s.day_ms
+            store.tune(s)
             store.offered = offers.clone()
             store.gone = gone.clone()
             provide { wal.LogStore.Live(move w) } { run_all(s, own, seats, .Disks { c: move store, dirs: s.data.clone() }, cluster, ring, signals)? }
         } else {
             let store = DiskStore.new(move m, .None, move c, move root, ring, fixed(std.sys.Random.bytes(32)?), saved, .None, disks)
             store.life.day_ms = s.day_ms
+            store.tune(s)
             store.offered = offers.clone()
             store.gone = gone.clone()
             provide { LogStore.None } { run_all(s, own, seats, .Disks { c: move store, dirs: s.data.clone() }, cluster, ring, signals)? }
@@ -354,7 +361,10 @@ fn run_all(s: Settings, own: str, seats: Seats, move store: Store, cluster: Opti
             let poll = open_poll(mut wakers)?
             let w = try { web.Web.new(web.Config { lane: i.to_u32(), addr: s.listen, reuse_port: true, max_conns: conns, proxies: s.proxies.clone() })? } catch { std.Malformed { .. } => fail std.sys.io(.Invalid, "web settings") }
             let seed = try { std.sys.Random.bytes(32)? } catch { std.os.Errno { .. } => fail std.sys.io(.Invalid, "random numbers") }
-            let _ = jobs.try_send(.Gate { seat: i, poll: move poll, w: move w, c: Gateway.new(seats.node, i.to_u32(), s.domain, seed, ring.clone(), if cluster is .Some(x) { .Some(x.0.clone()) } else { .None }, if cluster is .Some(x) { x.1.root.clone() } else { .None }) })
+            let c = Gateway.new(seats.node, i.to_u32(), s.domain, seed, ring.clone(), if cluster is .Some(x) { .Some(x.0.clone()) } else { .None }, if cluster is .Some(x) { x.1.root.clone() } else { .None })
+            c.s3.web_domain = s.web_domain.clone()
+            if c.blobs.len() > 0 { c.blobs[0].set_local_zone(s.zone) }
+            let _ = jobs.try_send(.Gate { seat: i, poll: move poll, w: move w, c: move c })
         }
         let poll = open_poll(mut wakers)?
         if std.sys.Signals.poll_fd(signals) is .Some(fd) { std.sys.Poll.register(mut poll, fd.raw_fd(), SIGNALS, std.sys.Interest.of(.Readable).with(.Edge))? }

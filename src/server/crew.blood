@@ -219,6 +219,19 @@ pub fn DiskStore.new<M>(move meta: M, move r: Option<raft.Raft>, move c: control
     DiskStore { node, voter, meta: move meta, raft: move logs, control: move c, root: RootMaker.new(node, move root, ring, seed), repair: move fixer, gc: gc.Gc.new(base.at(node, .Gc), seed), life: lifecycle.Lifecycle.new(base.at(node, .Lifecycle)), mover: migrate.Migrate.new(base.at(node, .Migrate), ring, random), teller: notify.Notify.new(base.at(node, .Notify), ring, std.crypto.hmac_sha256(random, b"notify")), copier: replicate.Replicate.new(base.at(node, .Replicate), ring, saved.state), roots: [], old, rescue: move rescue, lost, quiet, last: saved.clone(), disks: disks.clone(), offered: [], gone: [], opened: false, promised: false, wrong: false, asked_for: false, began: 0, time: 0 }
 }
 
+/// What the command line says about sites and slow links.
+pub fn DiskStore.tune<M>(mut c: DiskStore<M>, s: Settings) {
+    if !s.site.is_empty() { c.copier.set_site(s.site) }
+    c.copier.set_forward(s.allow_forward)
+    if s.wan { c.control.set_timing(control.Timing.wan()) }
+    if !c.raft.is_empty() && (s.wan || s.raft_beat_ms > 0 || s.raft_patience_ms > 0) {
+        let t = if s.wan { raft.Timing.wan() } else { raft.Timing.lan() }
+        if s.raft_beat_ms > 0 { t.beat_us = s.raft_beat_ms * 1000 }
+        if s.raft_patience_ms > 0 { t.patience_us = s.raft_patience_ms * 1000 }
+        c.raft[0].set_timing(t)
+    }
+}
+
 impl<M: base.Actor> Crew for DiskStore<M> {
     fn plays(c: DiskStore<M>, to: base.Addr) -> bool { to.node == c.node && !(to.role is .Http | .S3 | .Blob | .Wal | .Disk | .Observe | .Client) }
     fn hand(mut c: DiskStore<M>, now: base.Now, move m: base.Mail, mut out: base.Out) {

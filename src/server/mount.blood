@@ -1,0 +1,90 @@
+namespace server
+
+// `bs3 mount`: the file system of `bs3fs` behind the FUSE protocol of `fuse`.
+
+priv fn attr(a: bs3fs.FsAttr) -> fuse.Attr { fuse.Attr { ino: a.ino, size: a.size, blocks: a.blocks, atime_s: a.atime_s, mtime_s: a.mtime_s, ctime_s: a.ctime_s, mode: a.mode, nlink: a.nlink, uid: a.uid, gid: a.gid, blksize: a.blksize } }
+priv fn entry(e: bs3fs.FsEntry) -> fuse.EntryOut { fuse.EntryOut { ino: e.ino, generation: e.generation, entry_ttl_s: e.entry_ttl_s, attr_ttl_s: e.attr_ttl_s, attr: attr(e.attr) } }
+priv fn opened(o: bs3fs.FsOpen) -> fuse.OpenOut { fuse.OpenOut { fh: o.fh, flags: o.flags } }
+priv fn err(e: bs3fs.FsErr) -> fuse.FuseErr { fuse.FuseErr { errno: e.errno } }
+
+priv layer Files(move w: bs3fs.Vfs): fuse.Handler needs { base.Outbound, std.sys.Clock } {
+    let v: bs3fs.Vfs = move w
+    defer bs3fs.Vfs.close(move v)
+
+    fn lookup(parent: u64, name: str) -> fuse.EntryOut fails { fuse.FuseErr } {
+        try { entry(bs3fs.Vfs.lookup(v, parent, name)?) } catch { bs3fs.FsErr { errno } => fail fuse.FuseErr { errno } }
+    }
+    fn getattr(ino: u64, fh: Option<u64>) -> (fuse.Attr, u64) fails { fuse.FuseErr } {
+        try { let (a, ttl) = bs3fs.Vfs.getattr(v, ino, fh)?; (attr(a), ttl) } catch { bs3fs.FsErr { errno } => fail fuse.FuseErr { errno } }
+    }
+    fn setattr(ino: u64, size: Option<u64>, mode: Option<u32>, mtime_s: Option<u64>, fh: Option<u64>) -> (fuse.Attr, u64) fails { fuse.FuseErr } {
+        try { let (a, ttl) = bs3fs.Vfs.setattr(v, ino, size, mode, mtime_s, fh)?; (attr(a), ttl) } catch { bs3fs.FsErr { errno } => fail fuse.FuseErr { errno } }
+    }
+    fn opendir(ino: u64, flags: u32) -> fuse.OpenOut fails { fuse.FuseErr } {
+        try { opened(bs3fs.Vfs.opendir(v, ino, flags)?) } catch { bs3fs.FsErr { errno } => fail fuse.FuseErr { errno } }
+    }
+    fn readdir(ino: u64, fh: u64, offset: u64, plus: bool, max_entries: u64) -> Vec<fuse.DirEntry> fails { fuse.FuseErr } {
+        try {
+            let out: Vec<fuse.DirEntry> = []
+            for d in bs3fs.Vfs.readdir(v, ino, fh, offset, plus, max_entries)? {
+                out.push(fuse.DirEntry { ino: d.ino, offset: d.offset, kind: d.kind, name: d.name.clone(), attr: if d.attr is .Some(a) { .Some(attr(a)) } else { .None } })
+            }
+            out
+        } catch { bs3fs.FsErr { errno } => fail fuse.FuseErr { errno } }
+    }
+    fn releasedir(ino: u64, fh: u64) fails { fuse.FuseErr } { bs3fs.Vfs.releasedir(v, ino, fh) }
+    fn open(ino: u64, flags: u32) -> fuse.OpenOut fails { fuse.FuseErr } {
+        try { opened(bs3fs.Vfs.open(v, ino, flags)?) } catch { bs3fs.FsErr { errno } => fail fuse.FuseErr { errno } }
+    }
+    fn create(parent: u64, name: str, mode: u32, flags: u32) -> (fuse.EntryOut, fuse.OpenOut) fails { fuse.FuseErr } {
+        try { let (e, o) = bs3fs.Vfs.create(v, parent, name, mode, flags)?; (entry(e), opened(o)) } catch { bs3fs.FsErr { errno } => fail fuse.FuseErr { errno } }
+    }
+    fn read(ino: u64, fh: u64, offset: u64, size: u32) -> Vec<u8> fails { fuse.FuseErr } {
+        try { bs3fs.Vfs.read(v, ino, fh, offset, size)? } catch { bs3fs.FsErr { errno } => fail fuse.FuseErr { errno } }
+    }
+    fn write(ino: u64, fh: u64, offset: u64, data: [u8]) -> u32 fails { fuse.FuseErr } {
+        try { bs3fs.Vfs.write(v, ino, fh, offset, data)? } catch { bs3fs.FsErr { errno } => fail fuse.FuseErr { errno } }
+    }
+    fn flush(ino: u64, fh: u64) fails { fuse.FuseErr } {
+        try { bs3fs.Vfs.flush(v, ino, fh)? } catch { bs3fs.FsErr { errno } => fail fuse.FuseErr { errno } }
+    }
+    fn release(ino: u64, fh: u64) fails { fuse.FuseErr } {
+        try { bs3fs.Vfs.release(v, ino, fh)? } catch { bs3fs.FsErr { errno } => fail fuse.FuseErr { errno } }
+    }
+    fn unlink(parent: u64, name: str) fails { fuse.FuseErr } {
+        try { bs3fs.Vfs.unlink(v, parent, name)? } catch { bs3fs.FsErr { errno } => fail fuse.FuseErr { errno } }
+    }
+    fn mkdir(parent: u64, name: str, mode: u32) -> fuse.EntryOut fails { fuse.FuseErr } {
+        try { entry(bs3fs.Vfs.mkdir(v, parent, name, mode)?) } catch { bs3fs.FsErr { errno } => fail fuse.FuseErr { errno } }
+    }
+    fn rmdir(parent: u64, name: str) fails { fuse.FuseErr } {
+        try { bs3fs.Vfs.rmdir(v, parent, name)? } catch { bs3fs.FsErr { errno } => fail fuse.FuseErr { errno } }
+    }
+    fn rename(parent: u64, name: str, newparent: u64, newname: str, flags: u32) fails { fuse.FuseErr } {
+        try { bs3fs.Vfs.rename(v, parent, name, newparent, newname, flags)? } catch { bs3fs.FsErr { errno } => fail fuse.FuseErr { errno } }
+    }
+    fn statfs(ino: u64) -> fuse.StatfsOut fails { fuse.FuseErr } {
+        let s = bs3fs.Vfs.statfs(v, ino)
+        fuse.StatfsOut { blocks: s.blocks, bfree: s.bfree, bavail: s.bavail, files: s.files, ffree: s.ffree, bsize: s.bsize, namelen: s.namelen, frsize: s.frsize }
+    }
+    fn forget(ino: u64, nlookup: u64) { bs3fs.Vfs.forget(v, ino, nlookup) }
+}
+
+priv fn run_mount(args: [str]) -> u8 needs { fuse.Scm, std.tasks.Tasks, std.sys.Host, std.os.Libc } {
+    provide { http.DnsLookup, http.ClientFetch(cli.DIRECT), bs3fs.Outbound.Http } {
+        try {
+            let c = bs3fs.parse_mount_args(args)?
+            // Before any thread, so that all of them inherit the blocked signals.
+            let signals = std.sys.Signals.open([.Int, .Term])?
+            defer std.sys.Signals.close(move signals)?
+            let opts = fuse.MountOpts { mountpoint: c.mountpoint.clone(), fsname: "bs3:${c.bucket}", subtype: "bs3", read_only: c.read_only, allow_other: c.allow_other, workers: c.workers, max_write: 0, max_readahead: 0 }
+            let v = bs3fs.Vfs.new(c)?
+            let code = provide { Files(move v) } { fuse.serve(opts) }
+            code
+        } catch {
+            bs3fs.BadMount { why } => { std.sys.Stdio.eprintln("bs3: $why"); 2 }
+            bs3fs.FsErr { errno } => { std.sys.Stdio.eprintln("bs3: can't read the bucket (errno $errno). Check the server, the bucket and the keys"); 1 }
+            std.sys.IoError { .. } => { std.sys.Stdio.eprintln("bs3: can't watch for signals"); 1 }
+        }
+    }
+}

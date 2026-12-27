@@ -12,6 +12,8 @@ pub enum S3Op {
     Options
     Iam, Sts
     Admin, Console
+    /// `/bs3/fs/v1/*`. The bucket is named in the request, and its handler judges it.
+    Fs
 }
 
 /// Made only by `auth.authenticate`.

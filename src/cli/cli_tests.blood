@@ -46,7 +46,7 @@ priv fn try_out(line: str, status: u32, body: str) -> (u8, str, str) needs { bas
 
 test "every command reaches the server under its name, signed, with its arguments" {
     provide { std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Env.Test, Outbound.Server() } {
-        let all: [(str, str, str); 40] = [
+        let all: [(str, str, str); 47] = [
             ("status", "status", "{}"),
             ("token create", "token.create", "{}"),
             ("token create --count 2", "token.create", "{\"count\":\"2\"}"),
@@ -80,6 +80,13 @@ test "every command reaches the server under its name, signed, with its argument
             ("target set far --kind s3 --url http://10.0.0.9:9000 --region eu-1 --inside", "target.set", "{\"name\":\"far\",\"kind\":\"s3\",\"url\":\"http://10.0.0.9:9000\",\"region\":\"eu-1\",\"inside\":\"true\",\"access\":\"far\",\"secret\":\"far-secret\"}"),
             ("target list", "target.list", "{}"),
             ("target drop hook --yes", "target.drop", "{\"name\":\"hook\"}"),
+            ("website set b --index index.html --error 404.html", "website.set", "{\"bucket\":\"b\",\"index\":\"index.html\",\"error\":\"404.html\"}"),
+            ("website get b", "website.get", "{\"bucket\":\"b\"}"),
+            ("website drop b", "website.drop", "{\"bucket\":\"b\"}"),
+            ("domain set h.example b --prefix docs/", "domain.set", "{\"host\":\"h.example\",\"bucket\":\"b\",\"prefix\":\"docs/\"}"),
+            ("domain list", "domain.list", "{}"),
+            ("domain drop h.example", "domain.drop", "{\"host\":\"h.example\"}"),
+            ("site status", "site.status", "{}"),
             ("migrate check --from http://old:9000", "migrate.check", "{\"from\":\"http://old:9000\",\"access-key\":\"old\",\"secret-key\":\"old-secret\"}"),
             ("migrate start --from http://old:9000 --bucket b", "migrate.start", "{\"from\":\"http://old:9000\",\"bucket\":\"b\",\"access-key\":\"old\",\"secret-key\":\"old-secret\"}"),
             ("migrate status", "migrate.status", "{}"),

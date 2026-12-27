@@ -6,8 +6,6 @@ BS3 is a fork of [**s0** by subplanehq](https://github.com/subplanehq/s0), under
 
 > **Pre-alpha. Don't keep your only copy of anything here.** Blood's cryptography and TLS are **unaudited**: put Caddy (included) or your own proxy in front, and treat encryption at rest as a preview. Cluster tests have run as several processes on one computer, not on separate machines.
 
-**Status of the BS3 additions:** website hosting, custom domains, WAN timings, HLC active-active replication and `bs3 mount` are being wired in for 0.3.0. Until then, `--web-domain`, `--wan` and `mount` may not exist in your build (`bs3 server --help`).
-
 ## One machine
 
 Needs Linux (x86-64-v3) and Blood 0.0.22.
@@ -41,7 +39,7 @@ Put a website configuration on a bucket (S3 `?website`: index and error document
 aws --endpoint-url https://s3.example.com s3 website s3://site --index-document index.html --error-document 404.html
 ```
 
-Set `BS3_WEB_DOMAIN=web.example.com` (the server's `--web-domain`) and point `*.web.example.com` at BS3: bucket `site` is at `https://site.web.example.com`. For a custom domain, map it to the bucket and list it in `BS3_CUSTOM_DOMAINS`; Caddy then gets its certificate on first use. See the comments in [Caddyfile.website](deploy/Caddyfile.website). A website is public to whoever can reach it.
+Set `BS3_WEB_DOMAIN=web.example.com` (the server's `--web-domain`) and point `*.web.example.com` at BS3: bucket `site` is at `https://site.web.example.com`. For a custom domain, map it to the bucket (`bs3 domain set docs.example.com site`) and list it in `BS3_CUSTOM_DOMAINS`; Caddy then gets its certificate on first use. See the comments in [Caddyfile.website](deploy/Caddyfile.website). A website is public to whoever can reach it, also if a bucket policy or public access block denies reads.
 
 ## Mount a bucket
 

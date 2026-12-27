@@ -19,6 +19,12 @@ pub struct Settings {
     pub customer_keys_over_http: bool
     pub block_customer_keys: bool
     pub day_ms: u64
+    pub web_domain: str = ""
+    pub site: str = ""
+    pub allow_forward: bool = false
+    pub wan: bool = false
+    pub raft_beat_ms: u64 = 0
+    pub raft_patience_ms: u64 = 0
 }
 
 @derive(Eq, Show)
@@ -42,6 +48,10 @@ usage: s0 server --data DIR [--data DIR ...] [--listen 127.0.0.1:9000] [--domain
   --proxy       the IP address or network of a TLS proxy in front of s0. Only from there, s0 believes X-Forwarded-For and
                 X-Forwarded-Proto. Once for each proxy.
   --domain      also accept bucket names in the host name, as in BUCKET.NAME
+  --web-domain  serve buckets with website settings at BUCKET.NAME, to anyone (or BS3_WEB_DOMAIN)
+  --site        the name of this site for replication between sites (or BS3_SITE)
+  --allow-forward              pass changes of one site on to the next (or BS3_REPLICATE_FORWARD=1)
+  --wan         timing for machines far apart (or BS3_WAN=1); --raft-beat-ms, --raft-patience-ms set it by hand
   --gateways    threads for client connections (default: one per core, at most 64)
 
   --keys FILE                  encryption keys, see `s0 help encryption`. Only the owner may be able to read the file.
@@ -67,11 +77,13 @@ pub fn parse(args: [str], cores: u64) -> Settings fails { BadSetting } {
         let name = args[i].clone()
         i += 1
         if name == "--memory" { s.memory = true; continue }
+        if name == "--wan" { s.wan = true; continue }
+        if name == "--allow-forward" { s.allow_forward = true; continue }
         if name == "--lost-keys" { s.lost_keys = true; continue }
         if name == "--encrypt-all" { s.encrypt_all = true; continue }
         if name == "--customer-keys-over-http" { s.customer_keys_over_http = true; continue }
         if name == "--block-customer-keys" { s.block_customer_keys = true; continue }
-        let known: Vec<str> = ["--data", "--lost-disk", "--listen", "--internal", "--join", "--bootstrap", "--name", "--zone", "--proxy", "--domain", "--gateways", "--keys", "--lifecycle-day"]
+        let known: Vec<str> = ["--data", "--lost-disk", "--listen", "--internal", "--join", "--bootstrap", "--name", "--zone", "--proxy", "--domain", "--gateways", "--keys", "--lifecycle-day", "--web-domain", "--site", "--raft-beat-ms", "--raft-patience-ms"]
         if !known.contains(name) { fail BadSetting { why: "unknown option $name" } }
         if i == args.len() { fail BadSetting { why: "$name needs a value" } }
         let v = args[i].clone()
@@ -99,6 +111,13 @@ pub fn parse(args: [str], cores: u64) -> Settings fails { BadSetting } {
         } else if name == "--domain" { s.domain = std.text.ascii_lower_str(v) } else if name == "--keys" {
             if !v.starts_with("/") { fail BadSetting { why: "--keys needs a full path that starts with /" } }
             s.keys = move v
+        } else if name == "--web-domain" {
+            let d = std.text.ascii_lower_str(v)
+            s.web_domain = if d.starts_with(".") { d[1..d.len()].clone() } else { d.clone() }
+        } else if name == "--site" { s.site = move v } else if name == "--raft-beat-ms" || name == "--raft-patience-ms" {
+            let n = std.num.parse_u64(v) ?? 0
+            if n == 0 || n > 600_000 { fail BadSetting { why: "$name needs a number of milliseconds from 1 to 600000" } }
+            if name == "--raft-beat-ms" { s.raft_beat_ms = n } else { s.raft_patience_ms = n }
         } else if name == "--lifecycle-day" {
             let n = std.num.parse_u64(v) ?? 0
             if n == 0 || n > 86_400 { fail BadSetting { why: "--lifecycle-day needs a number of seconds from 1 to 86400" } }
@@ -108,6 +127,7 @@ pub fn parse(args: [str], cores: u64) -> Settings fails { BadSetting } {
             if s.gates == 0 || s.gates > 64 { fail BadSetting { why: "--gateways needs a number from 1 to 64" } }
         }
     }
+    // From the environment, for containers.
     if s.memory == !s.data.is_empty() { fail BadSetting { why: "give either --memory, or --data for each data folder" } }
     for d in s.lost { if s.data.contains(d) { fail BadSetting { why: "$d is given as --data and as --lost-disk" } } }
     if !s.bootstrap.is_empty() {

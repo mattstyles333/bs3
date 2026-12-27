@@ -4,6 +4,7 @@ Package {
     deps: [
         Dep { name: "base" }
         Dep { name: "bucket" }
+        Dep { name: "observe" }
         Dep { name: "listing" }
         Dep { name: "coding" }
         Dep { name: "crypt" }

@@ -3,6 +3,7 @@ Package {
     version: "0.1.0"
     deps: [
         Dep { name: "base" }
+        Dep { name: "observe" }
         Dep { name: "place" }
     ]
     test_deps: [

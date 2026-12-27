@@ -9,7 +9,7 @@ pub const GONE: u64 = 900 * SECOND
 pub const HUNG: u64 = 60 * SECOND
 pub const SETTLE_IN: u64 = 86_400_000
 pub const SCRUB_DAYS: u64 = 30
-pub const LEVEL: u32 = 2
+pub const LEVEL: u32 = 3
 
 @derive(Copy, Eq, Show)
 pub enum Flaw {
@@ -381,6 +381,10 @@ priv fn report(mut a: Control, mut out: base.Out) {
         let (used, size) = space(a)
         out.send(base.at(a.me.node, .Meta), 0, .Read, .Control { m: .Space { used, size } })
     }
+    let gauges: Vec<(str, u64)> = []
+    for d in disks { observe.report_disk(d.0, d.1.size, d.1.size - std.num.min(d.1.used, d.1.size), mut gauges) }
+    observe.report_zone_promise(place.zone_health(a.state).zone_promise.to_u64(), mut gauges)
+    out.send(base.at(a.me.node, .Observe), 0, .Background, .Stats { stats: move gauges })
     let m = base.ControlMsg.Report { node: a.me.node, release: move release, have: mark(a.state), disks: move disks }
     let to = voter_nodes(a.state)
     for n in to { out.send(base.at(n, .Control), 0, .Read, .Control { m: m.clone() }) }

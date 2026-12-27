@@ -2,8 +2,11 @@ namespace s3
 
 priv const ADMIN: str = "/s0/admin/v1/"
 priv const CONSOLE: str = "/s0/console"
+priv const BS3_ADMIN: str = "/bs3/admin/v1/"
+priv const BS3_CONSOLE: str = "/bs3/console"
+priv const FS: str = "/bs3/fs/v1/"
 
-priv const SETTINGS: str = " versioning lifecycle cors policy tagging notification replication encryption object-lock publicAccessBlock policyStatus ownershipControls "
+priv const SETTINGS: str = " versioning lifecycle cors policy tagging notification replication encryption object-lock publicAccessBlock policyStatus ownershipControls website "
 priv const CHOICES: str = " location versions uploads uploadId delete retention legal-hold attributes list-type "
 
 priv fn cut(s: str, from: u64, to: u64) -> str { s[from..to].clone() }
@@ -130,7 +133,7 @@ priv fn known_headers(op: base.S3Op) -> str {
 priv fn has_body(op: base.S3Op) -> bool {
     match op {
         .PutObject | .UploadPart | .CompleteMultipartUpload | .DeleteObjects | .PutBucketSetting | .PutObjectTagging | .PutObjectRetention
-            | .PutObjectLegalHold | .CreateBucket | .Iam | .Sts | .Admin => true,
+            | .PutObjectLegalHold | .CreateBucket | .Iam | .Sts | .Admin | .Fs => true,
         _ => false,
     }
 }
@@ -144,7 +147,8 @@ priv fn touches_data(op: base.S3Op) -> bool {
 priv fn known_header(op: base.S3Op, name: str) -> bool {
     let n: view str = name[6..]
     if listed(" date content-sha256 security-token user-agent expected-bucket-owner request-payer sdk-checksum-algorithm ", n) { return true }
-    if n.starts_with("meta-") { return stores(op) }
+    if n.starts_with("meta-") { return stores(op) || ((op is .DeleteObject) && (n == "meta-s0-source" || n == "meta-bs3-source")) }
+    if n == "website-redirect-location" { return stores(op) }
     if n.starts_with("copy-source-server-side-encryption-customer-") { return op is .CopyObject | .UploadPartCopy }
     if n.starts_with("server-side-encryption") { return touches_data(op) }
     if has_body(op) && listed(" trailer decoded-content-length checksum-crc32 checksum-crc32c checksum-crc64nvme checksum-sha1 checksum-sha256 checksum-md5 checksum-sha512 checksum-xxhash64 checksum-xxhash3 checksum-xxhash128 checksum-algorithm ", n) { return true }
@@ -232,21 +236,33 @@ priv fn blank_req(op: base.S3Op) -> base.S3Req {
     base.S3Req { op, bucket: "", key: [], vid: .None, args: [], head: base.Head { method: "", path: "", query: "", headers: [], length: .None, peer: "", tls: false }, who: base.Identity.nobody(), token: "" }
 }
 
+priv fn bucket_redirect_ok(to: str) -> bool { bucket.valid_redirect_location(to) }
+
 priv fn bad_uri() -> base.Fault { refuse("InvalidURI", "Couldn't parse the specified URI.") }
 
 /// Leaves `head` empty. A head comes along if it must differ from the original: it then carries the `x-amz-*` arguments of
 /// a presigned URL as headers. `auth` must get the original one.
 priv fn read_request(h: base.Head, domain: str) -> Result<(base.S3Req, Option<base.Head>), base.Fault> {
     let better = join_meta(h)
-    if h.path.starts_with(CONSOLE) && (h.path.len() == CONSOLE.len() || h.path.byte(CONSOLE.len()) == '/') {
-        if h.method != "GET" && h.method != "HEAD" { return .Err(refuse("MethodNotAllowed", "")) }
-        return .Ok((base.S3Req { key: std.bytes.of_str(h.path[CONSOLE.len()..]), ..blank_req(.Console) }, .None))
+    for console in [CONSOLE, BS3_CONSOLE] {
+        if h.path.starts_with(console) && (h.path.len() == console.len() || h.path.byte(console.len()) == '/') {
+            if h.method != "GET" && h.method != "HEAD" { return .Err(refuse("MethodNotAllowed", "")) }
+            return .Ok((base.S3Req { key: std.bytes.of_str(h.path[console.len()..]), ..blank_req(.Console) }, .None))
+        }
     }
-    if h.path.starts_with(ADMIN) {
-        if h.method != "POST" { return .Err(refuse("MethodNotAllowed", "")) }
-        if !h.query.is_empty() { return .Err(refuse("InvalidArgument", "Arguments go into the body.")) }
-        if check_headers(.Admin, best(better, h)) is .Some(f) { return .Err(f.clone()) }
-        return .Ok((base.S3Req { key: std.bytes.of_str(h.path[ADMIN.len()..]), ..blank_req(.Admin) }, move better))
+    for admin in [ADMIN, BS3_ADMIN] {
+        if h.path.starts_with(admin) {
+            if h.method != "POST" { return .Err(refuse("MethodNotAllowed", "")) }
+            if !h.query.is_empty() { return .Err(refuse("InvalidArgument", "Arguments go into the body.")) }
+            if check_headers(.Admin, best(better, h)) is .Some(f) { return .Err(f.clone()) }
+            return .Ok((base.S3Req { key: std.bytes.of_str(h.path[admin.len()..]), ..blank_req(.Admin) }, move better))
+        }
+    }
+    if h.path.starts_with(FS) {
+        if h.method != "GET" && h.method != "POST" { return .Err(refuse("MethodNotAllowed", "")) }
+        if check_headers(.Fs, best(better, h)) is .Some(f) { return .Err(f.clone()) }
+        let query = try { auth.split_query(h.query)? } catch { std.Malformed { .. } => return .Err(bad_uri()) }
+        return .Ok((base.S3Req { key: std.bytes.of_str(h.path[FS.len()..]), args: move query, ..blank_req(.Fs) }, move better))
     }
     let args = try { auth.split_query(h.query)? } catch { std.Malformed { .. } => return .Err(bad_uri()) }
     let (raw, rest) = split_path(h, domain)
@@ -299,6 +315,9 @@ priv fn read_request(h: base.Head, domain: str) -> Result<(base.S3Req, Option<ba
     for a in kept {
         if a.0 != sub && !signing(a.0) && !listed(known_args(op), a.0) { return .Err(refuse("NotImplemented", "The argument ${a.0} isn't supported here.")) }
     }
+    // `/bs3/...` belongs to the server itself.
+    if op is .CreateBucket && bucket == "bs3" { return .Err(refuse("InvalidBucketName", "The specified bucket is not valid.")) }
     if check_headers(op, best(better, h)) is .Some(f) { return .Err(f.clone()) }
+    if auth.seen(best(better, h), "x-amz-website-redirect-location") is .Some(to) && !bucket_redirect_ok(to) { return .Err(refuse("InvalidRedirectLocation", "The website redirect location must start with /, http:// or https://.")) }
     .Ok((base.S3Req { bucket, key, vid, args: move kept, ..blank_req(op) }, move better))
 }

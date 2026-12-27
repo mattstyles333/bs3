@@ -1,6 +1,6 @@
 namespace auth
 
-priv const SETTINGS: [(str, str, str); 12] = [
+priv const SETTINGS: [(str, str, str); 13] = [
     ("versioning", "s3:GetBucketVersioning", "s3:PutBucketVersioning"),
     ("lifecycle", "s3:GetLifecycleConfiguration", "s3:PutLifecycleConfiguration"),
     ("cors", "s3:GetBucketCORS", "s3:PutBucketCORS"),
@@ -13,6 +13,7 @@ priv const SETTINGS: [(str, str, str); 12] = [
     ("publicAccessBlock", "s3:GetBucketPublicAccessBlock", "s3:PutBucketPublicAccessBlock"),
     ("policyStatus", "s3:GetBucketPolicyStatus", ""),
     ("ownershipControls", "s3:GetBucketOwnershipControls", "s3:PutBucketOwnershipControls"),
+    ("website", "s3:GetBucketWebsite", "s3:PutBucketWebsite"),
 ]
 
 priv fn setting_actions(r: base.S3Req) -> Vec<str> {
@@ -22,6 +23,7 @@ priv fn setting_actions(r: base.S3Req) -> Vec<str> {
             if a.0 != s.0 { continue }
             if r.op == base.S3Op.GetBucketSetting { out.push(s.1.clone()) }
             else if s.0 == "policy" && r.op == base.S3Op.DeleteBucketSetting { out.push("s3:DeleteBucketPolicy") }
+            else if s.0 == "website" && r.op == base.S3Op.DeleteBucketSetting { out.push("s3:DeleteBucketWebsite") }
             else { out.push(if s.2.is_empty() { NOBODY.clone() } else { s.2.clone() }) }
         }
         if a.0 == "acl" { out.push(if r.op == base.S3Op.GetBucketSetting { "s3:GetBucketAcl" } else { "s3:PutBucketAcl" }) }
@@ -79,6 +81,8 @@ pub fn actions(r: base.S3Req) -> Vec<str> {
         .PutObjectLegalHold => out.push("s3:PutObjectLegalHold"),
         .Iam => out.push("iam:${r.arg("Action") ?? "Unknown"}"),
         .Sts => out.push("sts:${r.arg("Action") ?? "Unknown"}"),
+        // Never judged as such: the handler judges what each request does to which bucket and key.
+        .Fs => out.push(NOBODY.clone()),
         .Admin => out.push("s0:${if r.key.is_empty() { "Unknown" } else { std.text.from_utf8_lossy(r.key) }}"),
     }
     out
