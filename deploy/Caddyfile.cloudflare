@@ -6,10 +6,12 @@
 # *.<web domain> and each custom domain. Only Cloudflare trusts it, so the DNS records must stay proxied.
 #   S0_TLS="/certs/origin.pem /certs/origin.key"       the S3 API
 #   BS3_WEB_TLS="/certs/origin.pem /certs/origin.key"  websites and custom domains
+# Custom domains need BS3_WEB_TLS set: the default "internal" makes no certificate for names not listed here.
 # Both files must be readable by the user Caddy runs as (10001 in the image).
 #
 # Cloudflare Tunnel (cloudflared) is the other way: no open port and no Origin CA certificate. Point it at this
-# proxy and add cloudflared's address to trusted_proxies, or client addresses are lost.
+# proxy (with originServerName or noTLSVerify) and add cloudflared's address to trusted_proxies in a copy of
+# this file, or client addresses are lost.
 #
 # On the S3 API name, bypass Cloudflare's cache. Cloudflare can change headers that S3 signatures cover
 # (Accept-Encoding), and limits the size of uploads; use a DNS-only record for S3 clients that run into either.
