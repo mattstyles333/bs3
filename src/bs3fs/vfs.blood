@@ -295,7 +295,8 @@ fn Vfs.handle(v: Vfs, ino: u64, write: bool) -> u64 {
 pub fn Vfs.open(v: Vfs, ino: u64, flags: u32) -> FsOpen needs { base.Outbound, std.sys.Clock } fails { FsErr } {
     let write = (flags & 3) != 0 || (flags & 512) != 0
     if write { v.writable()? }
-    let n = v.fresh(ino, false)?
+    // A writer rebuilds the object from what it believes is there, so it asks the server.
+    let n = v.fresh(ino, write)?
     if n.dir { fail FsErr { errno: EISDIR } }
     if (flags & 512) != 0 { v.truncate(ino, 0, false)? }
     FsOpen { fh: v.handle(ino, write), flags: 0 }

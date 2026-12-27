@@ -7,9 +7,11 @@ const IDLE_MAX: u64 = 32
 const IDLE_FOR_MS: u64 = 20_000
 const HEAD_MAX: u64 = 65_536
 const RECV: u64 = 262_144
-const WAIT_NS: u64 = 30_000_000_000
+/// The longest silence inside an answer. Before its first byte the call's own timeout holds, since a
+/// server may copy for minutes before it answers.
+const QUIET_MS: u64 = 30_000
 
-struct Conn { fd: i32, poll: std.sys.Poller, used_ms: u64 }
+struct Conn { fd: i32, poll: std.sys.Poller, used_ms: u64, wait_ms: u64 }
 
 struct Pool { idle: Vec<Conn>, addrs: Map<str, std.sys.SocketAddr> }
 
@@ -19,7 +21,7 @@ struct Broken { why: str, early: bool }
 fn gone(why: str) -> Broken { Broken { why: why.clone(), early: false } }
 
 fn Conn.drop(move c: Conn) needs { std.sys.Net, std.sys.Poll } {
-    let Conn { fd, poll, used_ms: _ } = c
+    let Conn { fd, poll, used_ms: _, wait_ms: _ } = c
     let p = poll
     let _ = try std.sys.Poll.close(mut p)
     std.sys.Net.close_quiet(move std.os.from_raw(fd))
@@ -34,14 +36,16 @@ fn Conn.ready(mut c: Conn, ns: u64) -> bool needs { std.sys.Poll } fails { std.s
 /// Appends at most `max` bytes of the answer. Zero once the peer closed.
 fn Conn.more(mut c: Conn, mut into: std.bytes.Bytes, max: u64) -> u64 needs { std.sys.Net, std.sys.Poll } fails { Broken } {
     try {
-        if !c.ready(WAIT_NS)? { fail gone("no answer in time") }
+        if !c.ready(c.wait_ms * 1_000_000)? { fail gone("no answer in time") }
         let f = std.os.from_raw(c.fd)
         let got = try std.sys.Net.recv_upto(f, mut into, max)
         let _ = std.os.into_raw(move f)
-        got?
+        let n = got?
+        if n > 0 { c.wait_ms = QUIET_MS }
+        n
     } catch {
         Broken { why, early } => fail Broken { why, early }
-        std.sys.IoError { .. } => fail gone("the connection broke")
+        std.sys.IoError { .. } => fail Broken { why: "the connection broke", early: true }
     }
 }
 
@@ -91,7 +95,7 @@ fn dial(addr: std.sys.SocketAddr) -> Conn needs { std.sys.Net, std.sys.Poll } fa
         fail gone("can't connect")
     }
     let raw = std.os.into_raw(move fd)
-    let c = Conn { fd: raw, poll: move poll, used_ms: 0 }
+    let c = Conn { fd: raw, poll: move poll, used_ms: 0, wait_ms: QUIET_MS }
     if (try std.sys.Poll.register(mut c.poll, raw, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))) is .Err(_) {
         Conn.drop(move c)
         fail gone("can't poll")
@@ -160,7 +164,10 @@ fn exchange(mut c: Conn, request: [u8], body: [u8], head_only: bool) -> (base.Ht
         else {
             if got.len() > HEAD_MAX { fail gone("the headers are too large") }
             let n = try c.more(mut got, RECV)
-            if (if n is .Ok(k) { k == 0 } else { true }) { fail Broken { why: "the server closed the connection", early: got.is_empty() } }
+            match n {
+                .Ok(k) => if k == 0 { fail Broken { why: "the server closed the connection", early: got.is_empty() } },
+                .Err(e) => fail Broken { why: e.why.clone(), early: e.early && got.is_empty() },
+            }
             continue
         }
         let text = std.text.from_utf8_lossy(got.view_of()[..end])
@@ -279,6 +286,7 @@ fn pooled(pool: std.sync.Mutex<Pool>, c: base.HttpCall) -> base.HttpReply needs 
                     }
                 }
             }
+            conn.wait_ms = c.timeout_ms
             let done = try exchange(mut conn, request.view_of(), c.body, head_only)
             match done {
                 .Ok((reply, keep)) => {
