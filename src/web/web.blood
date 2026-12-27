@@ -10,6 +10,10 @@ priv const TURN: u64 = 64
 pub shareable service Peers { fn of(fd: std.os.Fd) -> Option<std.sys.IpAddr>; }
 pub layer Peers.Live: Peers needs { std.os.Libc } {
     fn of(fd: std.os.Fd) -> Option<std.sys.IpAddr> {
+        // Asked once for each accepted connection. Without it, a small answer can wait 40 ms for a delayed ACK.
+        // A socket that refuses it still works, only more slowly.
+        let delayed = (try std.os.set_option(fd, std.os.IPPROTO_TCP, std.os.TCP_NODELAY, 1)).is_err()
+        let _ = delayed
         let a = std.os.SockAddrIn { len: 0, family: 0, port: 0, addr: 0, zero: [0; 120] }
         let len = std.os.SockLen { len: 128 }
         try {

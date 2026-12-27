@@ -102,11 +102,17 @@ priv fn inside(mut x: base.Xml, n: Node) {
 pub const XMLNS: str = "xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\""
 
 pub fn iso(ms: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(24)
+    push_iso(mut out, ms)
+    out.to_str() ?? ""
+}
+
+/// `iso` without a string of its own.
+pub fn push_iso(mut out: std.bytes.Bytes, ms: u64) {
     let day = std.num.min(ms / 86_400_000, 2_900_000)
     let d = std.time.civil_from_days(day.to_i64())
     let s = ms / 1000 % 86400
     let year = d.year.to_u64()
-    let out = std.bytes.Bytes.new()
     two(mut out, year / 100)
     two(mut out, year % 100)
     let rest: [(u8, u64); 5] = [('-', d.month.to_u64()), ('-', d.day.to_u64()), ('T', s / 3600), (':', s / 60 % 60), (':', s % 60)]
@@ -115,7 +121,6 @@ pub fn iso(ms: u64) -> str {
         two(mut out, x.1)
     }
     out.push_str(".000Z")
-    out.to_str() ?? ""
 }
 priv fn two(mut out: std.bytes.Bytes, n: u64) {
     out.push_byte('0' + (n / 10).to_u8())

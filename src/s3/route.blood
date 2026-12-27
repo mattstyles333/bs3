@@ -115,7 +115,7 @@ priv fn known_args(op: base.S3Op) -> str {
 priv fn known_headers(op: base.S3Op) -> str {
     match op {
         .PutObject => " tagging acl storage-class object-lock-mode object-lock-retain-until-date object-lock-legal-hold ",
-        .CreateMultipartUpload => " tagging acl storage-class object-lock-mode object-lock-retain-until-date object-lock-legal-hold checksum-algorithm checksum-type ",
+        .CreateMultipartUpload => " tagging acl storage-class object-lock-mode object-lock-retain-until-date object-lock-legal-hold checksum-algorithm checksum-type metadata-directive ",
         .CopyObject => " tagging acl storage-class object-lock-mode object-lock-retain-until-date object-lock-legal-hold checksum-algorithm copy-source metadata-directive tagging-directive copy-source-if-match copy-source-if-none-match copy-source-if-modified-since copy-source-if-unmodified-since source-expected-bucket-owner ",
         .UploadPartCopy => " copy-source copy-source-range copy-source-if-match copy-source-if-none-match copy-source-if-modified-since copy-source-if-unmodified-since source-expected-bucket-owner ",
         .CompleteMultipartUpload => " checksum-type mp-object-size ",

@@ -2,8 +2,8 @@ namespace auth
 
 /// What one gateway remembers between requests, to save repeated work: which credentials have signed correctly, and the
 /// rules of the policies it has read. Forgetting any of it changes no answer, but a new directory needs a new one.
-pub struct Memo { known: Map<str, Known>, user_rules: Map<Vec<u8>, Option<Rules>>, bucket_rules: Map<Vec<u8>, Option<Rules>> }
-pub fn Memo.new() -> Memo { Memo { known: Map.new(), user_rules: Map.new(), bucket_rules: Map.new() } }
+pub struct Memo { known: Map<str, Known>, user_rules: Map<Vec<u8>, Option<Rules>>, bucket_rules: Map<Vec<u8>, Option<Rules>>, canon: std.bytes.Bytes, text: std.bytes.Bytes }
+pub fn Memo.new() -> Memo { Memo { known: Map.new(), user_rules: Map.new(), bucket_rules: Map.new(), canon: std.bytes.Bytes.new(), text: std.bytes.Bytes.new() } }
 
 priv struct Known { key: std.crypto.HmacSha256, holder: Holder, who: base.Identity }
 

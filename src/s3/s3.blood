@@ -1,6 +1,8 @@
 namespace s3
 
-pub const WINDOW: u64 = 1048576
+pub const WINDOW: u64 = 4194304
+/// Below this window there are many at once, and each upload only takes what the blob store has room for.
+priv const CROWDED: u64 = 1048576
 priv const GRANT: u64 = 262144
 /// What all requests of one gateway may have waiting together. Each gets an equal part, but at most `WINDOW`.
 priv const HOLD: u64 = 8388608
@@ -78,7 +80,7 @@ pub struct S3 {
     pub domain: str
     /// Buckets are served as websites under `<bucket>.<web_domain>`.
     pub web_domain: str
-    latency: Vec<(str, observe.Latency)>
+    latency: Map<base.S3Op, observe.Latency>
     domains: Vec<(str, bucket.DomainBinding)>
     dir: auth.Directory
     memo: auth.Memo
@@ -114,7 +116,7 @@ pub struct S3 {
 }
 
 pub fn S3.new(me: base.Addr, move dir: auth.Directory, move ring: crypt.Ring, seed: u64) -> S3 {
-    S3 { me, latency: [], domain: "", web_domain: "", domains: [], dir: move dir, memo: auth.Memo.new(), ring: move ring, pool: std.crypto.HmacSha256.new(std.bytes.of_str("s0 s3 $seed ${me.node} ${me.lane}")), drawn: 0,
+    S3 { me, latency: Map.new(), domain: "", web_domain: "", domains: [], dir: move dir, memo: auth.Memo.new(), ring: move ring, pool: std.crypto.HmacSha256.new(std.bytes.of_str("s0 s3 $seed ${me.node} ${me.lane}")), drawn: 0,
         leader: me.node, voters: [], level: 1, session: 0, opening: false, opened_at: 0, loading: .None, want_docs: 1, last_id: 0, ops: Map.new(), uploads: Map.new(), asks: Map.new(), blobs: Map.new(), calls: Map.new(), md5: coding.Md5Many.new(), hashers: [], patient: false, checked_at: 0,
         stats_at: 0, requests: 0, errors: 0, bytes_in: 0, bytes_out: 0 }
 }
@@ -398,15 +400,11 @@ priv fn keep(mut a: S3, move b: Vec<Op>, mut out: base.Out) {
 
 /// From the request to the last thing that moved.
 priv fn timed(mut a: S3, o: Op) {
-    let shown = "${o.r.op}"
-    let name = if shown.starts_with("S3Op.") { shown[5..shown.len()].clone() } else { shown.clone() }
     let ms = (o.moved - std.num.min(o.moved, o.at.mono)) / 1000
-    for i in 0..a.latency.len() {
-        if a.latency[i].0 == name { return observe.Latency.record(mut a.latency[i].1, ms) }
-    }
+    if a.latency.modify(o.r.op, { l => observe.Latency.record(mut l, ms) }) { return }
     let l = observe.Latency.new()
     observe.Latency.record(mut l, ms)
-    a.latency.push((move name, move l))
+    a.latency.insert(o.r.op, move l)
 }
 
 priv fn drop_blobs(mut a: S3, mut o: Op, mut out: base.Out) {
@@ -561,7 +559,10 @@ priv fn upload_name(o: Op) -> str { "${o.r.bucket}/${std.enc.hex_str(o.r.key)}/$
 priv fn take_upload(mut a: S3, mut o: Op, all: Vec<base.MetaRsp>, at: u64) fails { base.Fault } {
     if o.upload.is_some() { return }
     let .Upload { obj, .. } = all[at] else { fail fault_of(all[at]) }
-    if a.uploads.len() >= 1024 { a.uploads = Map.new() }
+    if a.uploads.len() >= 1024 {
+        let oldest = a.uploads.keys_view()[0].clone()
+        let _ = a.uploads.shift_remove(oldest)
+    }
     a.uploads.insert(upload_name(o), obj.clone())
     o.upload = .Some(obj.clone())
 }
@@ -596,7 +597,7 @@ priv fn allowed(mut a: S3, mut o: Op, now: base.Now, mut out: base.Out) fails { 
         _ => {
             if (o.r.op is .CreateMultipartUpload) && o.settings is .Some(b) && crypt.begin(a.ring, b, o.r.head, draw(mut a))? is .Some(s) { o.up.envelope = s.envelope.clone() }
             if o.whole || o.ended || !has_body(o.r.op) { return step(mut a, mut o, now, mut out)? }
-            o.check = .Some(auth.Body.new(a.dir, raw(o), o.r.who)?)
+            o.check = .Some(a.memo.body(a.dir, raw(o), o.r.who)?)
             if o.r.head.length is .Some(n) && n > 2 * body_max(o.r.op) { fail too_big(o.r.op) }
             o.stage = .Body
             take_more(a, mut o, mut out)
@@ -628,7 +629,7 @@ priv fn take_more(a: S3, mut o: Op, mut out: base.Out)
     let busy = o.granted - o.got + backlog(a, o)
     let window = window(a)
     if busy >= window { return }
-    if window < WINDOW && o.up.cur != 0 {
+    if window < CROWDED && o.up.cur != 0 {
         // With many at once, nobody sends what the blob store has no room for yet.
         let most = std.num.min(window, o.up.room)
         if busy >= most || busy > window / 2 { return }
@@ -1089,7 +1090,10 @@ impl base.Actor for S3 {
         if now.mono - a.stats_at >= 1_000_000 {
             a.stats_at = now.mono
             let s: Vec<(str, u64)> = [("s3_requests", a.requests), ("s3_errors", a.errors), ("s3_bytes_in", a.bytes_in), ("s3_bytes_out", a.bytes_out), ("s3_open", a.ops.len())]
-            for x in a.latency { observe.Latency.report(x.1, x.0, mut s) }
+            for op in a.latency.keys_view() {
+                let shown = "$op"
+                if a.latency.get_view(op) is .Some(l) { observe.Latency.report(l, shown.replace("S3Op.", ""), mut s) }
+            }
             out.send(base.at(a.me.node, .Observe), 0, .Background, .Stats { stats: s })
         }
     }

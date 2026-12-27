@@ -206,25 +206,59 @@ priv fn claim_of(credential: view str, signed: view str, sig: view str, move sta
     Claim { credential, access, scope: credential[date_at..], date, aws_region: credential[region_at..service_at - 1], service, signed, sig, stamp: move stamp, at_ms, payload, token, presigned, expires_s }
 }
 
-priv fn names(signed: str, name: str) -> bool {
-    let at: u64 = 0
-    while at <= signed.len() {
-        let end = std.text.find_byte_in(signed, at, signed.len(), ';')
-        if end - at == name.len() && signed[at..end] == name { return true }
-        at = end + 1
+/// The positions of the headers in the order of their names, equal names in the order they came, so that a signed name
+/// is found without a look at every header.
+priv fn by_name(h: base.Head) -> Vec<u64> {
+    let order = Vec.with_capacity<u64>(h.headers.len())
+    for i in 0..h.headers.len() { order.push(i) }
+    order.sort_by { a, b => std.text.cmp(h.headers[a].0, h.headers[b].0) }
+    order
+}
+
+/// Where in `order` the headers of this name start.
+priv fn first_named(h: base.Head, order: Vec<u64>, name: str) -> u64 {
+    let lo: u64 = 0
+    let hi = order.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if h.headers[order[mid]].0 < name { lo = mid + 1 } else { hi = mid }
     }
-    false
+    lo
 }
 
 /// Otherwise whoever holds a presigned URL could add a copy source to it. The payload's hash is signed anyway, as the last
 /// line of the canonical request.
-priv fn all_signed(h: base.Head, signed: str) -> bool {
-    for x in h.headers { if x.0.starts_with("x-amz-") && x.0 != "x-amz-content-sha256" && !names(signed, x.0) { return false } }
+priv fn all_signed(h: base.Head, order: Vec<u64>, signed: str) -> bool {
+    let covered = Vec.with_capacity<bool>(order.len())
+    for _ in 0..order.len() { covered.push(false) }
+    let at: u64 = 0
+    while at <= signed.len() {
+        let end = std.text.find_byte_in(signed, at, signed.len(), ';')
+        let name: view str = signed[at..end]
+        at = end + 1
+        let i = first_named(h, order, name)
+        // A name that came before has marked them all.
+        while i < order.len() && !covered[i] && h.headers[order[i]].0 == name {
+            covered[i] = true
+            i += 1
+        }
+    }
+    for i in 0..order.len() {
+        let name: view str = h.headers[order[i]].0
+        if !covered[i] && name.starts_with("x-amz-") && name != "x-amz-content-sha256" { return false }
+    }
     true
 }
 
 priv fn canonical(h: base.Head, args: Vec<(str, str)>, signed: str, payload: str) -> std.bytes.Bytes fails { base.Fault } {
     let out = std.bytes.Bytes.with_capacity(1024)
+    let order = by_name(h)
+    canonical_into(mut out, h, order, args, signed, payload)?
+    out
+}
+
+priv fn canonical_into(mut out: std.bytes.Bytes, h: base.Head, order: Vec<u64>, args: Vec<(str, str)>, signed: str, payload: str) fails { base.Fault } {
+    out.clear()
     out.push_str(h.method)
     out.push_byte('\n')
     if std.text.find_byte_in(h.path, 0, h.path.len(), '%') == h.path.len() { escape(mut out, h.path, true) }
@@ -248,11 +282,12 @@ priv fn canonical(h: base.Head, args: Vec<(str, str)>, signed: str, payload: str
         out.push_str(name)
         out.push_byte(':')
         let many = false
-        for x in h.headers {
-            if x.0 != name { continue }
+        let next = first_named(h, order, name)
+        while next < order.len() && h.headers[order[next]].0 == name {
             if many { out.push_byte(',') }
             many = true
-            push_squeezed(mut out, x.1)
+            push_squeezed(mut out, h.headers[order[next]].1)
+            next += 1
         }
         if !many && name == "content-length" { if h.length is .Some(n) { out.push_u64(n) } }
         out.push_byte('\n')
@@ -261,7 +296,6 @@ priv fn canonical(h: base.Head, args: Vec<(str, str)>, signed: str, payload: str
     out.push_str(signed)
     out.push_byte('\n')
     out.push_str(payload)
-    out
 }
 
 priv fn push_squeezed(mut out: std.bytes.Bytes, s: str) {
@@ -291,12 +325,17 @@ priv fn signature(key: [u8; 32], stamp: str, scope: str, canon: [u8]) -> str {
 
 priv fn sign_with(key: std.crypto.HmacSha256, stamp: str, scope: str, canon: [u8]) -> [u8; 32] {
     let text = std.bytes.Bytes.with_capacity(256)
+    sign_into(key, stamp, scope, canon, mut text)
+}
+
+priv fn sign_into(key: std.crypto.HmacSha256, stamp: str, scope: str, canon: [u8], mut text: std.bytes.Bytes) -> [u8; 32] {
+    text.clear()
     text.push_str("AWS4-HMAC-SHA256\n")
     text.push_str(stamp)
     text.push_byte('\n')
     text.push_str(scope)
     text.push_byte('\n')
-    text.push_str(std.enc.hex_32(std.crypto.sha256(canon)))
+    for b in std.crypto.sha256(canon) { text.push_hex(b.to_u64(), 2, .Lower) }
     let k = key.fork()
     k.update(text)
     k.finish()
@@ -306,30 +345,34 @@ priv const KNOWN_MAX: u64 = 1024
 
 priv fn verify_claim(mut m: Memo, d: Directory, h: base.Head, args: Vec<(str, str)>, c: Claim, payload: str, now: base.Now) -> base.Identity fails { base.Fault } {
     if m.known.get_view_str(c.credential) is .Some(k) {
-        check_signature(k.key, h, args, c, payload)?
+        check_signature(k.key, h, args, c, payload, mut m.canon, mut m.text)?
         check_time(c, now)?
         check_token(k.holder, c.token, now)?
         return k.who.clone()
     }
     let holder = find_holder(d, c.access)?
     let key = std.crypto.HmacSha256.new(signing_key(holder.secret, c.date, c.aws_region, c.service))
-    check_signature(key, h, args, c, payload)?
+    check_signature(key, h, args, c, payload, mut m.canon, mut m.text)?
     check_time(c, now)?
     check_token(holder, c.token, now)?
     let who = identity_of(d, c.access.to_owned(), holder)?
     // Only what has signed correctly gets in, so strangers can't fill it.
     if c.credential.len() <= 256 {
-        if m.known.len() >= KNOWN_MAX { m.known = Map.new() }
+        if m.known.len() >= KNOWN_MAX {
+            let oldest = m.known.keys_view()[0].clone()
+            let _ = m.known.shift_remove(oldest)
+        }
         m.known.insert(c.credential.to_owned(), Known { key: move key, holder: move holder, who: who.clone() })
     }
     who
 }
 
-priv fn check_signature(key: std.crypto.HmacSha256, h: base.Head, args: Vec<(str, str)>, c: Claim, payload: str) fails { base.Fault } {
-    if !all_signed(h, c.signed) { fail bad("AccessDenied", "There were headers present in the request which were not signed") }
+priv fn check_signature(key: std.crypto.HmacSha256, h: base.Head, args: Vec<(str, str)>, c: Claim, payload: str, mut canon: std.bytes.Bytes, mut text: std.bytes.Bytes) fails { base.Fault } {
+    let order = by_name(h)
+    if !all_signed(h, order, c.signed) { fail bad("AccessDenied", "There were headers present in the request which were not signed") }
     let hash: view str = if c.payload.is_empty() { payload } else { c.payload }
-    let canon = canonical(h, args, c.signed, hash)?
-    if !std.crypto.ct_eq(std.enc.hex_32(sign_with(key, c.stamp, c.scope, canon)), c.sig) {
+    canonical_into(mut canon, h, order, args, c.signed, hash)?
+    if !std.crypto.ct_eq(std.enc.hex_32(sign_into(key, c.stamp, c.scope, canon, mut text)), c.sig) {
         fail bad("SignatureDoesNotMatch", "The request signature we calculated does not match the signature you provided. Check your key and signing method.")
     }
 }
