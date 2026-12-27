@@ -12,12 +12,32 @@ pub fn Vfs.unlink(v: Vfs, parent: u64, name: str) needs { base.Outbound, std.sys
     let ino = v.find(parent, name)? ?? (fail FsErr { errno: ENOENT })
     let n = v.node(ino)?
     if n.dir { fail FsErr { errno: EISDIR } }
-    v.writes.with { mut w =>
-        v.backend.delete(v.full(n.key))?
-        v.meta.with { mut m => m.unnamed(n.key) }
-        if w.remove(ino) is .Some(s) { v.discard(ino, s) }
+    let others = v.gates[ino % GATES].with { mut _g => v.delete_held(parent, ino, n)? }
+    if !others { v.keep_dir(parent_of(n.key))? }
+}
+
+/// Deletes a file's object. Whether a listing that is still trusted shows something else in its
+/// directory, which then needs no marker.
+fn Vfs.delete_held(v: Vfs, parent: u64, ino: u64, n: Node) -> bool needs { base.Outbound, std.sys.Clock } fails { FsErr } {
+    let gone = v.full(n.key)
+    v.backend.delete(gone)?
+    let now = wall_ms()
+    let ttl = v.config.attr_ttl_s * 1000
+    let others = v.meta.with { mut m =>
+        let left: Vec<Item> = []
+        let at: u64 = 0
+        if m.listings.get_view(parent) is .Some(l) && now < l.at_ms + ttl {
+            at = l.at_ms
+            for x in l.items { if x.key != gone { left.push(Item { key: x.key.clone(), dir: x.dir, size: x.size, mtime_ms: x.mtime_ms, etag: x.etag.clone() }) } }
+        }
+        m.unnamed(n.key)
+        let others = !left.is_empty()
+        // The listing stays as old as it was, less the name that went.
+        if others { m.listings.insert(parent, Listing { items: move left, at_ms: at }) }
+        others
     }
-    v.keep_dir(parent_of(n.key))?
+    if v.take(ino) is .Some(s) { v.discard(ino, move s) }
+    others
 }
 
 pub fn Vfs.mkdir(v: Vfs, parent: u64, name: str, mode: u32) -> FsEntry needs { base.Outbound, std.sys.Clock } fails { FsErr } {
@@ -91,31 +111,40 @@ pub fn Vfs.rename(v: Vfs, parent: u64, name: str, newparent: u64, newname: str, 
         if !n.dir && t.dir { fail FsErr { errno: EISDIR } }
         if t.dir && !v.empty_dir(t.key)? { fail FsErr { errno: ENOTEMPTY } }
     }
-    v.writes.with { mut w =>
-        let below = "${n.key}/"
-        let pending: Vec<u64> = []
-        v.meta.with { mut m =>
-            for id in w.keys_view() { if m.nodes.lookup(id) is .Some(c) && (id == ino || c.key.starts_with(below) || c.key == to) { pending.push(id) } }
-        }
-        let replaced: Vec<u64> = []
-        for id in pending {
-            if v.node(id)?.key == to { replaced.push(id); continue }
-            if w.remove(id) is .Some(s) { v.commit_into(mut w, id, s.clone())? }
-        }
-        let from = if n.dir { v.dir_prefix(n.key) } else { v.full(n.key) }
-        let dest = if n.dir { v.dir_prefix(to) } else { v.full(to) }
-        let done = v.backend.native && v.backend.rename_native(from, dest, Move { prefix: n.dir, overwrite })?
-        if !done {
-            if n.dir { v.copy_tree(from, dest)? } else {
-                v.backend.copy_object(from, dest)?
-                v.backend.delete(from)?
-            }
-        }
-        for id in replaced { if w.remove(id) is .Some(s) { v.discard(id, s) } }
-        v.meta.with { mut m =>
-            m.moved(n.key, to)
-            m.expire(ino)
+    v.move_held(0, ino, n, to, overwrite)?
+    v.keep_dir(parent_of(n.key))?
+}
+
+/// Takes every gate, in order, and then moves, so that no buffer is written while names change.
+fn Vfs.move_held(v: Vfs, gate: u64, ino: u64, n: Node, to: str, overwrite: bool) needs { base.Outbound, std.sys.Clock } fails { FsErr } {
+    if gate < GATES {
+        v.gates[gate].with { mut _g => v.move_held(gate + 1, ino, n, to, overwrite)? }
+        return
+    }
+    let below = "${n.key}/"
+    let ids: Vec<u64> = []
+    v.writes.with { mut w => for id in w.keys_view() { ids.push(id) } }
+    let pending: Vec<u64> = []
+    v.meta.with { mut m =>
+        for id in ids { if m.nodes.lookup(id) is .Some(c) && (id == ino || c.key.starts_with(below) || c.key == to) { pending.push(id) } }
+    }
+    let replaced: Vec<u64> = []
+    for id in pending {
+        if v.node(id)?.key == to { replaced.push(id); continue }
+        if v.take(id) is .Some(s) { v.commit_into(id, move s)? }
+    }
+    let from = if n.dir { v.dir_prefix(n.key) } else { v.full(n.key) }
+    let dest = if n.dir { v.dir_prefix(to) } else { v.full(to) }
+    let done = v.backend.native && v.backend.rename_native(from, dest, Move { prefix: n.dir, overwrite })?
+    if !done {
+        if n.dir { v.copy_tree(from, dest)? } else {
+            v.backend.copy_object(from, dest)?
+            v.backend.delete(from)?
         }
     }
-    v.keep_dir(parent_of(n.key))?
+    for id in replaced { if v.take(id) is .Some(s) { v.discard(id, move s) } }
+    v.meta.with { mut m =>
+        m.moved(n.key, to)
+        m.expire(ino)
+    }
 }

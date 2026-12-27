@@ -71,7 +71,7 @@ priv layer Files(move w: bs3fs.Vfs): fuse.Handler needs { base.Outbound, std.sys
 }
 
 priv fn run_mount(args: [str]) -> u8 needs { fuse.Scm, std.tasks.Tasks, std.sys.Host, std.os.Libc } {
-    provide { http.DnsLookup, http.ClientFetch(cli.DIRECT), bs3fs.Outbound.Http } {
+    provide { http.DnsLookup, http.ClientFetch(cli.DIRECT), bs3fs.Outbound.Pooled } {
         try {
             let c = bs3fs.parse_mount_args(args)?
             // Before any thread, so that all of them inherit the blocked signals.

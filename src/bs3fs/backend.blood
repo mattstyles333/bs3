@@ -67,7 +67,7 @@ pub fn Backend.send(b: Backend, method: str, path: str, args: Vec<(str, str)>, e
     let headers: Vec<(str, str)> = [("host", b.host.clone())]
     for h in extra { headers.push(h.clone()) }
     let head = base.Head { method: method.clone(), path: path.clone(), query: query_of(args), headers, length: .Some(body.len()), peer: "", tls: b.tls }
-    auth.sign(mut head, b.keys, std.enc.hex_str(std.crypto.sha256(body)), base.Now { mono: 0, wall: wall_ms() })
+    auth.sign(mut head, b.keys, "UNSIGNED-PAYLOAD", base.Now { mono: 0, wall: wall_ms() })
     let url = "${b.url}${head.path}"
     if !head.query.is_empty() { url.push("?"); url.push(head.query) }
     try { base.Outbound.call(base.HttpCall { url, head, body, timeout_ms: 120_000 })? } catch { base.Unreachable { .. } => fail FsErr { errno: EIO } }
@@ -101,7 +101,9 @@ fn call_http(c: base.HttpCall) -> base.HttpReply needs { http.Client } fails { b
         let a = http.Client.execute(r)?
         let headers: Vec<(str, str)> = []
         for h in a.headers.entries() { headers.push((std.text.ascii_lower_str(h.name).clone(), std.text.from_utf8_lossy(h.value.view_of()))) }
-        base.HttpReply { status: a.status.to_u32(), headers, body: a.body.clone() }
+        let status = a.status.to_u32()
+        let http.ClientResponse { body, .. } = move a
+        base.HttpReply { status, headers, body: move body }
     } catch {
         base.Unreachable { why } => fail base.Unreachable { why }
         http.ClientError.Request { kind, .. } => fail base.Unreachable { why: "$kind" },

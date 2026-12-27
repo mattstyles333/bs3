@@ -4,13 +4,20 @@ const LIST_MAX: u64 = 200_000
 const DIR_MODE: u32 = 16_877
 const FILE_MODE: u32 = 33_188
 
-/// The filesystem. All methods may be called by many workers at once. Writes to the server go one at a time.
+const GATES: u64 = 64
+
+/// The filesystem. All methods may be called by many workers at once. Writes to one file go one at a time.
 pub struct Vfs {
     pub config: MountConfig
     backend: Backend
     meta: std.sync.Mutex<Meta>
-    /// The write buffers, by inode. Taken before `meta`, never after it.
+    /// The write buffers, by inode. Held only to take one out or put it back.
     writes: std.sync.Mutex<Map<u64, Stage>>
+    /// The lock of an inode's buffer, `ino % GATES`, held across requests. A rename takes all of them.
+    /// Order: a gate, then `writes` or `meta`.
+    gates: Vec<std.sync.Mutex<u64>>
+    /// One fetch at a time for one stretch of one file, so that neighbouring reads share it.
+    fetches: Vec<std.sync.Mutex<u64>>
 }
 
 /// Asks the server which protocol it speaks, unless the mode says it.
@@ -20,14 +27,23 @@ pub fn Vfs.new(c: MountConfig) -> Vfs needs { base.Outbound, std.sys.Clock } fai
         backend.native = backend.probe_native()?
         if c.mode is .Native && !backend.native { fail FsErr { errno: EINVAL } }
     }
-    Vfs { config: c.clone(), backend, meta: std.sync.Mutex.new(Meta.new(c.cache_mb)), writes: std.sync.Mutex.new<Map<u64, Stage>>(Map.new()) }
+    let gates: Vec<std.sync.Mutex<u64>> = []
+    let fetches: Vec<std.sync.Mutex<u64>> = []
+    for i in 0..GATES { gates.push(std.sync.Mutex.new(i)); fetches.push(std.sync.Mutex.new(i)) }
+    Vfs { config: c.clone(), backend, meta: std.sync.Mutex.new(Meta.new(c.cache_mb)), writes: std.sync.Mutex.new<Map<u64, Stage>>(Map.new()), gates, fetches }
 }
 
 pub fn Vfs.close(move v: Vfs) {
-    let Vfs { config: _, backend: _, meta, writes } = v
+    let Vfs { config: _, backend: _, meta, writes, gates, fetches } = v
+    std.Vec.drain_with(move gates) { move m => let _ = std.sync.Mutex.into_inner(move m) }
+    std.Vec.drain_with(move fetches) { move m => let _ = std.sync.Mutex.into_inner(move m) }
     let _ = std.sync.Mutex.into_inner(move meta)
     let _ = std.sync.Mutex.into_inner(move writes)
 }
+
+fn Vfs.take(v: Vfs, ino: u64) -> Option<Stage> { v.writes.with { mut w => w.remove(ino) } }
+
+fn Vfs.keep(v: Vfs, ino: u64, move s: Stage) { v.writes.with { mut w => w.insert(ino, move s) } }
 
 fn Vfs.node(v: Vfs, ino: u64) -> Node fails { FsErr } { v.meta.with { mut m => m.node(ino)? } }
 
@@ -279,7 +295,7 @@ fn Vfs.handle(v: Vfs, ino: u64, write: bool) -> u64 {
 pub fn Vfs.open(v: Vfs, ino: u64, flags: u32) -> FsOpen needs { base.Outbound, std.sys.Clock } fails { FsErr } {
     let write = (flags & 3) != 0 || (flags & 512) != 0
     if write { v.writable()? }
-    let n = v.fresh(ino, true)?
+    let n = v.fresh(ino, false)?
     if n.dir { fail FsErr { errno: EISDIR } }
     if (flags & 512) != 0 { v.truncate(ino, 0, false)? }
     FsOpen { fh: v.handle(ino, write), flags: 0 }
@@ -295,16 +311,13 @@ pub fn Vfs.create(v: Vfs, parent: u64, name: str, mode: u32, flags: u32) -> (FsE
     }
     let key = child_of(v.node(parent)?.key, name)?
     let now = wall_ms()
-    let ino = v.writes.with { mut w =>
-        let ino = v.meta.with { mut m =>
-            let ino = m.intern(key, Item { key: "", dir: false, size: 0, mtime_ms: now, etag: "" }, now)
-            if m.nodes.lookup(ino) is .Some(n) { n.local = true; m.nodes.insert(ino, move n) }
-            m.touched(key)
-            ino
-        }
-        w.insert(ino, Stage.empty(true))
+    let ino = v.meta.with { mut m =>
+        let ino = m.intern(key, Item { key: "", dir: false, size: 0, mtime_ms: now, etag: "" }, now)
+        if m.nodes.lookup(ino) is .Some(n) { n.local = true; m.nodes.insert(ino, move n) }
+        m.touched(key)
         ino
     }
+    v.gates[ino % GATES].with { mut _g => v.keep(ino, Stage.empty(true)) }
     let fh = v.handle(ino, true)
     (v.hand_out(ino)?, FsOpen { fh, flags: 0 })
 }
@@ -312,21 +325,24 @@ pub fn Vfs.create(v: Vfs, parent: u64, name: str, mode: u32, flags: u32) -> (FsE
 pub fn Vfs.read(v: Vfs, ino: u64, fh: u64, offset: u64, size: u32) -> Vec<u8> needs { base.Outbound, std.sys.Clock } fails { FsErr } {
     let n = v.node(ino)?
     if n.local {
-        let buffered: Option<Vec<u8>> = v.writes.with { mut w =>
-            let .Some(s) = w.remove(ino) else { return .None }
-            if offset >= s.tail_start {
-                let from = std.num.min(offset - s.tail_start, s.tail.len())
-                let out = base.copy_of(s.tail[from..std.num.min(from + size.to_u64(), s.tail.len())])
-                w.insert(ino, move s)
-                return .Some(move out)
-            }
-            v.commit_into(mut w, ino, move s)?
-            .None
-        }
-        if buffered is .Some(b) { return b.clone() }
+        let buffered: Option<Vec<u8>> = v.gates[ino % GATES].with { mut _g => v.read_staged(ino, offset, size.to_u64())? }
+        if buffered is .Some(b) { return b }
         n = v.node(ino)?
     }
     v.read_remote(ino, fh, n, offset, size.to_u64())?
+}
+
+/// From the buffer, or `.None` once the server has all the file. The inode's gate is held.
+fn Vfs.read_staged(v: Vfs, ino: u64, offset: u64, size: u64) -> Option<Vec<u8>> needs { base.Outbound, std.sys.Clock } fails { FsErr } {
+    let .Some(s) = v.take(ino) else { return .None }
+    if offset >= s.tail_start {
+        let from = std.num.min(offset - s.tail_start, s.tail.len())
+        let out = base.copy_of(s.tail[from..std.num.min(from + size, s.tail.len())])
+        v.keep(ino, move s)
+        return .Some(move out)
+    }
+    v.commit_into(ino, move s)?
+    .None
 }
 
 /// From the block cache, or in one ranged GET that reaches further the longer a file is read in order.
@@ -336,12 +352,14 @@ fn Vfs.read_remote(v: Vfs, ino: u64, fh: u64, n: Node, offset: u64, size: u64) -
     let key = v.full(n.key)
     if v.config.cache_mb == 0 { return v.backend.get_range(key, offset, end - offset)? }
     let limit = std.num.min(AHEAD_MAX, v.config.cache_mb * 262_144)
+    // Reads in order reach the workers slightly out of order, so near the end of the last one counts.
     let ahead = v.meta.with { mut m =>
         let ahead: u64 = 0
         if m.handles.lookup(fh) is .Some(was) {
             let h = was
-            h.window = if offset == h.next { std.num.min(limit, std.num.max(CHUNK, h.window * 2)) } else { 0 }
-            h.next = end
+            let ordered = offset <= h.next + 4 * CHUNK && end + 4 * CHUNK >= h.next
+            h.window = if ordered { std.num.min(limit, std.num.max(CHUNK, h.window * 2)) } else { 0 }
+            h.next = if ordered { std.num.max(h.next, end) } else { end }
             ahead = h.window
             m.handles.insert(fh, move h)
         }
@@ -352,35 +370,42 @@ fn Vfs.read_remote(v: Vfs, ino: u64, fh: u64, n: Node, offset: u64, size: u64) -
     let at = offset
     while at < end {
         let index = at / CHUNK
-        let start = index * CHUNK
-        let block = v.meta.with { mut m => m.blocks.get("$version$index") }
-        let data: Vec<u8> = []
-        if block is .Some(b) { data = b.clone() }
-        else {
-            let want = std.num.min(n.size, ((end + ahead + CHUNK - 1) / CHUNK) * CHUNK) - start
-            let got = v.backend.get_range(key, start, want)?
-            v.meta.with { mut m =>
-                let from: u64 = 0
-                while from < got.len() {
-                    m.blocks.put("$version${index + from / CHUNK}", base.copy_of(got[from..std.num.min(from + CHUNK, got.len())]))
-                    from += CHUNK
-                }
-            }
-            data = move got
-        }
-        let skip = at - start
-        if skip >= data.len() { break }
-        let take = std.num.min(data.len() - skip, end - at)
-        out.push_bytes(data[skip..skip + take])
-        at += take
+        let skip = at - index * CHUNK
+        let block = "$version$index"
+        let took = v.meta.with { mut m => m.blocks.read_into(block, skip, end - at, mut out) }
+        let got = if took is .Some(k) { k }
+            else if ahead == 0 { v.fetch(n, key, version, index, end, 0, skip, mut out)? }
+            else { v.fetches[(ino + at / AHEAD_MAX) % GATES].with { mut _g => v.fetch(n, key, version, index, end, ahead, skip, mut out)? } }
+        if got == 0 { break }
+        at += got
     }
     out
 }
 
+/// Fetches from block `index` on into the cache, and appends what `out` wants of it.
+fn Vfs.fetch(v: Vfs, n: Node, key: str, version: str, index: u64, end: u64, ahead: u64, skip: u64, mut out: Vec<u8>) -> u64 needs { base.Outbound, std.sys.Clock } fails { FsErr } {
+    let start = index * CHUNK
+    let want_of = end - start - skip
+    let there = v.meta.with { mut m => m.blocks.read_into("$version$index", skip, want_of, mut out) }
+    if there is .Some(k) { return k }
+    let want = std.num.min(n.size, ((end + ahead + CHUNK - 1) / CHUNK) * CHUNK) - start
+    let got = v.backend.get_range(key, start, want)?
+    let from: u64 = 0
+    while from < got.len() {
+        let data = base.copy_of(got[from..std.num.min(from + CHUNK, got.len())])
+        v.meta.with { mut m => m.blocks.put("$version${index + from / CHUNK}", move data) }
+        from += CHUNK
+    }
+    if skip >= got.len() { return 0 }
+    let take = std.num.min(got.len() - skip, want_of)
+    out.push_bytes(got[skip..skip + take])
+    take
+}
+
 /// The buffer of a file, filled from the server when its content is needed to change it.
 /// A write at `offset` behind the end of a large file only continues it.
-fn Vfs.take_stage(v: Vfs, mut w: Map<u64, Stage>, ino: u64, offset: u64) -> Stage needs { base.Outbound, std.sys.Clock } fails { FsErr } {
-    if w.remove(ino) is .Some(s) { return s.clone() }
+fn Vfs.take_stage(v: Vfs, ino: u64, offset: u64) -> Stage needs { base.Outbound, std.sys.Clock } fails { FsErr } {
+    if v.take(ino) is .Some(s) { return move s }
     let n = v.node(ino)?
     if n.size >= PART && offset >= n.size { return v.backend.resume(v.full(n.key), n.size)? }
     let s = Stage.empty(false)
@@ -400,25 +425,26 @@ fn Vfs.take_stage(v: Vfs, mut w: Map<u64, Stage>, ino: u64, offset: u64) -> Stag
 }
 
 /// Records what the buffer now holds.
-fn Vfs.staged(v: Vfs, ino: u64, s: Stage) needs { std.sys.Clock } {
+fn Vfs.staged(v: Vfs, ino: u64, size: u64, dirty: bool) needs { std.sys.Clock } {
     let now = wall_ms()
     v.meta.with { mut m =>
         if m.nodes.lookup(ino) is .Some(n) {
-            n.size = s.size()
+            n.size = size
             n.mtime_ms = now
-            n.local = s.dirty
+            n.local = dirty
             m.nodes.insert(ino, move n)
         }
     }
 }
 
-/// Writes the buffer to the server. It stays in `w` while it holds the whole file, or when the write failed.
-fn Vfs.commit_into(v: Vfs, mut w: Map<u64, Stage>, ino: u64, move s: Stage) needs { base.Outbound, std.sys.Clock } fails { FsErr } {
-    if !s.dirty { w.insert(ino, move s); return }
+/// Writes the buffer to the server. It is kept while it holds the whole file, or when the write failed.
+/// The inode's gate is held.
+fn Vfs.commit_into(v: Vfs, ino: u64, move s: Stage) needs { base.Outbound, std.sys.Clock } fails { FsErr } {
+    if !s.dirty { v.keep(ino, move s); return }
     let n = v.node(ino)?
     let named = v.meta.with { mut m => m.named(ino, n.key) }
     if !named {
-        v.discard(ino, s)
+        v.discard(ino, move s)
         return
     }
     if s.id.is_empty() { s.key = v.full(n.key) }
@@ -437,43 +463,45 @@ fn Vfs.commit_into(v: Vfs, mut w: Map<u64, Stage>, ino: u64, move s: Stage) need
                 }
                 m.touched(n.key)
             }
-            if whole { w.insert(ino, move s) }
+            if whole { v.keep(ino, move s) }
         }
         .Err(e) => {
-            w.insert(ino, move s)
+            v.keep(ino, move s)
             fail e
         }
     }
 }
 
 /// Drops the buffer of a file that has no name anymore.
-fn Vfs.discard(v: Vfs, ino: u64, s: Stage) needs { base.Outbound, std.sys.Clock } {
+fn Vfs.discard(v: Vfs, ino: u64, move s: Stage) needs { base.Outbound, std.sys.Clock } {
     if !s.id.is_empty() { let _ = v.backend.abort_upload(s.key, s.id) }
     v.meta.with { mut m => if m.nodes.lookup(ino) is .Some(n) { n.local = false; m.nodes.insert(ino, move n) } }
 }
 
 fn Vfs.truncate(v: Vfs, ino: u64, size: u64, now_too: bool) needs { base.Outbound, std.sys.Clock } fails { FsErr } {
-    v.writes.with { mut w =>
-        let s = if size == 0 {
-            if w.remove(ino) is .Some(old) { v.discard(ino, old) }
-            Stage.empty(true)
-        } else {
-            let s = v.take_stage(mut w, ino, 0)?
-            if size < s.tail_start {
-                v.commit_into(mut w, ino, move s)?
-                v.take_stage(mut w, ino, 0)?
-            } else { s }
-        }
-        if size > LOADED_MAX { w.insert(ino, move s); fail FsErr { errno: EFBIG } }
-        resize(mut s.tail, size - s.tail_start)
-        s.dirty = true
-        v.staged(ino, s)
-        if !now_too { w.insert(ino, move s) }
-        else {
-            v.commit_into(mut w, ino, move s)?
-            let writing = v.meta.with { mut m => m.writing(ino) }
-            if !writing { let _ = w.remove(ino) }
-        }
+    v.gates[ino % GATES].with { mut _g => v.truncate_held(ino, size, now_too)? }
+}
+
+fn Vfs.truncate_held(v: Vfs, ino: u64, size: u64, now_too: bool) needs { base.Outbound, std.sys.Clock } fails { FsErr } {
+    let s = if size == 0 {
+        if v.take(ino) is .Some(old) { v.discard(ino, move old) }
+        Stage.empty(true)
+    } else {
+        let s = v.take_stage(ino, 0)?
+        if size < s.tail_start {
+            v.commit_into(ino, move s)?
+            v.take_stage(ino, 0)?
+        } else { move s }
+    }
+    if size > LOADED_MAX { v.keep(ino, move s); fail FsErr { errno: EFBIG } }
+    resize(mut s.tail, size - s.tail_start)
+    s.dirty = true
+    v.staged(ino, s.size(), true)
+    if !now_too { v.keep(ino, move s) }
+    else {
+        v.commit_into(ino, move s)?
+        let writing = v.meta.with { mut m => m.writing(ino) }
+        if !writing { let _ = v.take(ino) }
     }
 }
 
@@ -481,50 +509,61 @@ pub fn Vfs.write(v: Vfs, ino: u64, fh: u64, offset: u64, data: [u8]) -> u32 need
     v.writable()?
     let open = v.meta.with { mut m => if m.handles.lookup(fh) is .Some(h) { h.write && h.ino == ino } else { false } }
     if !open { fail FsErr { errno: EBADF } }
-    let end = offset + data.len()
-    v.writes.with { mut w =>
-        let s = v.take_stage(mut w, ino, offset)?
-        if offset < s.tail_start {
-            v.commit_into(mut w, ino, move s)?
-            s = v.take_stage(mut w, ino, offset)?
-        }
-        let held: u64 = 0
-        for k in w.keys_view() { if w.get_view(k) is .Some(o) { held += o.tail.len() } }
-        let code: i32 = 0
-        if (!s.streaming && end > LOADED_MAX) || (offset > s.size() && offset - s.size() > LOADED_MAX) { code = EFBIG }
-        else if held + (end - s.tail_start) > BUFFERED_MAX { code = ENOSPC }
-        if code != 0 { w.insert(ino, move s); fail FsErr { errno: code } }
-        let at = offset - s.tail_start
-        if at + data.len() > s.tail.len() { resize(mut s.tail, at + data.len()) }
-        for i in 0..data.len() { s.tail[at + i] = data[i] }
-        s.dirty = true
-        v.staged(ino, s)
-        while s.streaming && s.tail.len() >= 2 * part_size(s.parts.len()) {
-            if s.id.is_empty() { s.key = v.full(v.node(ino)?.key) }
-            if (try v.backend.push_part(mut s, part_size(s.parts.len()))) is .Err(e) { w.insert(ino, move s); fail e }
-        }
-        w.insert(ino, move s)
-    }
+    v.gates[ino % GATES].with { mut _g => v.write_held(ino, offset, data)? }
     data.len().to_u32()
 }
 
+fn Vfs.write_held(v: Vfs, ino: u64, offset: u64, data: [u8]) needs { base.Outbound, std.sys.Clock } fails { FsErr } {
+    let end = offset + data.len()
+    let s = v.take_stage(ino, offset)?
+    if offset < s.tail_start {
+        v.commit_into(ino, move s)?
+        s = v.take_stage(ino, offset)?
+    }
+    let held = v.writes.with { mut w =>
+        let held: u64 = 0
+        for k in w.keys_view() { if w.get_view(k) is .Some(o) { held += o.tail.len() } }
+        held
+    }
+    let code: i32 = 0
+    if (!s.streaming && end > LOADED_MAX) || (offset > s.size() && offset - s.size() > LOADED_MAX) { code = EFBIG }
+    else if held + (end - s.tail_start) > BUFFERED_MAX { code = ENOSPC }
+    if code != 0 { v.keep(ino, move s); fail FsErr { errno: code } }
+    let at = offset - s.tail_start
+    if at == s.tail.len() { s.tail.push_bytes(data) }
+    else {
+        if at + data.len() > s.tail.len() { resize(mut s.tail, at + data.len()) }
+        s.tail.copy_from_slice(at, data, 0, data.len())
+    }
+    s.dirty = true
+    v.staged(ino, s.size(), true)
+    // More than a part, so that a file of exactly one part is still a single PUT.
+    while s.streaming && s.tail.len() > part_size(s.parts.len()) {
+        if s.id.is_empty() { s.key = v.full(v.node(ino)?.key) }
+        if (try v.backend.push_part(mut s, part_size(s.parts.len()))) is .Err(e) { v.keep(ino, move s); fail e }
+    }
+    v.keep(ino, move s)
+}
+
 pub fn Vfs.flush(v: Vfs, ino: u64, fh: u64) needs { base.Outbound, std.sys.Clock } fails { FsErr } {
-    v.writes.with { mut w => if w.remove(ino) is .Some(s) { v.commit_into(mut w, ino, s.clone())? } }
+    v.gates[ino % GATES].with { mut _g => if v.take(ino) is .Some(s) { v.commit_into(ino, move s)? } }
 }
 
 /// The last writer to close a file writes what is left and frees the buffer.
 pub fn Vfs.release(v: Vfs, ino: u64, fh: u64) needs { base.Outbound, std.sys.Clock } fails { FsErr } {
-    v.writes.with { mut w =>
-        let others = v.meta.with { mut m =>
-            let _ = m.handles.remove(fh)
-            m.writing(ino)
-        }
-        if !others && w.remove(ino) is .Some(s) {
-            let done = try v.commit_into(mut w, ino, s.clone())
-            if w.remove(ino) is .Some(left) && left.dirty { v.discard(ino, left) }
-            done?
-        }
+    v.gates[ino % GATES].with { mut _g => v.release_held(ino, fh)? }
+}
+
+fn Vfs.release_held(v: Vfs, ino: u64, fh: u64) needs { base.Outbound, std.sys.Clock } fails { FsErr } {
+    let others = v.meta.with { mut m =>
+        let _ = m.handles.remove(fh)
+        m.writing(ino)
     }
+    if others { return }
+    let .Some(s) = v.take(ino) else { return }
+    let done = try v.commit_into(ino, move s)
+    if v.take(ino) is .Some(left) && left.dirty { v.discard(ino, move left) }
+    done?
 }
 
 pub fn Vfs.statfs(v: Vfs, ino: u64) -> FsStatfs { FsStatfs { blocks: 4_294_967_296, bfree: 4_294_967_296, bavail: 4_294_967_296, files: 1_000_000_000, ffree: 1_000_000_000, bsize: CHUNK.to_u32(), namelen: 255, frsize: CHUNK.to_u32() } }

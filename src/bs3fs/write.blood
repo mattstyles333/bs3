@@ -29,7 +29,9 @@ fn Backend.push_part(b: Backend, mut s: Stage, n: u64) needs { base.Outbound, st
     if s.id.is_empty() { s.id = b.start_upload(s.key)? }
     let etag = b.upload_part(s.key, s.id, s.parts.len() + 1, base.copy_of(s.tail[0..n]))?
     s.parts.push(etag)
-    s.tail = base.copy_of(s.tail[n..s.tail.len()])
+    let rest: Vec<u8> = Vec.with_capacity(if s.streaming { n + 1_048_576 } else { s.tail.len() - n })
+    rest.push_bytes(s.tail[n..s.tail.len()])
+    s.tail = move rest
     s.tail_start += n
 }
 
