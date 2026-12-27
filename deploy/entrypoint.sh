@@ -3,7 +3,7 @@ set -u
 
 if [ "${1:-}" = check ]; then
     nc -z 127.0.0.1 "${S0_HTTPS_PORT:-9443}" 2>/dev/null || { echo "the TLS proxy doesn't answer"; exit 1; }
-    exec s0 health ready
+    exec bs3 health ready
 fi
 
 # s0-entrypoint make-keys FILE [DATA_FOLDER ...]   makes a key file, unless it is there or one of the folders is in use
@@ -28,7 +28,7 @@ if [ "${1:-}" = make-keys ]; then
     exit
 fi
 
-for name in MINIO_ROOT_USER MINIO_ROOT_PASSWORD S0_BOOTSTRAP_SECRET S0_METRICS_TOKEN; do
+for name in MINIO_ROOT_USER MINIO_ROOT_PASSWORD S0_BOOTSTRAP_SECRET S0_METRICS_TOKEN BS3_METRICS_TOKEN; do
     eval "from=\${${name}_FILE:-}"
     if [ -n "$from" ]; then
         value="$(cat "$from")" || { echo "s0: can't read $from, named by ${name}_FILE" >&2; exit 2; }
@@ -37,7 +37,13 @@ for name in MINIO_ROOT_USER MINIO_ROOT_PASSWORD S0_BOOTSTRAP_SECRET S0_METRICS_T
     fi
 done
 
-[ "${1:-}" = server ] || exec s0 "$@"
+# The server reads S0_METRICS_TOKEN only. The BS3 name wins when both are set.
+if [ -n "${BS3_METRICS_TOKEN:-}" ]; then
+    export S0_METRICS_TOKEN="$BS3_METRICS_TOKEN"
+    unset BS3_METRICS_TOKEN
+fi
+
+[ "${1:-}" = server ] || exec bs3 "$@"
 shift
 
 last='' used='' many='' own=''
@@ -73,14 +79,24 @@ trap proxy_ended USR1
 finish() { while kill -0 "$1" 2>/dev/null; do wait "$1"; done; wait "$1"; } # A signal ends `wait` early.
 proxy() {
     trap '[ -z "$caddy" ] || kill -TERM "$caddy" 2>/dev/null' TERM
-    env -u MINIO_ROOT_USER -u MINIO_ROOT_PASSWORD -u S0_BOOTSTRAP_SECRET -u S0_METRICS_TOKEN caddy run --config /etc/s0/Caddyfile --adapter caddyfile &
+    env -u MINIO_ROOT_USER -u MINIO_ROOT_PASSWORD -u S0_BOOTSTRAP_SECRET -u S0_METRICS_TOKEN -u BS3_METRICS_TOKEN caddy run --config "$caddyfile" --adapter caddyfile &
     caddy=$!
     finish "$caddy"
     kill -USR1 $$
 }
 
+# Off unless set. --web-domain and --wan need a bs3 that knows them, and an older one refuses to start.
+[ -z "${BS3_ZONE:-}" ] || set -- "$@" --zone "$BS3_ZONE"
+[ -z "${BS3_WEB_DOMAIN:-}" ] || set -- "$@" --web-domain "$BS3_WEB_DOMAIN"
+case "${BS3_WAN:-}" in
+    '' | 0 | false | no) ;;
+    *) set -- "$@" --wan ;;
+esac
+caddyfile=/etc/s0/Caddyfile
+[ -z "${BS3_WEB_DOMAIN:-}" ] || caddyfile=/etc/s0/Caddyfile.website
+
 # Only this proxy may say who the client is.
-s0 server --proxy 127.0.0.1 "$@" &
+bs3 server --proxy 127.0.0.1 "$@" &
 s0=$!
 [ -z "$stopping" ] || stop
 proxy &

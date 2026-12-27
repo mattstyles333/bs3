@@ -1,0 +1,31 @@
+name: ci
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      BLOOD_VERSION: 0.0.22
+    steps:
+      - uses: actions/checkout@v4
+      - name: Cache the Blood toolchain
+        id: blood
+        uses: actions/cache@v4
+        with:
+          path: ~/.blood
+          key: blood-${{ runner.os }}-${{ runner.arch }}-0.0.22
+      - name: Install Blood
+        if: steps.blood.outputs.cache-hit != 'true'
+        run: |
+          curl -fsSL "https://raw.githubusercontent.com/anomalyco/blood/v$BLOOD_VERSION/tools/install/install.sh" -o "$RUNNER_TEMP/install.sh"
+          sh "$RUNNER_TEMP/install.sh" --version "$BLOOD_VERSION"
+      - name: Check, lint and build
+        run: |
+          export PATH="$HOME/.blood/bin:$PATH"
+          deploy/check-quick.sh
+          blood build server.main -o bs3
