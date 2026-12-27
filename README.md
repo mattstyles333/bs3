@@ -1,9 +1,9 @@
 <h1><img src="logo/logo.svg" alt="BS3" height="120"></h1>
 
-**Fast S3 storage in one 8.7 MiB Apache 2.0 binary.** BS3 is a drop-in MinIO and Garage replacement, written in [Blood](https://github.com/anomalyco/blood).
+**Fast S3 storage in one 8.7 MiB Apache 2.0 binary.** Swap it in for MinIO or Garage and your S3 clients keep working. Written in [Blood](https://github.com/anomalyco/blood).
 
 - **Faster and leaner than MinIO:** up to **11× faster reads**, **12× faster listing**, **47× lower read p99 under write load** and **5× less peak RAM**, while durably syncing every write to disk. [See the numbers](#benchmarks).
-- **Your setup carries over:** S3 API, `MINIO_ROOT_*` and a built-in web console.
+- **Easy to move to:** S3 API, `MINIO_ROOT_*`, a built-in web console, and `bs3 migrate` to copy buckets from another S3 server (set up users and keys again).
 - **A Linux filesystem included:** `bs3 mount` turns a bucket into a folder, on BS3 or any S3 server. On BS3 it is up to **41× faster than `s3fs-fuse`** on MinIO, with atomic server-side renames and a 19 ms `ls -la` of 500 files.
 - **Static websites and CDN origin:** custom domains, CORS preflight, `Range`, `ETag`/`304`, and ready for Cloudflare Tunnel or proxied DNS.
 - **Scales with no external database or coordinator:** one server, 3-node Raft HA, a stretched WAN cluster with zones, or active-active replication between sites.
@@ -33,7 +33,7 @@ BS3 builds on [**s0** by subplanehq](https://github.com/subplanehq/s0) (Apache 2
 
 ### Built-in FUSE mount: `bs3 mount` vs `s3fs-fuse`
 
-BS3 adds atomic renames and faster listing; other servers get the standard S3 API, where `bs3 mount` still beats `s3fs` on MinIO in every row below except random reads.
+A BS3 server adds atomic renames and faster listing; other servers get the standard S3 API, where `bs3 mount` still beats `s3fs` on MinIO in every row below except random reads.
 
 | Workload | `bs3 mount` (BS3) | `bs3 mount` (MinIO) | `s3fs` (MinIO) | `s3fs` (Garage) | BS3 vs `s3fs`/MinIO |
 |---|---:|---:|---:|---:|---:|
@@ -44,6 +44,8 @@ BS3 adds atomic renames and faster listing; other servers get the standard S3 AP
 | Concurrent 4 KB writes, 8 threads (op/s) | 126 | **132** | 33 | 31 | **3.8×** |
 | Random 16 KB reads, 4 threads (op/s) | **1,571** | 461 | 714 | 170 | **2.2×** |
 | Sequential write, 64 MiB (MB/s) | 101 | **118** | 61 | 36 | **1.7×** |
+
+BS3 is slower at single-file deletes and, against unsynced Garage, one-connection writes; details below.
 
 <a id="test-setup"></a>
 <details>
@@ -108,7 +110,7 @@ One Raft log decides everything; any one of three machines may be lost.
 ## Several sites (WAN)
 
 - **One stretched cluster:** `server --wan` slows Raft timings to suit WAN links, and `--zone` tells which machines fail together, so data and reads stay near. Writes need a majority of sites. See [bs3-multisite.yaml](deploy/kubernetes/bs3-multisite.yaml) (`BS3_WAN=1`, `BS3_ZONE`).
-- **Independent clusters, active-active:** set up S3 bucket replication in both directions. Each site keeps writing while cut off. Conflicting writes and deletes are ordered by hybrid logical clock and site ID, so all sites pick the same winner, without loops. It is asynchronous: watch `bs3_replication_lag_ms` and `bs3_replication_pending`, as a lost site loses what it hadn't sent.
+- **Independent clusters, active-active:** set up S3 bucket replication in both directions. Give each server its site name (`--site` or `BS3_SITE`). Each site keeps writing while cut off. Conflicting writes and deletes are ordered by hybrid logical clock and site ID, so all sites pick the same winner, without loops. It is asynchronous: watch `bs3_replication_lag_ms` and `bs3_replication_pending`, as a lost site loses what it hadn't sent.
 
 ## Static websites (including Cloudflare)
 
