@@ -60,7 +60,7 @@ priv fn sound(prev: base.LogPos, entries: Vec<base.Entry>, term: u64) -> bool {
     true
 }
 
-priv fn on_append(mut r: Raft, from: base.Voter, term: u64, prev: base.LogPos, entries: Vec<base.Entry>, commit: u64, round: u64, mut out: base.Out) {
+priv fn on_append(mut r: Raft, from: base.Voter, term: u64, prev: base.LogPos, move entries: Vec<base.Entry>, commit: u64, round: u64, mut out: base.Out) {
     if !sound(prev, entries, term) || !follow(mut r, from, term, mut out) { return }
     r.round = std.num.max(r.round, round)
     if prev.index > r.log.last().index { refuse(mut r, from, r.log.last().index, mut out); return }
@@ -71,7 +71,8 @@ priv fn on_append(mut r: Raft, from: base.Voter, term: u64, prev: base.LogPos, e
         return
     }
     let cut: Option<u64> = .None
-    for e in entries {
+    // Moved into the log, so what came over the wire isn't copied again.
+    for e in move entries {
         if e.pos.index <= r.log.start.index { continue }
         if r.log.term_at(e.pos.index) is .Some(t) {
             if t == e.pos.term { continue }
@@ -81,7 +82,7 @@ priv fn on_append(mut r: Raft, from: base.Voter, term: u64, prev: base.LogPos, e
             r.log.cut(e.pos.index - 1)
             r.wrote = std.num.min(r.wrote, e.pos.index - 1)
         }
-        r.log.push(e.clone())
+        r.log.push(move e)
     }
     if r.flaw == .CutOnLate && end < r.log.last().index && end >= r.commit { cut = .Some(end); r.log.cut(end) }
     r.agreed = std.num.max(r.agreed, end)

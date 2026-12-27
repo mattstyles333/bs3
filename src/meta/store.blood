@@ -26,14 +26,28 @@ pub struct Cache {
     pub limit: u64
     clock: u64
     pub wants: Vec<Want>
+    wanted: Set<Want>
     pub gone_from: Vec<u8>
     pub empty_to: Map<u64, Vec<u8>>
 }
-pub fn Cache.new(limit: u64) -> Cache { Cache { tabs: [], by: Map.new(), size: 0, limit, clock: 0, wants: [], gone_from: [], empty_to: Map.new() } }
+pub fn Cache.new(limit: u64) -> Cache { Cache { tabs: [], by: Map.new(), size: 0, limit, clock: 0, wants: [], wanted: Set.new(), gone_from: [], empty_to: Map.new() } }
+
+/// Past this many, `wants` is looked through by a set instead of one by one.
+const WANTS_SCANNED: u64 = 32
 
 priv fn want(mut c: Cache, blob: base.BlobId, block: u64) {
     let w = Want { blob, block }
-    if !c.wants.contains(w) { c.wants.push(w) }
+    let n = c.wants.len()
+    if n <= WANTS_SCANNED {
+        if !c.wants.contains(w) { c.wants.push(w) }
+        return
+    }
+    // The list is emptied from outside. It only grows here, one by one, so each filling passes this length first.
+    if n == WANTS_SCANNED + 1 {
+        c.wanted = Set.new()
+        for x in c.wants { let _ = c.wanted.insert(x) }
+    }
+    if c.wanted.insert(w) { c.wants.push(w) }
 }
 
 pub fn Cache.index(c: Cache, blob: base.BlobId) -> Option<view table.Index> {
@@ -57,9 +71,11 @@ pub fn Cache.add_block(mut c: Cache, w: Want, move bytes: Vec<u8>) {
 }
 priv fn size_of(h: Held) -> u64 { if h.block is .Some(b) { b.size() } else { 0 } }
 
+pub fn Cache.over(c: Cache) -> bool { c.size > c.limit }
+
 /// Makes room. Blocks in `keep` are still being waited for: dropping them could go on for ever.
 pub fn Cache.trim(mut c: Cache, keep: Set<Want>) {
-    if c.size <= c.limit { return }
+    if !c.over() { return }
     let ages: Vec<u64> = []
     for t in c.tabs { for h in t.held { if h.block.is_some() { ages.push(h.used) } } }
     ages.sort()

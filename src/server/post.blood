@@ -65,13 +65,18 @@ priv fn Post.free_one(p: Post, seat: u64, sorted: Vec<Vec<base.Mail>>) -> u64 {
     let n = p.seats.readers()
     for k in 0..n {
         let i = first + (seat - first + k) % n
-        if sorted[i].is_empty() && p.boxes[i].is_free() { return i }
+        if (sorted.is_empty() || sorted[i].is_empty()) && p.boxes[i].is_free() { return i }
     }
     seat
 }
 
 pub fn Post.deliver(p: Post, mut away: Vec<base.Mail>) {
     if away.is_empty() { return }
+    // Mostly one piece of mail: the mailbox takes the buffer as it is, and nothing is sorted.
+    if away.len() == 1 {
+        if p.seats.of(away[0]) is .Some(i) { let seat = p.free_one(i, []); p.drop_in(seat, mut away) } else { away.clear() }
+        return
+    }
     let sorted: Vec<Vec<base.Mail>> = Vec.with_capacity(p.boxes.len())
     for _ in 0..p.boxes.len() { sorted.push([]) }
     let all = std.mem.take(mut away)

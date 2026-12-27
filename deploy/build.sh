@@ -15,8 +15,13 @@ mkdir -p "$out/image/licenses" "$out/$name"
 
 bin="${BS3_BIN:-${S0_BIN:-}}"
 if [ -n "$bin" ]; then cp "$bin" "$out/image/bs3"
-else # Without this, the binary needs glibc 2.36, which Ubuntu 22.04 and RHEL 9 don't have.
-    (cd "$root" && blood pkg fetch && BLOOD_NO_RELR=1 blood build server.main --lto thin -o "$out/image/bs3"); fi
+# --release and --opt 3 are Blood 0.0.24's defaults (same bytes without them). Full LTO was measured: more than twice
+# the build time of thin, a slightly larger binary and no clear throughput gain.
+# PGO is not wired in: on 0.0.24, `--pgo generate=DIR` needs clang's libclang_rt.profile and llvm-profdata. The
+# steps, not yet run end to end: build with `--pgo generate=DIR`, run a load, stop the server, then
+# `llvm-profdata merge -o merged.profdata DIR/*.profraw` and build with `--pgo use=merged.profdata`.
+else # Without BLOOD_NO_RELR, the binary needs glibc 2.36, which Ubuntu 22.04 and RHEL 9 don't have.
+    (cd "$root" && blood pkg fetch && BLOOD_NO_RELR=1 blood build server.main --release --opt 3 --lto thin -o "$out/image/bs3"); fi
 chmod 755 "$out/image/bs3"
 
 box="$(docker create "$CADDY_IMAGE")"

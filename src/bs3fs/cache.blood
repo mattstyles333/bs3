@@ -1,33 +1,30 @@
 namespace bs3fs
 
 const CHUNK: u64 = 262_144
-const AHEAD_MAX: u64 = 4_194_304
+const AHEAD_MAX: u64 = 8_388_608
 
-struct Block { data: Vec<u8>, used: u64 }
+/// Read blocks of `CHUNK` bytes, the oldest go first. The key names the version of the object.
+pub struct Blocks { map: Map<str, Vec<u8>>, order: std.VecDeque<str>, max: u64 }
 
-/// Read blocks of `CHUNK` bytes, the least recently used go first. The key names the version of the object.
-pub struct Blocks { map: Map<str, Block>, tick: u64, max: u64 }
+pub fn Blocks.new(cache_mb: u64) -> Blocks { Blocks { map: Map.new(), order: std.VecDeque.new<str>(), max: cache_mb * 4 } }
 
-pub fn Blocks.new(cache_mb: u64) -> Blocks { Blocks { map: Map.new(), tick: 0, max: cache_mb * 4 } }
-
-pub fn Blocks.get(mut b: Blocks, key: str) -> Option<Vec<u8>> {
-    let .Some(x) = b.map.remove(key) else { return .None }
-    b.tick += 1
-    let data = x.data.clone()
-    b.map.insert(key.clone(), Block { data: x.data.clone(), used: b.tick })
-    .Some(move data)
+/// Appends at most `take` bytes of a block, from `skip` on. How many, or `.None` when it isn't here.
+pub fn Blocks.read_into(b: Blocks, key: str, skip: u64, take: u64, mut out: Vec<u8>) -> Option<u64> {
+    let .Some(data) = b.map.get_view(key) else { return .None }
+    if skip >= data.len() { return .Some(0) }
+    let n = std.num.min(data.len() - skip, take)
+    out.push_bytes(data[skip..skip + n])
+    .Some(n)
 }
 
 pub fn Blocks.put(mut b: Blocks, key: str, move data: Vec<u8>) {
     if b.max == 0 { return }
-    while b.map.len() >= b.max && !b.map.contains(key) {
-        let oldest = ""
-        let at = std.u64.MAX
-        for k in b.map.keys_view() {
-            if b.map.get_view(k) is .Some(x) && x.used < at { at = x.used; oldest = k.clone() }
+    if !b.map.contains(key) {
+        while b.map.len() >= b.max {
+            let .Some(oldest) = b.order.pop_front() else { break }
+            let _ = b.map.remove(oldest)
         }
-        let _ = b.map.remove(oldest)
+        b.order.push_back(key.clone())
     }
-    b.tick += 1
-    b.map.insert(key.clone(), Block { data: move data, used: b.tick })
+    b.map.insert(key.clone(), move data)
 }

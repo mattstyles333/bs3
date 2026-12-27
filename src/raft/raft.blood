@@ -213,7 +213,10 @@ priv fn on_saved(mut r: Raft, id: u64, mut out: base.Out) {
     let gates = std.mem.take(mut r.gates)
     for g in move gates {
         if g.id > id { r.gates.push(move g) }
-        else if g.term == r.hard.term { to_voter(r, g.to, g.msg.clone(), mut out) }
+        else if g.term == r.hard.term {
+            let Gate { to, msg, .. } = move g
+            to_voter(r, to, move msg, mut out)
+        }
     }
     match r.part {
         .Leader => advance(mut r, mut out),
@@ -350,7 +353,7 @@ impl base.Actor for Raft {
             }
             .Raft { m: x } => {
                 if m.id >> 32 == a.me.id.to_u64() {
-                    on_raft(mut a, base.Voter { id: (m.id & 0xffffffff).to_u32(), node: m.from.node, log_disk: 0, note_disk: 0 }, x, mut out)
+                    on_raft(mut a, base.Voter { id: (m.id & 0xffffffff).to_u32(), node: m.from.node, log_disk: 0, note_disk: 0 }, move x, mut out)
                 }
             }
             _ => {}
@@ -383,12 +386,12 @@ priv fn sane(m: base.RaftMsg) -> bool {
     }
 }
 
-priv fn on_raft(mut r: Raft, from: base.Voter, m: base.RaftMsg, mut out: base.Out) {
+priv fn on_raft(mut r: Raft, from: base.Voter, move m: base.RaftMsg, mut out: base.Out) {
     if !sane(m) { return }
-    match m {
+    match move m {
         .Vote { term, last, pre } => on_vote(mut r, from, term, last, pre, mut out),
         .VoteRsp { term, pre, yes } => on_vote_rsp(mut r, from, term, pre, yes, mut out),
-        .Append { term, prev, entries, commit, round } => on_append(mut r, from, term, prev, entries, commit, round, mut out),
+        .Append { term, prev, entries, commit, round } => on_append(mut r, from, term, prev, move entries, commit, round, mut out),
         .AppendRsp { term, ok, upto, round, doubt, wall } => on_append_rsp(mut r, from, term, ok, upto, round, doubt, wall, mut out),
         .Install { term, checkpoint, at, voters, round } => on_install(mut r, from, term, checkpoint, at, voters, round, mut out),
         .LeadNow { term } => if term == r.hard.term && r.part != .Leader && may_stand(r) { stand(mut r, mut out) },
