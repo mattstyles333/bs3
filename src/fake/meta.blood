@@ -446,6 +446,8 @@ pub fn Meta.answer(mut m: Meta, now: base.Now, r: base.MetaReq) -> base.MetaRsp 
             .Usage { objects, bytes }
         }
         .Freed { blobs } => { m.garbage.retain { g => !blobs.contains(g.id) }; .Ok }
+        // The fake keeps no change log and judges no renames.
+        .LookupMany { .. } | .Changes { .. } => no("NotImplemented"),
     }
 }
 

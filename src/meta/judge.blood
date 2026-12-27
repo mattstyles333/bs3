@@ -125,10 +125,34 @@ priv fn change_setting(mut b: base.Bucket, name: str, doc: Vec<u8>) {
 pub fn bucket_of(c: base.Change) -> view str {
     match c {
         .DropBucket { name } | .SetBucket { name, .. } => name,
-        .Put { bucket, .. } | .Delete { bucket, .. } | .SetTags { bucket, .. } | .SetLock { bucket, .. } | .StartUpload { bucket, .. } | .PutPart { bucket, .. }
+        .Rename { bucket, .. } | .DeleteMarked { bucket, .. } | .Put { bucket, .. } | .Delete { bucket, .. } | .SetTags { bucket, .. } | .SetLock { bucket, .. } | .StartUpload { bucket, .. } | .PutPart { bucket, .. }
             | .Complete { bucket, .. } | .Abort { bucket, .. } | .SetRetention { bucket, .. } | .SetHold { bucket, .. } => bucket,
         .CreateBucket { .. } | .PutDoc { .. } | .DropDoc { .. } | .AckEvents { .. } => "",
     }
+}
+
+priv fn delete(s: State, mut c: Cache, k: Case, b: base.Bucket, key: Vec<u8>, vid: Option<str>, cond: base.Cond, bypass: bool, headers: Vec<(str, str)>) -> Verdict fails { Wait, Broken, NoClock } {
+    let v = Verdict { answer: done(k, "", .None), effects: [] }
+    let top = newest(s, mut c, b.id, key)?
+    if refused(top, cond) is .Some(r) { return r }
+    if vid.is_none() && (!(b.versioning is .Never) || has_setting(b, "migrate")) {
+        let mark = base.Object.new(0, "", [])
+        mark.deleted = true
+        mark.headers = headers.clone()
+        mark.modified_ms = k.wall
+        mark.vid = new_vid(b, k)
+        mark.pos = k.pos
+        place_newest(mut v, s, mut c, b, key, top, mark.vid, base.encode(mark))?
+        event(mut v, "s3:ObjectRemoved:DeleteMarkerCreated", b, key, mark.vid, mark, k)
+        v.answer = done(k, mark.vid, .Some(mark.clone()))
+        return v
+    }
+    let .Some(old) = version(s, mut c, b.id, key, top, vid)? else { v.answer = done(k, vid.clone() ?? "", .None); return v }
+    if locked(old.obj, bypass, k)? { return no("AccessDenied") }
+    if old.latest { drop_newest(mut v, s, mut c, b.id, key)? } else { drop_old(mut v, b.id, key, old.obj, .Dies) }
+    event(mut v, "s3:ObjectRemoved:Delete", b, key, old.obj.vid, old.obj, k)
+    v.answer = done(k, old.obj.vid, .Some(old.obj.clone()))
+    v
 }
 
 pub fn judge(s: State, mut c: Cache, k: Case, change: base.Change) -> Verdict fails { Wait, Broken, NoClock } {
@@ -190,25 +214,14 @@ pub fn judge(s: State, mut c: Cache, k: Case, change: base.Change) -> Verdict fa
             event(mut v, "s3:ObjectCreated:Put", b, key, vid, obj, k)
             v.answer = done(k, vid, .None)
         }
-        .Delete { key, vid, cond, bypass, .. } => {
-            let top = newest(s, mut c, b.id, key)?
-            if refused(top, cond) is .Some(r) { return r }
-            if vid.is_none() && (!(b.versioning is .Never) || has_setting(b, "migrate")) {
-                let mark = base.Object.new(0, "", [])
-                mark.deleted = true
-                mark.modified_ms = k.wall
-                mark.vid = new_vid(b, k)
-                mark.pos = k.pos
-                place_newest(mut v, s, mut c, b, key, top, mark.vid, base.encode(mark))?
-                event(mut v, "s3:ObjectRemoved:DeleteMarkerCreated", b, key, mark.vid, mark, k)
-                v.answer = done(k, mark.vid, .Some(mark.clone()))
-                return v
+        .Delete { key, vid, cond, bypass, .. } => return delete(s, mut c, k, b, key, vid, cond, bypass, [])?
+        .DeleteMarked { key, cond, headers, .. } => return delete(s, mut c, k, b, key, .None, cond, false, headers)?
+        .Rename { from, to, prefix, overwrite, limit, .. } => match move judge_rename(s, mut c, b.name, from, to, prefix, overwrite, limit)? {
+            .Ok((moved, effects)) => {
+                v.effects = move effects
+                v.answer = .Renamed { at: s.at.index, moved }
             }
-            let .Some(old) = version(s, mut c, b.id, key, top, vid)? else { v.answer = done(k, vid.clone() ?? "", .None); return v }
-            if locked(old.obj, bypass, k)? { return no("AccessDenied") }
-            if old.latest { drop_newest(mut v, s, mut c, b.id, key)? } else { drop_old(mut v, b.id, key, old.obj, .Dies) }
-            event(mut v, "s3:ObjectRemoved:Delete", b, key, old.obj.vid, old.obj, k)
-            v.answer = done(k, old.obj.vid, .Some(old.obj.clone()))
+            .Err(f) => return Verdict { answer: .Failed { fault: f.clone() }, effects: [] },
         }
         .SetTags { key, vid, tags, .. } => {
             let old = match move target(s, mut c, b, key, vid)? { .Ok(x) => move x, .Err(code) => return no(code) }

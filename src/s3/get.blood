@@ -132,6 +132,9 @@ priv fn send_object(mut a: S3, mut o: Op, move x: base.Object, latest: bool, now
         if o.r.vid.is_some() { h.push(("last-modified", http_date(x.modified_ms))) }
         let e = base.error_answer(if o.r.vid.is_some() { base.s3("MethodNotAllowed") } else { base.s3("NoSuchKey") }, raw(o).path, o.r.token)
         h.append_move(move e.headers)
+        // For replication: when the delete mark was made, and what came with it.
+        h.push(("x-bs3-tombstone", "${x.modified_ms}"))
+        for m in x.headers { h.push(m.clone()) }
         return reply(mut a, mut o, base.Answer { status: e.status, headers: move h, body: move e.body }, mut out)
     }
     for q in o.r.args {
@@ -140,15 +143,18 @@ priv fn send_object(mut a: S3, mut o: Op, move x: base.Object, latest: bool, now
         for i in 0..q.1.len() { if q.1.byte(i) < ' ' || q.1.byte(i) == 127 { fail refuse("InvalidArgument", "Header value cannot be represented") } }
     }
     let h = object_headers(o, x)
+    h.push(("x-bs3-mtime-ms", "${x.modified_ms}"))
     if latest { expiry(o, x, mut h) }
-    match judge_read(o.r.head, "", x.etag, x.modified_ms) {
+    let failing: u32 = if o.site is .Some(s) { site_type(o.r.key, mut h); s.status } else { 0 }
+    // An error document is sent whole and as it is.
+    match if failing != 0 { judge_read(base.Head { headers: [], ..o.r.head.clone() }, "", x.etag, x.modified_ms) } else { judge_read(o.r.head, "", x.etag, x.modified_ms) } {
         .Failed => fail refuse("PreconditionFailed", "At least one of the pre-conditions you specified did not hold"),
         .NotModified => return reply(mut a, mut o, base.Answer { status: 304, headers: move h, body: [] }, mut out),
         .Go => {}
     }
     let from: u64 = 0
     let len = x.size
-    let status: u32 = 200
+    let status: u32 = if failing != 0 { failing } else { 200 }
     let sums_wanted = if auth.seen(o.r.head, "x-amz-checksum-mode") is .Some(v) { v == "ENABLED" } else { false }
     if o.r.arg("partNumber") is .Some(_) {
         if o.r.head.header("range").is_some() { fail refuse("InvalidRequest", "Cannot specify both Range header and partNumber query parameter") }
@@ -172,7 +178,7 @@ priv fn send_object(mut a: S3, mut o: Op, move x: base.Object, latest: bool, now
             status = 206
             h.push(("x-amz-mp-parts-count", "${x.parts.len()}"))
         }
-    } else if o.r.head.header("range") is .Some(t) && same_version(o.r.head, x) {
+    } else if failing == 0 && o.r.head.header("range") is .Some(t) && same_version(o.r.head, x) {
         match range(t, x.size) {
             .Whole => {}
             .Part { from: f, len: n } => { from = f; len = n; status = 206 }

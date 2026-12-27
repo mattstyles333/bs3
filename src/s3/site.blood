@@ -1,0 +1,313 @@
+namespace s3
+
+// Static websites, custom domains, `/bs3/fs/v1/*` and the admin commands the gateway answers itself.
+
+priv const WEBSITE_MAX_AGE: str = "x-amz-website-redirect-location"
+
+/// One anonymous website request. `status` is the status of the error document, or 0.
+priv struct Site { prefix: str, path: str, host: str, tls: bool, status: u32 = 0 }
+
+/// Whether this anonymous request is for a website: a custom domain or `<bucket>.<web domain>`.
+priv fn site_of(a: S3, h: base.Head) -> Option<(str, Site)> {
+    if h.method != "GET" && h.method != "HEAD" { return .None }
+    if auth.seen(h, "authorization").is_some() || h.query.contains("X-Amz-Signature") || h.query.contains("AWSAccessKeyId") { return .None }
+    if h.path.starts_with("/bs3/") || h.path.starts_with("/s0/") || h.path.starts_with("/minio/") { return .None }
+    let host = h.header("host") ?? ""
+    let (name, prefix) = bucket.resolve_website_host(host, a.web_domain, a.domains)?
+    let bytes = try { std.enc.percent_decode_bytes(h.path)? } catch { std.Malformed { .. } => return .None }
+    .Some((name, Site { prefix, path: std.text.from_utf8_lossy(bytes), host: host.clone(), tls: h.tls }))
+}
+
+priv fn site_config(o: Op) -> Option<bucket.Website> {
+    let .Some(b) = o.settings else { return .None }
+    let .Some(doc) = bucket.setting(b, "website") else { return .None }
+    match bucket.parse_website_xml(doc) { .Ok(w) => .Some(w), .Err(_) => .None }
+}
+
+priv fn page(mut a: S3, mut o: Op, status: u32, title: str, mut out: base.Out) {
+    let body = std.bytes.of_str("<html><head><title>$status $title</title></head><body><h1>$status $title</h1></body></html>\n")
+    reply(mut a, mut o, base.Answer { status, headers: [("content-type", "text/html; charset=utf-8")], body: move body }, mut out)
+}
+
+priv fn redirect(mut a: S3, mut o: Op, location: str, status: u32, mut out: base.Out) {
+    reply(mut a, mut o, base.Answer { status, headers: [("location", location.clone())], body: [] }, mut out)
+}
+
+priv fn site_look(mut a: S3, mut o: Op, stage: Stage, key: str, now: base.Now, mut out: base.Out) {
+    o.r.key = std.bytes.of_str(key)
+    let q = look(o)
+    ask(mut a, mut o, stage, [move q], now, mut out)
+}
+
+/// Follows what `bucket` says to do with a request or an error.
+priv fn site_act(mut a: S3, mut o: Op, action: bucket.WebsiteAction, status: u32, now: base.Now, mut out: base.Out) {
+    let .Some(s) = o.site else { return }
+    match action {
+        .Redirect { location, status: code } => redirect(mut a, mut o, location, code, mut out),
+        .NotWebsite => page(mut a, mut o, 404, "Not Found", mut out),
+        .Serve { key } => {
+            if status == 0 { return site_look(mut a, mut o, .SiteObject, key, now, mut out) }
+            let full = bucket.website_key(s.prefix, key)
+            let .Some(k) = full else { return page(mut a, mut o, status, "Not Found", mut out) }
+            if o.site is .Some(x) { let y = x.clone(); y.status = status; o.site = .Some(y) }
+            site_look(mut a, mut o, .SiteObject, k, now, mut out)
+        }
+    }
+}
+
+priv fn site_missing(mut a: S3, mut o: Op, now: base.Now, mut out: base.Out) {
+    let .Some(s) = o.site else { return }
+    let .Some(w) = site_config(o) else { return page(mut a, mut o, 404, "Not Found", mut out) }
+    if s.status != 0 { return page(mut a, mut o, s.status, "Not Found", mut out) }
+    match bucket.resolve_website_error(w, s.path, 404, s.host, s.tls) {
+        .Some(action) => site_act(mut a, mut o, action, 404, now, mut out),
+        .None => page(mut a, mut o, 404, "Not Found", mut out),
+    }
+}
+
+priv fn guessed_type(key: [u8]) -> str {
+    let name = std.text.ascii_lower_str(std.text.from_utf8_lossy(key))
+    let at = std.text.rfind(name, ".") ?? name.len()
+    let ext = if at < name.len() { name[at + 1..name.len()].clone() } else { "" }
+    match ext {
+        "html" | "htm" => "text/html; charset=utf-8",
+        "css" => "text/css", "js" | "mjs" => "text/javascript", "json" => "application/json",
+        "txt" => "text/plain; charset=utf-8", "xml" => "application/xml", "svg" => "image/svg+xml",
+        "png" => "image/png", "jpg" | "jpeg" => "image/jpeg", "gif" => "image/gif", "webp" => "image/webp",
+        "ico" => "image/x-icon", "woff2" => "font/woff2", "pdf" => "application/pdf", "wasm" => "application/wasm",
+        _ => "application/octet-stream",
+    }
+}
+
+priv fn site_type(key: [u8], mut h: Vec<(str, str)>) {
+    for i in 0..h.len() {
+        if h[i].0 == "content-type" && (h[i].1 == "binary/octet-stream" || h[i].1 == "application/octet-stream") { h[i].1 = guessed_type(key).clone() }
+    }
+}
+
+priv fn site_resume(mut a: S3, mut o: Op, move all: Vec<base.MetaRsp>, now: base.Now, mut out: base.Out) fails { base.Fault } {
+    let .Some(s) = o.site else { fail base.s3("InternalError") }
+    let first = std.mem.replace(mut all[0], .Ok)
+    match o.stage {
+        .Site => {
+            o.settings = .Some(bucket_of(first)?)
+            let .Some(w) = site_config(o) else { return page(mut a, mut o, 404, "Not Found", mut out) }
+            let action = bucket.resolve_website_path(w, s.path, s.prefix, s.host, s.tls)
+            site_act(mut a, mut o, action, 0, now, mut out)
+        }
+        .SiteObject => {
+            if first is .Found { .. } {
+                let .Found { obj, bucket: b, latest } = move first else { return }
+                o.settings = .Some(move b)
+                if obj.deleted { return site_missing(mut a, mut o, now, mut out) }
+                for h in obj.headers { if h.0 == WEBSITE_MAX_AGE && s.status == 0 { return redirect(mut a, mut o, h.1, 301, mut out) } }
+                return send_object(mut a, mut o, move obj, latest, now, mut out)?
+            }
+            let code = fault_of(first).code()
+            if code != "NoSuchKey" { fail base.s3(code) }
+            // A directory asked for without its slash.
+            if s.status == 0 && !s.path.ends_with("/") && site_config(o) is .Some(w) {
+                let dir = if s.path.starts_with("/") { s.path[1..s.path.len()].clone() } else { s.path.clone() }
+                if !dir.is_empty() && bucket.website_key(s.prefix, "$dir/${w.index_doc}") is .Some(k) {
+                    return site_look(mut a, mut o, .SiteDir, k, now, mut out)
+                }
+            }
+            site_missing(mut a, mut o, now, mut out)
+        }
+        .SiteDir => {
+            if first is .Found { .. } {
+                let .Found { obj, .. } = move first else { return }
+                if !obj.deleted {
+                    match bucket.resolve_website_directory(s.path, s.host, s.tls) {
+                        .Redirect { location, status } => return redirect(mut a, mut o, location, status, mut out),
+                        _ => {}
+                    }
+                }
+            }
+            site_missing(mut a, mut o, now, mut out)
+        }
+        _ => fail base.s3("InternalError"),
+    }
+}
+
+// The file system API.
+
+priv fn json_reply(mut a: S3, mut o: Op, status: u32, text: str, mut out: base.Out) {
+    reply(mut a, mut o, base.Answer { status, headers: [("content-type", fsapi.CONTENT_TYPE.clone())], body: std.bytes.of_str(text) }, mut out)
+}
+
+priv fn fs_fail(mut a: S3, mut o: Op, f: base.Fault, mut out: base.Out) {
+    let (status, body) = fsapi.error_answer(f)
+    json_reply(mut a, mut o, status, body, mut out)
+}
+
+/// What the caller would be judged as if they sent `op` for this key.
+priv fn fs_may(mut a: S3, o: Op, op: base.S3Op, name: str, key: Vec<u8>, settings: Option<base.Bucket>) -> bool {
+    if auth.all_allowed(o.r.who, settings) { return true }
+    let listing = op is .ListObjects
+    let q = base.S3Req { op, bucket: name.clone(), key: if listing { [] } else { key.clone() }, vid: .None,
+        args: if listing { [("prefix", std.text.from_utf8_lossy(key))] } else { [] }, head: o.r.head.clone(), who: o.r.who.clone(), token: "" }
+    auth.permit(mut a.memo, q, settings, [], o.at)
+}
+
+priv enum FsCall {
+    Info
+    Stat { q: fsapi.Stat }
+    Readdir { q: fsapi.Readdir }
+    Changes { q: fsapi.Changes }
+    Rename { q: fsapi.Rename }
+}
+
+priv fn fs_call(o: Op) -> FsCall fails { base.Fault } {
+    let name = std.text.from_utf8_lossy(o.r.key)
+    let get = o.r.head.method == "GET"
+    match name {
+        "info" if get => .Info,
+        "changes" if get => .Changes { q: fsapi.parse_changes(o.r.args)? },
+        "stat" if !get => .Stat { q: fsapi.parse_stat(o.body)? },
+        "readdir" if !get => .Readdir { q: fsapi.parse_readdir(o.body)? },
+        "rename" if !get => .Rename { q: fsapi.parse_rename(o.body)? },
+        _ => fail base.s3("NotImplemented"),
+    }
+}
+
+priv fn fs_start(mut a: S3, mut o: Op, now: base.Now, mut out: base.Out) fails { base.Fault } {
+    if o.r.who.access.is_empty() { fail refuse("AccessDenied", "Access Denied") }
+    let parsed: Result<FsCall, base.Fault> = try { fs_call(o)? }
+    let call = match move parsed { .Ok(c) => c, .Err(f) => return fs_fail(mut a, mut o, f, mut out) }
+    let (name, second): (str, base.MetaReq) = match move call {
+        .Info => return json_reply(mut a, mut o, 200, fsapi.info_json(), mut out),
+        .Stat { q } => (q.bucket.clone(), .LookupMany { bucket: q.bucket.clone(), keys: q.keys.clone(), docs: o.docs }),
+        .Readdir { q } => (q.bucket.clone(), .List { q: base.ListReq { kind: .Keys, bucket: q.bucket.clone(), prefix: q.prefix.clone(), delimiter: std.bytes.of_str("/"), after: q.after.clone(), after_id: "", max: q.max }, docs: o.docs }),
+        .Changes { q } => (q.bucket.clone(), .Changes { bucket: q.bucket.clone(), since: q.since, max: q.max }),
+        // Judged by the bucket first: only then is anything changed.
+        .Rename { q } => (q.bucket.clone(), .GetBucket { name: q.bucket.clone() }),
+    }
+    o.r.bucket = name.clone()
+    ask(mut a, mut o, .Fs, [base.MetaReq.GetBucket { name }, move second], now, mut out)
+}
+
+priv fn fs_resume(mut a: S3, mut o: Op, move all: Vec<base.MetaRsp>, now: base.Now, mut out: base.Out) fails { base.Fault } {
+    if o.stage == .FsDone {
+        match all[0] {
+            .Renamed { at, moved } => return json_reply(mut a, mut o, 200, fsapi.rename_json(at, moved), mut out),
+            _ => return fs_fail(mut a, mut o, fault_of(all[0]), mut out),
+        }
+    }
+    let .Bucket { bucket: b } = all[0] else { return fs_fail(mut a, mut o, fault_of(all[0]), mut out) }
+    let b = b.clone()
+    let settings: Option<base.Bucket> = .Some(b.clone())
+    let name = o.r.bucket.clone()
+    let denied = refuse("AccessDenied", "Access Denied")
+    if auth.seen(o.r.head, "x-amz-expected-bucket-owner") is .Some(owner) && owner != b.owner { return fs_fail(mut a, mut o, denied, mut out) }
+    let call = fs_call(o)?
+    o.judged = true
+    match move call {
+        .Info => fail base.s3("InternalError"),
+        .Stat { q } => {
+            for k in q.keys {
+                if !fs_may(mut a, o, .GetObject, name, k, settings) && !fs_may(mut a, o, .ListObjects, name, k, settings) { return fs_fail(mut a, mut o, denied, mut out) }
+            }
+            let .FoundMany { at, rows } = all[1] else { return fs_fail(mut a, mut o, fault_of(all[1]), mut out) }
+            let entries: Vec<meta.StatEntry> = []
+            for r in rows { entries.push(meta.StatEntry { key: r.key.clone(), kind: r.kind.clone(), size: r.size, mtime_ms: r.mtime_ms, etag: r.etag.clone() }) }
+            json_reply(mut a, mut o, 200, fsapi.stat_json(at, entries), mut out)
+        }
+        .Readdir { q } => {
+            if !fs_may(mut a, o, .ListObjects, name, q.prefix, settings) { return fs_fail(mut a, mut o, denied, mut out) }
+            let .Page { page: p } = all[1] else { return fs_fail(mut a, mut o, fault_of(all[1]), mut out) }
+            let dirs: Vec<Vec<u8>> = []
+            for d in p.prefixes { dirs.push(d.clone()) }
+            let files: Vec<fsapi.File> = []
+            for r in p.rows { files.push(fsapi.File { key: r.key.clone(), size: r.obj.size, mtime_ms: r.obj.modified_ms, etag: r.obj.etag.clone() }) }
+            // `cursor` is where the change feed stands before anything this listing may miss.
+            json_reply(mut a, mut o, 200, fsapi.readdir_json(fsapi.Listing { cursor: 0, more: p.more, next: p.next.clone(), dirs: move dirs, files: move files }), mut out)
+        }
+        .Changes { q } => {
+            let _ = q.since
+            if !fs_may(mut a, o, .ListObjects, name, [], settings) { return fs_fail(mut a, mut o, denied, mut out) }
+            let .Changes { at, reset, keys } = all[1] else { return fs_fail(mut a, mut o, fault_of(all[1]), mut out) }
+            json_reply(mut a, mut o, 200, fsapi.changes_json(meta.ChangeFeed { cursor: at, reset, keys: keys.clone() }), mut out)
+        }
+        .Rename { q } => {
+            // A rule that names single keys can't be checked against a whole directory, so only those who may do
+            // everything move one at once. Others get the answer that makes clients go key by key.
+            if q.prefix && !auth.all_allowed(o.r.who, settings) { return fs_fail(mut a, mut o, refuse("TooManyKeys", "Move the keys one at a time"), mut out) }
+            if !q.prefix && !(fs_may(mut a, o, .GetObject, name, q.from, settings) && fs_may(mut a, o, .DeleteObject, name, q.from, settings) && fs_may(mut a, o, .PutObject, name, q.to, settings)) {
+                return fs_fail(mut a, mut o, denied, mut out)
+            }
+            let c = base.Change.Rename { bucket: q.bucket.clone(), from: q.from.clone(), to: q.to.clone(), prefix: q.prefix, overwrite: q.overwrite, limit: fsapi.MAX_RENAME_KEYS }
+            let m = commit(mut a, mut o, move c)
+            ask(mut a, mut o, .FsDone, [move m], now, mut out)
+        }
+    }
+}
+
+// Admin commands on documents and bucket settings, which the gateway carries out itself.
+
+priv fn is_local_command(name: str) -> bool { name is "domain.set" | "domain.list" | "domain.drop" | "website.set" | "website.get" | "website.drop" }
+
+priv fn arg_of(args: Vec<(str, str)>, name: str) -> str {
+    for x in args { if x.0 == name { return x.1.clone() } }
+    ""
+}
+
+priv fn local_command(mut a: S3, mut o: Op, now: base.Now, mut out: base.Out) fails { base.Fault } {
+    let name = std.text.from_utf8_lossy(o.r.key)
+    let args = command_args(o.body)?
+    let dry = arg_of(args, "dry-run") == "true"
+    let bad = refuse("InvalidArgument", "That host, bucket or prefix can't be used.")
+    let q: base.MetaReq = match name {
+        "domain.list" => .ListDocs { space: "domain" },
+        "website.get" => .GetBucket { name: arg_of(args, "bucket") },
+        "domain.drop" => {
+            let host = bucket.normalize_host(arg_of(args, "host"))
+            if dry { return json_reply(mut a, mut o, 200, "{\"ok\":true,\"dry_run\":true}", mut out) }
+            commit(mut a, mut o, .DropDoc { space: "domain", name: host })
+        }
+        "domain.set" => {
+            let host = bucket.normalize_host(arg_of(args, "host"))
+            let doc = bucket.encode_domain_doc(bucket.DomainBinding { bucket: arg_of(args, "bucket"), prefix: arg_of(args, "prefix") })
+            if host.is_empty() || bucket.parse_domain_doc(doc).is_none() { fail bad }
+            if dry { return json_reply(mut a, mut o, 200, "{\"ok\":true,\"dry_run\":true}", mut out) }
+            commit(mut a, mut o, .PutDoc { space: "domain", name: host, body: move doc, if_ver: .None })
+        }
+        _ => {
+            let doc: Vec<u8> = []
+            if name == "website.set" {
+                let index = arg_of(args, "index")
+                let w = bucket.Website { index_doc: if index.is_empty() { "index.html" } else { index }, error_doc: arg_of(args, "error"), redirect_all: .None, rules: [] }
+                match bucket.parse_website_xml(bucket.website_xml(w)) {
+                    .Ok(checked) => { doc = bucket.website_xml(checked) }
+                    .Err(f) => fail f.clone(),
+                }
+            }
+            if dry { return json_reply(mut a, mut o, 200, "{\"ok\":true,\"dry_run\":true}", mut out) }
+            commit(mut a, mut o, .SetBucket { name: arg_of(args, "bucket"), setting: "website", doc: move doc })
+        }
+    }
+    ask(mut a, mut o, .Told, [move q], now, mut out)
+}
+
+@derive(std.Json)
+priv struct DomainLine { host: str, bucket: str, prefix: str }
+@derive(std.Json)
+priv struct DomainList { domains: Vec<DomainLine> }
+@derive(std.Json)
+priv struct WebsiteShown { website: str }
+
+priv fn told(mut a: S3, mut o: Op, move all: Vec<base.MetaRsp>, mut out: base.Out) fails { base.Fault } {
+    match all[0] {
+        .Failed { fault } => fail fault.clone(),
+        .Docs { docs, .. } => {
+            let list: Vec<DomainLine> = []
+            for d in docs { if bucket.parse_domain_doc(d.body) is .Some(x) { list.push(DomainLine { host: d.name.clone(), bucket: x.bucket.clone(), prefix: x.prefix.clone() }) } }
+            json_reply(mut a, mut o, 200, std.json.encode(DomainList { domains: move list }), mut out)
+        }
+        .Bucket { bucket: b } => {
+            let text = std.text.from_utf8_lossy(bucket.setting(b, "website") ?? [])
+            json_reply(mut a, mut o, 200, std.json.encode(WebsiteShown { website: move text }), mut out)
+        }
+        _ => json_reply(mut a, mut o, 200, "{\"ok\":true}", mut out),
+    }
+}

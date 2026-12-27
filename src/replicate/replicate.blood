@@ -26,8 +26,11 @@ priv const TOMBSTONE: str = "x-bs3-tombstone"
 priv const MTIME: str = "x-bs3-mtime-ms"
 
 /// How far one target is behind. `lag_ms` is the age of the oldest change that still waits.
-@derive(Eq, Show)
+@derive(Eq, Show, std.Json)
 pub struct SiteLag { pub target: str, pub last_ok_ms: u64, pub lag_ms: u64, pub pending: u64, pub errors: u64 }
+
+@derive(std.Json)
+priv struct SiteStatus { site: str, targets: Vec<SiteLag> }
 
 /// `late` holds chains that failed, with the time when each may go on.
 priv struct Lane { name: str, target: Option<notify.Target>, wait: notify.Line, late: Vec<(u64, u64)>, look_at: u64, busy: u64, fails: u32, due: u64, last_ok_ms: u64, errors: u64 }
@@ -763,13 +766,22 @@ priv fn stats(mut a: Replicate, mut out: base.Out) {
     a.told = a.now.mono
     let oldest: u64 = 0
     if a.feed.oldest() is .Some(seq) && a.events.get_view(seq) is .Some(e) && a.now.wall > e.at_ms { oldest = a.now.wall - e.at_ms }
-    out.send(base.at(a.me.node, .Observe), 0, .Background, .Stats { stats: [("replicate_copied", a.copied), ("replicate_copied_bytes", a.copied_bytes), ("replicate_deleted", a.deleted), ("replicate_failed", a.failed),
-        ("replicate_skipped", a.skipped), ("replicate_dropped", a.dropped), ("replicate_waiting", a.feed.waiting()), ("replicate_oldest_ms", oldest)] })
+    let lags: Vec<(str, u64)> = []
+    for l in Replicate.site_lags(a, a.now.wall) { observe.report_replication(l.target, l.lag_ms, l.pending, l.errors, mut lags) }
+    let base_stats: Vec<(str, u64)> = [("replicate_copied", a.copied), ("replicate_copied_bytes", a.copied_bytes), ("replicate_deleted", a.deleted), ("replicate_failed", a.failed),
+        ("replicate_skipped", a.skipped), ("replicate_dropped", a.dropped), ("replicate_waiting", a.feed.waiting()), ("replicate_oldest_ms", oldest)]
+    for x in base_stats { lags.push(x.clone()) }
+    out.send(base.at(a.me.node, .Observe), 0, .Background, .Stats { stats: move lags })
 }
 
 impl base.Actor for Replicate {
     fn on_mail(mut a: Replicate, now: base.Now, move m: base.Mail, mut out: base.Out) {
         a.now = now
+        if m.msg is .AdminReq { r } {
+            let (status, json): (u32, str) = if r.name == "site.status" { (200, std.json.encode(SiteStatus { site: a.site.clone(), targets: Replicate.site_lags(a, now.wall) })) } else { (404, "{\"error\":\"there is no such command\"}") }
+            out.reply(m.from, m.id, .AdminRsp { r: base.AdminRsp { status, json } })
+            return
+        }
         if m.msg is .State { s } { a.cluster = s.id.clone(); a.generation = s.generation; return }
         if m.msg is .MetaRsp { r } && a.feed.hear(now, m.id, r, mut out) is .Some(n) { news(mut a, n); return }
         let .Some(n) = a.asks.remove(m.id) else { return }

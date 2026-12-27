@@ -20,6 +20,19 @@ pub fn query(s: State, mut c: Cache, q: base.MetaReq, work: u64) -> base.MetaRsp
             let .Some(at) = version(s, mut c, b.id, key, top, vid)? else { return sorry("NoSuchVersion") }
             .Found { obj: whole(at.val)?, latest: at.latest, bucket: b.to_owned() }
         }
+        .LookupMany { bucket, keys, docs } => {
+            if docs != 0 && docs < s.docs_ver { return .Failed { fault: .StaleDocs { ver: s.docs_ver } } }
+            if s.buckets.get_view(bucket).is_none() { return sorry("NoSuchBucket") }
+            let (at, found) = lookup_many(s, mut c, bucket, keys)?
+            let rows: Vec<base.StatRow> = []
+            for e in found { rows.push(base.StatRow { key: e.key.clone(), kind: e.kind.clone(), size: e.size, mtime_ms: e.mtime_ms, etag: e.etag.clone() }) }
+            .FoundMany { at, rows: move rows }
+        }
+        .Changes { bucket, since, max } => {
+            if s.buckets.get_view(bucket).is_none() { return sorry("NoSuchBucket") }
+            let f = changes_since(s, bucket, since, max)
+            .Changes { at: f.cursor, reset: f.reset, keys: f.keys.clone() }
+        }
         .List { q: r, docs } => {
             if docs != 0 && docs < s.docs_ver { return .Failed { fault: .StaleDocs { ver: s.docs_ver } } }
             let .Some(b) = s.buckets.get_view(r.bucket) else { return sorry("NoSuchBucket") }

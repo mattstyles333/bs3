@@ -5,7 +5,7 @@ const DIR_MODE: u32 = 16_877
 const FILE_MODE: u32 = 33_188
 
 /// The filesystem. All methods may be called by many workers at once. Writes to the server go one at a time.
-pub linear struct Vfs {
+pub struct Vfs {
     pub config: MountConfig
     backend: Backend
     meta: std.sync.Mutex<Meta>

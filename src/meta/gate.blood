@@ -22,6 +22,9 @@ pub fn passes(c: base.Change) -> Vec<Pass> {
         .CreateBucket { name, .. } | .DropBucket { name } | .SetBucket { name, .. } => [of_bucket(name, true)],
         .PutDoc { .. } | .DropDoc { .. } => [Pass { gate: Gate { kind: .Docs, hash: 0 }, alone: true }],
         .AckEvents { .. } => [],
+        // Alone in the bucket: nothing, the repacking of the flush included, may touch either side.
+        .Rename { bucket, .. } => [of_bucket(bucket, true)],
+        .DeleteMarked { bucket, key, .. } => one_key(bucket, key),
         .PutPart { bucket, key, upload: id, part: p } => {
             let k = of_one(bucket, key, false)
             [of_bucket(bucket, false), k, Pass { gate: Gate { kind: .Part, hash: std.hash.xxh64(id, k.gate.hash) ^ p.n.to_u64() }, alone: true }]

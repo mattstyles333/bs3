@@ -43,6 +43,13 @@ priv fn specs() -> Vec<Spec> {
         Spec { words: "target set", name: "target.set", takes: ["name"], options: ["url", "kind", "region"], flags: ["inside"], help: "name an address that events (webhook) or copies (s3) may go to. --inside allows private addresses and plain HTTP" },
         Spec { words: "target list", name: "target.list", changes: false, help: "these addresses, what waits for them and what fails" },
         Spec { words: "target drop", name: "target.drop", takes: ["name"], grave: .Always, help: "forget an address. Events that still wait for it are lost" },
+        Spec { words: "website set", name: "website.set", takes: ["bucket"], options: ["index", "error"], help: "serve a bucket as a static website" },
+        Spec { words: "website get", name: "website.get", takes: ["bucket"], changes: false, help: "the website settings of a bucket" },
+        Spec { words: "website drop", name: "website.drop", takes: ["bucket"], help: "stop serving a bucket as a website" },
+        Spec { words: "domain set", name: "domain.set", takes: ["host", "bucket"], options: ["prefix"], help: "serve a bucket's website under a domain of its own" },
+        Spec { words: "domain list", name: "domain.list", changes: false, help: "all custom domains" },
+        Spec { words: "domain drop", name: "domain.drop", takes: ["host"], help: "stop serving a domain" },
+        Spec { words: "site status", name: "site.status", changes: false, help: "how far each replication target is behind" },
         Spec { words: "migrate check", name: "migrate.check", options: ["from", "bucket", "region"], needs: ["from"], changes: false, help: "what can move here from another S3 server" },
         Spec { words: "migrate start", name: "migrate.start", options: ["from", "bucket", "region"], needs: ["from"], flags: ["s3-only"], help: "copy while clients still use the old server. --bucket a,b takes only these. --s3-only for a server that isn't MinIO" },
         Spec { words: "migrate freeze", name: "migrate.freeze", options: ["hidden"], needs: ["hidden"], flags: ["accept"], help: "nobody writes to the old server any more, so compare until nothing differs. --hidden names the list that hidden.sh made, as BUCKET/KEY, or none. --accept goes on without what can't move" },
@@ -122,7 +129,7 @@ priv fn read_order(args: Vec<str>) -> Order fails { Misuse } {
     o
 }
 
-priv fn takes_value(name: str) -> bool { name is "server" | "count" | "with" | "limit" | "from" | "bucket" | "gone" | "url" | "kind" | "region" | "hidden" }
+priv fn takes_value(name: str) -> bool { name is "server" | "count" | "with" | "limit" | "from" | "bucket" | "gone" | "url" | "kind" | "region" | "hidden" | "index" | "error" | "prefix" }
 
 priv fn find_spec(words: Vec<str>) -> (Spec, u64) fails { Misuse } {
     let best: Option<Spec> = .None

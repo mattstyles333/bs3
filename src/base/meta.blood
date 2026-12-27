@@ -29,6 +29,10 @@ pub enum Change {
     /// could undo a hold that was set a moment before. Mode `None` with 0 removes the retention.
     SetRetention { bucket: str, key: Vec<u8>, vid: Option<str>, mode: LockMode, until_ms: u64, bypass: bool }
     SetHold { bucket: str, key: Vec<u8>, vid: Option<str>, hold: bool }
+    /// Moves one object, or with `prefix` everything under the directory `from`. See `meta.judge_rename`.
+    Rename { bucket: str, from: Vec<u8>, to: Vec<u8>, prefix: bool, overwrite: bool, limit: u32 }
+    /// A `Delete` without a version whose delete mark, if one is made, keeps `headers`.
+    DeleteMarked { bucket: str, key: Vec<u8>, cond: Cond, headers: Vec<(str, str)> }
 }
 
 @derive(Copy, Eq, Show, std.Draw, bind.Pack)
@@ -86,6 +90,8 @@ pub enum MetaReq {
     QuickBucket { name: str }
     /// `term` comes from the `BucketIn` that the caller was judged by. The leader of another term refuses with `StaleTerm`.
     CommitIn { req: ReqId, docs: u64, change: Change, term: u64 }
+    LookupMany { bucket: str, keys: Vec<Vec<u8>>, docs: u64 }
+    Changes { bucket: str, since: u64, max: u32 }
 }
 
 @derive(std.Draw, bind.Pack)
@@ -110,4 +116,11 @@ pub enum MetaRsp {
     /// It isn't confirmed, and nobody may be told anything that follows from it. A `CommitIn` with that term that is
     /// answered with anything but `StaleTerm` proves that it was right: no other leader had confirmed a change before.
     BucketIn { bucket: Bucket, term: u64 }
+    FoundMany { at: u64, rows: Vec<StatRow> }
+    Changes { at: u64, reset: bool, keys: Vec<Vec<u8>> }
+    Renamed { at: u64, moved: u64 }
 }
+
+/// `kind` is `file`, `dir` or `missing`.
+@derive(Eq, std.Draw, bind.Pack)
+pub struct StatRow { pub key: Vec<u8>, pub kind: str, pub size: u64, pub mtime_ms: u64, pub etag: str }

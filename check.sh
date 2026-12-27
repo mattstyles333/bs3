@@ -48,7 +48,7 @@ rest() {
         part=$(basename "$dir"); find_store "$part"
         [ -n "$store" ] || parts="$parts src/$part"
     done
-    blood test $parts && blood build server.main -o .blood/s0
+    blood test $parts && blood build server.main -o .blood/bs3 && ln -sf bs3 .blood/s0
 }
 start() { log=$logs/$1; shift; { "$@" > "$log" 2>&1 && touch "$log.ok"; } & }
 for name in $(seq "$(echo "$groups" | tr '|' '\n' | wc -l)"); do seed "$name"; done

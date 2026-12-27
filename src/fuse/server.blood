@@ -178,7 +178,9 @@ priv fn handle(fd: i32, request: [u8]) -> bool needs { Handler, std.os.Libc, std
 }
 
 /// Reads and answers until the mount is gone. Waits in `Poll`, which leaves the pool thread to other tasks.
-priv fn work(fd: i32, size: u64) needs { Handler, std.os.Libc, std.sys.Clock, std.sys.Poll, std.sys.Stdio } {
+priv fn work(fd: i32, size: u64) -> bool needs { Handler, std.os.Libc, std.sys.Clock, std.sys.Poll, std.sys.Stdio } {
+    // Whether this worker ended because the mount is gone, not because of an error.
+    let gone = false
     try {
         set_nonblocking(fd)?
         let poll = std.sys.Poll.open()?
@@ -191,12 +193,16 @@ priv fn work(fd: i32, size: u64) needs { Handler, std.os.Libc, std.sys.Clock, st
             let got = try std.os.Libc.read(fd, mut into)
             match got {
                 .Ok(n) => {
-                    if n <= 0 || !handle(fd, buf.view_range(0, n.to_u64())) { break }
+                    if n <= 0 || !handle(fd, buf.view_range(0, n.to_u64())) {
+                        gone = true
+                        break
+                    }
                 }
                 .Err(std.os.Errno { code }) => {
                     if code == EAGAIN {
                         let _ = std.sys.Poll.wait(mut poll, mut events, .None)?
                     } else if code == ENODEV {
+                        gone = true
                         break
                     } else if code != EINTR && code != ENOENT {
                         // `ENOENT`: the request was interrupted before we read it.
@@ -211,6 +217,7 @@ priv fn work(fd: i32, size: u64) needs { Handler, std.os.Libc, std.sys.Clock, st
         std.os.Errno { code } => std.sys.Stdio.eprintln("fuse: worker: errno $code"),
         std.sys.IoError { .. } => std.sys.Stdio.eprintln("fuse: worker: poll failed"),
     }
+    gone
 }
 
 /// The kernel's first request is `INIT`. `true` when it was answered and both sides agree.
@@ -264,7 +271,7 @@ priv fn supervise(mut poll: std.sys.Poller, signals: std.sys.SignalWatcher, done
 }
 
 /// Runs `n` workers on their own descriptors until the mount is gone.
-priv fn run(main: i32, opts: MountOpts, size: u64, signals: std.sys.SignalWatcher) needs { Handler, std.os.Libc, std.sys.Clock, std.sys.Poll, std.sys.Signals, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+priv fn run(main: i32, opts: MountOpts, size: u64, signals: std.sys.SignalWatcher) -> bool needs { Handler, std.os.Libc, std.sys.Clock, std.sys.Poll, std.sys.Signals, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
     let n = std.num.min(std.num.max(opts.workers, 1), MOST_WORKERS)
     let poll = std.sys.Poll.open()?
     defer std.sys.Poll.close(mut poll)?
@@ -281,10 +288,11 @@ priv fn run(main: i32, opts: MountOpts, size: u64, signals: std.sys.SignalWatche
         }
     }
     let count = fds.len()
+    let clean = std.sync.Atomic.new(0u64)
     scope {
         let workers = fork {
             std.tasks.parallel_for(count) { i =>
-                work(fds[i], size)
+                if work(fds[i], size) { let _ = clean.fetch_add(1, .AcqRel) }
                 let _ = done.fetch_add(1, .AcqRel)
                 waker.wake()
             }
@@ -301,6 +309,13 @@ priv fn run(main: i32, opts: MountOpts, size: u64, signals: std.sys.SignalWatche
     for fd in fds {
         if fd != main { close_raw(fd) }
     }
+    // All workers failed: nobody answers any more, so the mount must not stay.
+    if clean.load(.Acquire) == 0 {
+        std.sys.Stdio.eprintln("fuse: all workers failed, unmounting")
+        unmount(opts.mountpoint)
+        return false
+    }
+    true
 }
 
 /// Mounts, answers requests with `Handler` until the file system is unmounted, and returns the exit status.
@@ -316,8 +331,7 @@ pub fn serve(opts: MountOpts) -> u8 needs { Handler, Scm, std.sys.Host, std.os.L
         let init = start(fd, opts)
         if init is .Some(out) {
             let size = out.max_write.to_u64() + PAGE.to_u64()
-            run(fd, opts, size, signals)?
-            0
+            if run(fd, opts, size, signals)? { 0 } else { 1 }
         } else {
             std.sys.Stdio.eprintln("fuse: no INIT from the kernel")
             unmount(opts.mountpoint)
