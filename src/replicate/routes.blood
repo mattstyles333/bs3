@@ -43,9 +43,39 @@ pub fn route_for(all: Vec<Route>, target: str, to: str, key: Vec<u8>, tags: Opti
 }
 
 pub const MARK: str = "x-amz-meta-s0-source"
+pub const BS3_MARK: str = "x-amz-meta-bs3-source"
 
+/// A hybrid logical clock: wall milliseconds, and a counter for when they don't move on.
+@derive(Copy, Eq, Show)
+pub struct Hlc { pub ms: u64, pub seq: u32 }
+
+/// Each call gives a later time than all calls before it.
+pub fn Hlc.tick(mut c: Hlc, wall_ms: u64) -> Hlc {
+    if wall_ms > c.ms { c.ms = wall_ms; c.seq = 0 } else { bump(mut c, c.seq) }
+    c
+}
+/// Later than this clock and than `remote`, which another site's clock gave.
+pub fn Hlc.observe(mut c: Hlc, wall_ms: u64, remote: Hlc) -> Hlc {
+    let ms = std.num.max(wall_ms, std.num.max(c.ms, remote.ms))
+    if ms > c.ms && ms > remote.ms { c.ms = ms; c.seq = 0; return c }
+    let mine = if ms == c.ms { c.seq } else { 0 }
+    let theirs = if ms == remote.ms { remote.seq } else { 0 }
+    c.ms = ms
+    bump(mut c, std.num.max(mine, theirs))
+    c
+}
+priv fn bump(mut c: Hlc, seq: u32) {
+    if seq == std.u32.MAX { c.ms += 1; c.seq = 0 } else { c.seq = seq + 1 }
+}
+
+/// `site` is empty and `hlc_ms` is 0 in a v1 mark.
 @derive(Eq, Show)
-pub struct Mark { pub origin: str, pub pos: u64, pub place: str, pub vid: str }
+pub struct Mark { pub origin: str, pub pos: u64, pub place: str, pub vid: str, pub hlc_ms: u64, pub hlc_seq: u32, pub site: str, pub hops: Vec<str> }
+
+pub fn Mark.v1(origin: str, pos: u64, place: str, vid: str) -> Mark {
+    Mark { origin: origin.clone(), pos, place: place.clone(), vid: vid.clone(), hlc_ms: 0, hlc_seq: 0, site: "", hops: [] }
+}
+priv fn Mark.is_v1(m: Mark) -> bool { m.hlc_ms == 0 && m.site.is_empty() }
 
 priv fn short(b: [u8]) -> str { std.enc.hex_str(std.crypto.sha256(b)[0..8]) }
 pub fn origin(cluster: [u8], bucket_id: u64) -> str {
@@ -55,22 +85,54 @@ pub fn origin(cluster: [u8], bucket_id: u64) -> str {
 }
 pub fn place(to: str, key: [u8]) -> str { short(base.owner_of(to, key)) }
 
+/// Dots split the fields of a mark, so a name must not have any.
+priv fn coded(s: str) -> str {
+    let out = ""
+    std.enc.push_percent(mut out, s, .Component)
+    out.replace(".", "%2E")
+}
+priv fn decoded(s: str) -> Option<str> {
+    let out = ""
+    try { std.enc.push_percent_decode(mut out, s)? } catch { std.Malformed { .. } => return .None }
+    .Some(out)
+}
+
 pub fn Mark.text(m: Mark) -> str {
     let v = ""
     std.enc.push_percent(mut v, m.vid, .Component)
-    "1.${m.origin}.${m.pos}.${m.place}.$v"
+    if m.is_v1() { return "1.${m.origin}.${m.pos}.${m.place}.$v" }
+    let hops = ""
+    for h in m.hops {
+        if !hops.is_empty() { hops.push(",") }
+        hops.push(coded(h))
+    }
+    "2.${m.hlc_ms}.${m.hlc_seq}.${coded(m.site)}.${m.origin}.${m.pos}.${m.place}.$hops.$v"
 }
 pub fn read_mark(s: str) -> Option<Mark> {
     let p = s.split(".")
+    if p.len() >= 9 && p[0] == "2" { return read_v2(p) }
     if p.len() < 5 || p[0] != "1" || p[1].len() != 16 || p[3].len() != 16 { return .None }
     let pos = std.num.parse_u64(p[2]) ?? (return .None)
-    let coded = std.text.join(p.slice(4, p.len()), ".")
-    let vid = ""
-    try { std.enc.push_percent_decode(mut vid, coded)? } catch { std.Malformed { .. } => return .None }
-    .Some(Mark { origin: p[1].clone(), pos, place: p[3].clone(), vid })
+    let vid = decoded(std.text.join(p.slice(4, p.len()), ".")) ?? (return .None)
+    .Some(Mark.v1(p[1], pos, p[3], vid))
+}
+priv fn read_v2(p: Vec<str>) -> Option<Mark> {
+    if p[4].len() != 16 || p[6].len() != 16 { return .None }
+    let hlc_ms = std.num.parse_u64(p[1]) ?? (return .None)
+    let seq = std.num.parse_u64(p[2]) ?? (return .None)
+    if seq > std.u32.MAX.to_u64() { return .None }
+    let pos = std.num.parse_u64(p[5]) ?? (return .None)
+    let site = decoded(p[3]) ?? (return .None)
+    if hlc_ms == 0 && site.is_empty() { return .None }
+    let hops: Vec<str> = []
+    if !p[7].is_empty() { for h in p[7].split(",") { hops.push(decoded(h) ?? (return .None)) } }
+    let vid = decoded(std.text.join(p.slice(8, p.len()), ".")) ?? (return .None)
+    .Some(Mark { origin: p[4].clone(), pos, place: p[6].clone(), vid, hlc_ms, hlc_seq: seq.to_u32(), site, hops })
 }
 pub fn mark_of(headers: Vec<(str, str)>) -> Option<Mark> {
-    for h in headers { if h.0 == MARK { return read_mark(h.1) } }
+    for name in [MARK, BS3_MARK] {
+        for h in headers { if h.0 == name { return read_mark(h.1) } }
+    }
     .None
 }
 
@@ -97,6 +159,37 @@ pub fn decide(there: There, pos: u64, deleted: bool) -> Act {
         .Ours { pos: have } if have >= pos => .Nothing,
         _ => if deleted { .Delete } else { .Replace },
     }
+}
+
+/// What the other side has under the key now. `Unmarked` was written there, at `mtime_ms`.
+@derive(Eq, Show)
+pub enum ThereV2 {
+    Absent
+    Marked { mark: Mark }
+    Unmarked { mtime_ms: u64 }
+}
+
+/// The total order of writes: `(hlc_ms, hlc_seq, site, origin, pos)`. Between two v1 marks of one
+/// origin only `pos` differs.
+priv fn later(a: Mark, b: Mark) -> bool {
+    if a.hlc_ms != b.hlc_ms && !(b.is_v1() && a.origin == b.origin) { return a.hlc_ms > b.hlc_ms }
+    if b.is_v1() && a.origin == b.origin { return a.pos > b.pos }
+    if a.hlc_seq != b.hlc_seq { return a.hlc_seq > b.hlc_seq }
+    if a.site != b.site { return a.site > b.site }
+    if a.origin != b.origin { return a.origin > b.origin }
+    a.pos > b.pos
+}
+
+/// `local_site` names the side that is written to: a write that has been there never returns.
+/// An `Unmarked` time is only good to the second, and within one second a delete wins.
+pub fn decide_hlc(there: ThereV2, incoming: Mark, local_site: str, deleted: bool) -> Act {
+    if !local_site.is_empty() && incoming.hops.contains(local_site) { return .Nothing }
+    let wins = match there {
+        .Absent => return if deleted { .Nothing } else { .Create },
+        .Marked { mark: have } => later(incoming, have),
+        .Unmarked { mtime_ms } => incoming.hlc_ms / 1000 > mtime_ms / 1000 || (deleted && incoming.hlc_ms / 1000 == mtime_ms / 1000),
+    }
+    if !wins { .Nothing } else if deleted { .Delete } else { .Replace }
 }
 
 pub fn weaker(copy: base.Lock, source: base.Lock) -> bool { (source.hold && !copy.hold) || shorter(copy, source) }

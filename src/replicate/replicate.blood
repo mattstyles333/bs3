@@ -18,8 +18,16 @@ pub enum Flaw {
     OwnClock
 }
 
+/// Set by a server whose 404 for a delete mark says when it was made, in ms, with the mark that
+/// came with the delete, if any. Without it the other side just counts as empty.
+priv const TOMBSTONE: str = "x-bs3-tombstone"
+
+/// How far one target is behind. `lag_ms` is the age of the oldest change that still waits.
+@derive(Eq, Show)
+pub struct SiteLag { pub target: str, pub last_ok_ms: u64, pub lag_ms: u64, pub pending: u64, pub errors: u64 }
+
 /// `late` holds chains that failed, with the time when each may go on.
-priv struct Lane { name: str, target: Option<notify.Target>, wait: notify.Line, late: Vec<(u64, u64)>, look_at: u64, busy: u64, fails: u32, due: u64 }
+priv struct Lane { name: str, target: Option<notify.Target>, wait: notify.Line, late: Vec<(u64, u64)>, look_at: u64, busy: u64, fails: u32, due: u64, last_ok_ms: u64, errors: u64 }
 priv struct Chain { name: Vec<u8>, lane: str, to: str, line: notify.Line, fails: u32 }
 
 @derive(Copy, Eq, Show)
@@ -82,11 +90,37 @@ pub struct Replicate {
     pub skipped: u64
     pub dropped: u64
     pub trouble: str
+    /// Empty: v1 marks, and whoever writes last to the other side wins.
+    pub site: str
+    /// Also pass on copies that came from another site. Needs `site`.
+    pub allow_forward: bool
+    /// Later than every stamp seen at another site. Stamps themselves come from the object's
+    /// write time, so that a retry gives the same one.
+    pub clock: Hlc
 }
 
 pub fn Replicate.new(me: base.Addr, ring: crypt.Ring, state: base.Cluster) -> Replicate {
     Replicate { me, feed: notify.Feed.new(me, .Replicate), flaw: .None, grace: SETTLE, ring: ring.clone(), cluster: state.id.clone(), generation: state.generation, now: base.Now { mono: 0, wall: 0 }, lanes: [], chains: Map.new(), names: Map.new(),
-        events: Map.new(), tasks: Map.new(), asks: Map.new(), calls: Map.new(), ready: [], loaded: 0, told: 0, copied: 0, copied_bytes: 0, deleted: 0, failed: 0, skipped: 0, dropped: 0, trouble: "" }
+        events: Map.new(), tasks: Map.new(), asks: Map.new(), calls: Map.new(), ready: [], loaded: 0, told: 0, copied: 0, copied_bytes: 0, deleted: 0, failed: 0, skipped: 0, dropped: 0, trouble: "", site: "", allow_forward: false, clock: Hlc { ms: 0, seq: 0 } }
+}
+
+/// The name of this site. Targets named after their site are never sent what they've had.
+pub fn Replicate.set_site(mut r: Replicate, site: str) { r.site = site.clone() }
+pub fn Replicate.set_forward(mut r: Replicate, on: bool) { r.allow_forward = on }
+
+pub fn Replicate.site_lags(r: Replicate, now_ms: u64) -> Vec<SiteLag> {
+    let out: Vec<SiteLag> = []
+    for l in r.lanes {
+        let s = SiteLag { target: l.name.clone(), last_ok_ms: l.last_ok_ms, lag_ms: 0, pending: 0, errors: l.errors }
+        for id in r.chains.keys_view() {
+            let .Some(c) = r.chains.get_view(id) else { continue }
+            if c.lane != l.name { continue }
+            s.pending += c.line.len()
+            if c.line.first() is .Some(seq) && r.events.get_view(seq) is .Some(e) && now_ms > e.at_ms { s.lag_ms = std.num.max(s.lag_ms, now_ms - e.at_ms) }
+        }
+        out.push(move s)
+    }
+    out
 }
 
 priv fn news(mut a: Replicate, move n: notify.News) {
@@ -126,7 +160,7 @@ priv fn set_targets(mut a: Replicate, docs: Vec<base.Doc>) {
     a.lanes.retain { l => l.busy > 0 || docs.any({ d => d.name == l.name }) }
     for d in docs {
         if a.lanes.any({ l => l.name == d.name }) { continue }
-        a.lanes.push(Lane { name: d.name.clone(), target: notify.open(a.ring, d.name, d.body), wait: notify.Line.new(), late: [], look_at: 0, busy: 0, fails: 0, due: 0 })
+        a.lanes.push(Lane { name: d.name.clone(), target: notify.open(a.ring, d.name, d.body), wait: notify.Line.new(), late: [], look_at: 0, busy: 0, fails: 0, due: 0, last_ok_ms: 0, errors: 0 })
     }
 }
 priv fn settled(mut a: Replicate, seq: u64) { if a.feed.settle(seq) { let _ = a.events.remove(seq) } }
@@ -265,8 +299,12 @@ priv fn conclude(mut a: Replicate, n: u64, move k: Task, end: End, mut out: base
         a.lanes[i].busy -= 1
         if left && due > 0 { a.lanes[i].late.push((due, k.chain)) } else if left { a.lanes[i].wait.push(k.chain) }
         match end {
-            .Done => { a.lanes[i].fails = 0; a.lanes[i].due = 0 }
-            .Failed { .. } => { a.lanes[i].fails = std.num.min(a.lanes[i].fails + 1, 1000); a.lanes[i].due = a.now.mono + notify.backoff(a.lanes[i].fails) }
+            .Done => { a.lanes[i].fails = 0; a.lanes[i].due = 0; a.lanes[i].last_ok_ms = a.now.wall }
+            .Failed { .. } => {
+                a.lanes[i].errors += 1
+                a.lanes[i].fails = std.num.min(a.lanes[i].fails + 1, 1000)
+                a.lanes[i].due = a.now.mono + notify.backoff(a.lanes[i].fails)
+            }
             _ => { a.lanes[i].due = std.num.max(a.lanes[i].due, a.now.mono + 1_000_000) }
         }
     }
@@ -294,7 +332,7 @@ priv fn on_meta(mut a: Replicate, n: u64, mut k: Task, r: base.MetaRsp, mut out:
             let .Some(rule) = route_for(routes(b), k.lane, k.to, k.e.key, if obj.deleted { .None } else { .Some(obj.tags.clone()) }) else { return .Done }
             if obj.deleted && !rule.marks { return .Done }
             // Or two clusters that copy to each other would never rest.
-            if mark_of(obj.headers) is .Some(m) && m.place == place(b.name, k.e.key) { return .Done }
+            if mark_of(obj.headers) is .Some(m) && m.place == place(b.name, k.e.key) && !passes_on(a, k, m) { return .Done }
             if crypt.headers(obj.crypt).any({ h => h.0.contains("customer") }) { a.skipped += 1; return .Done }
             k.obj = obj.clone()
             if k.obj.lock.mode is .None { call(mut a, n, mut k, .Head, want(k, "HEAD", [])); return .Wait }
@@ -310,6 +348,30 @@ priv fn on_meta(mut a: Replicate, n: u64, mut k: Task, r: base.MetaRsp, mut out:
         _ => .Again,
     }
 }
+/// Whether a copy that another site sent here goes on to this target.
+priv fn passes_on(a: Replicate, k: Task, m: Mark) -> bool {
+    a.allow_forward && !a.site.is_empty() && !m.site.is_empty() && (k.e.name.starts_with("s3:ObjectCreated:") || k.e.name == "s3:ObjectRemoved:DeleteMarkerCreated")
+        && m.site != k.lane && !m.hops.contains(k.lane) && !m.hops.contains(a.site)
+}
+
+/// The mark that goes out with `k.obj`. A copy that goes on keeps its place in the order.
+priv fn stamp(a: Replicate, k: Task) -> Mark {
+    let at = place(k.to, k.e.key)
+    let own = Mark.v1(k.origin, rank(a.generation, k.obj.pos), at, k.obj.vid)
+    if a.site.is_empty() { return own }
+    if mark_of(k.obj.headers) is .Some(m) && m.place == place(k.e.bucket, k.e.key) && !m.site.is_empty() {
+        let out = m.clone()
+        out.place = at.clone()
+        out.vid = k.obj.vid.clone()
+        out.hops.push(a.site.clone())
+        return out
+    }
+    own.hlc_ms = k.obj.modified_ms
+    own.site = a.site.clone()
+    own.hops = [a.site.clone()]
+    own
+}
+
 priv fn look_newest(mut a: Replicate, n: u64, mut k: Task, mut out: base.Out) -> End {
     ask(mut a, n, mut k, .Newest, .Lookup { bucket: k.e.bucket.clone(), key: k.e.key.clone(), vid: .None, docs: 0 }, mut out)
     .Wait
@@ -323,12 +385,44 @@ priv fn on_clock(mut a: Replicate, n: u64, mut k: Task, clock: u64) -> End {
     .Wait
 }
 
-priv struct Seen { mark: Option<Mark>, etag: str, vid: str, lock: base.Lock }
+/// `mark` is one that this bucket wrote; `any` is one of any origin for this key.
+priv struct Seen { mark: Option<Mark>, any: Option<Mark>, etag: str, vid: str, lock: base.Lock, mtime_ms: u64 }
 priv fn seen(k: Task, r: base.HttpReply) -> Seen fails { std.Malformed } {
     let t = migrate.read_object(r)?
-    let m = mark_of(t.obj.headers)
-    if m is .Some(x) && (x.origin != k.origin || x.place != place(k.to, k.e.key)) { m = .None }
-    Seen { mark: move m, etag: t.obj.etag.clone(), vid: t.obj.vid.clone(), lock: t.obj.lock }
+    let any = mark_of(t.obj.headers)
+    if any is .Some(x) && x.place != place(k.to, k.e.key) { any = .None }
+    let m = any.clone()
+    if m is .Some(x) && x.origin != k.origin { m = .None }
+    Seen { mark: move m, any: move any, etag: t.obj.etag.clone(), vid: t.obj.vid.clone(), lock: t.obj.lock, mtime_ms: t.obj.modified_ms }
+}
+
+/// The delete mark that hides the key over there, if that side can tell.
+priv fn tombstone(k: Task, r: base.HttpReply) -> Option<ThereV2> {
+    let ms = std.num.parse_u64(migrate.header(r, TOMBSTONE) ?? (return .None)) ?? (return .None)
+    if mark_of(r.headers) is .Some(m) && m.place == place(k.to, k.e.key) { return .Some(.Marked { mark: m }) }
+    .Some(.Unmarked { mtime_ms: ms })
+}
+
+/// `decide_hlc` for what was found over there.
+priv fn settle_hlc(a: Replicate, k: Task, s: Option<Seen>, tomb: Option<ThereV2>) -> Act {
+    let there: ThereV2 = match s {
+        .None => tomb.clone() ?? ThereV2.Absent,
+        .Some(x) => match x.any {
+            // A v1 mark of another origin says nothing about time.
+            .Some(m) if !m.site.is_empty() || m.origin == k.origin => ThereV2.Marked { mark: m.clone() },
+            _ => ThereV2.Unmarked { mtime_ms: x.mtime_ms },
+        },
+    }
+    let sent = stamp(a, k)
+    let to = if k.lane == a.site { "" } else { k.lane.clone() }
+    let act = decide_hlc(there, sent, to, k.obj.deleted)
+    if tomb.is_some() {
+        if k.obj.deleted { return .Nothing }
+        return if act == .Replace { .Create } else { act }
+    }
+    // Written on both sides within one second: the greater ETag wins, whoever looks.
+    if act == .Nothing && !k.obj.deleted && s is .Some(x) && there is .Unmarked { .. } && sent.hlc_ms / 1000 == x.mtime_ms / 1000 && k.obj.etag > x.etag { return .Replace }
+    act
 }
 priv fn good(r: base.HttpReply) -> bool {
     if r.status < 200 || r.status > 299 { return false }
@@ -343,7 +437,14 @@ priv fn on_reply(mut a: Replicate, n: u64, mut k: Task, move d: migrate.Done, mu
     let r = match move d.reply { .Ok(r) => move r, .Err(e) => return .Failed { why: e.why.clone(), unknown: is_write(k.stage) } }
     let looks = k.stage is .Head | .Version | .Check
     if looks && r.status == 404 {
-        return match k.stage { .Head => with_copy(mut a, n, mut k, .None, mut out), .Version => next_row(mut a, n, mut k, mut out), _ => .Done }
+        return match k.stage {
+            .Head => {
+                let t = tombstone(k, r)
+                with_copy(mut a, n, mut k, .None, t, mut out)
+            }
+            .Version => next_row(mut a, n, mut k, mut out),
+            _ => .Done,
+        }
     }
     if k.stage == .Version && r.status == 405 { return next_row(mut a, n, mut k, mut out) }
     if !good(r) {
@@ -357,7 +458,8 @@ priv fn on_reply(mut a: Replicate, n: u64, mut k: Task, move d: migrate.Done, mu
     match k.stage {
         .Head | .Version | .Check => {
             let s = try { seen(k, r)? } catch { std.Malformed { .. } => return odd }
-            if k.stage == .Head { return with_copy(mut a, n, mut k, .Some(s), mut out) }
+            if s.any is .Some(m) && !m.site.is_empty() { let _ = a.clock.observe(a.now.wall, Hlc { ms: m.hlc_ms, seq: m.hlc_seq }) }
+            if k.stage == .Head { return with_copy(mut a, n, mut k, .Some(s), .None, mut out) }
             if k.stage == .Version { return if is_it(k, s) { change_copy(mut a, n, mut k, s, mut out) } else { next_row(mut a, n, mut k, mut out) } }
             if s.mark is .Some(m) && m.vid == k.obj.vid && weaker(s.lock, k.obj.lock) { return fix_lock(mut a, n, mut k, s) }
             .Done
@@ -413,14 +515,14 @@ priv fn stage_name(s: Stage) -> str {
 
 priv fn is_it(k: Task, s: Seen) -> bool { if s.mark is .Some(m) { m.vid == k.e.vid } else { false } }
 
-priv fn with_copy(mut a: Replicate, n: u64, mut k: Task, s: Option<Seen>, mut out: base.Out) -> End {
+priv fn with_copy(mut a: Replicate, n: u64, mut k: Task, s: Option<Seen>, tomb: Option<ThereV2>, mut out: base.Out) -> End {
     let one_version = !k.newest && (is_lock(k.e) || is_tags(k.e) || k.e.name == "s3:ObjectRemoved:Delete")
     if one_version {
         if s is .Some(x) && is_it(k, x) { return change_copy(mut a, n, mut k, x, mut out) }
         return list_copies(mut a, n, mut k, "", "")
     }
     let there: There = match s { .None => There.Absent, .Some(x) => match x.mark { .Some(m) => There.Ours { pos: m.pos }, .None => There.Foreign } }
-    let act = if a.flaw == .Blind { if k.obj.deleted { Act.Delete } else { Act.Replace } } else { decide(there, rank(a.generation, k.obj.pos), k.obj.deleted) }
+    let act = if a.flaw == .Blind { if k.obj.deleted { Act.Delete } else { Act.Replace } } else if a.site.is_empty() { decide(there, rank(a.generation, k.obj.pos), k.obj.deleted) } else { settle_hlc(a, k, s, tomb) }
     let etag = match s { .Some(x) => x.etag.clone(), .None => "" }
     k.cond = if a.flaw == .Blind { [] } else if act == .Create { [("if-none-match", "*")] } else { [("if-match", "\"$etag\"")] }
     match act {
@@ -431,6 +533,7 @@ priv fn with_copy(mut a: Replicate, n: u64, mut k: Task, s: Option<Seen>, mut ou
         .Delete => {
             let w = want(k, "DELETE", [])
             w.headers = k.cond.clone()
+            if !a.site.is_empty() { w.headers.push((MARK, stamp(a, k).text())) }
             call(mut a, n, mut k, .Delete, move w)
             .Wait
         }
@@ -447,9 +550,9 @@ priv fn with_copy(mut a: Replicate, n: u64, mut k: Task, s: Option<Seen>, mut ou
 
 priv fn object_headers(a: Replicate, k: Task) -> Vec<(str, str)> {
     let h: Vec<(str, str)> = []
-    for x in k.obj.headers { if x.0 != MARK { h.push(x.clone()) } }
+    for x in k.obj.headers { if x.0 != MARK && x.0 != BS3_MARK { h.push(x.clone()) } }
     if !h.any({ x => x.0 == "content-type" }) { h.push(("content-type", "binary/octet-stream")) }
-    h.push((MARK, Mark { origin: k.origin.clone(), pos: rank(a.generation, k.obj.pos), place: place(k.to, k.e.key), vid: k.obj.vid.clone() }.text()))
+    h.push((MARK, stamp(a, k).text()))
     if !k.obj.tags.is_empty() {
         let t = ""
         for x in k.obj.tags {
