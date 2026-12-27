@@ -94,6 +94,7 @@ case "${BS3_WAN:-}" in
 esac
 caddyfile=/etc/s0/Caddyfile
 [ -z "${BS3_WEB_DOMAIN:-}" ] || caddyfile=/etc/s0/Caddyfile.website
+caddyfile=${BS3_CADDYFILE:-$caddyfile}
 
 # Only this proxy may say who the client is.
 bs3 server --proxy 127.0.0.1 "$@" &

@@ -451,7 +451,7 @@ priv fn accept(mut a: S3, id: u64, http: base.Addr, move h: base.Head, now: base
     let site: Option<Site> = .None
     let web = site_of(a, h)
     if web is .Some(x) {
-        let op: base.S3Op = if h.method == "HEAD" { .HeadObject } else { .GetObject }
+        let op: base.S3Op = if h.method == "HEAD" { .HeadObject } else if h.method == "OPTIONS" { .Options } else { .GetObject }
         r = base.S3Req { bucket: x.0.clone(), head: move h, ..blank_req(op) }
         site = .Some(x.1.clone())
     } else { match read_request(h, a.domain) {
@@ -965,8 +965,15 @@ priv fn reply(mut a: S3, mut o: Op, move x: base.Answer, mut out: base.Out) {
 
 priv fn all_headers(o: Op, move h: Vec<(str, str)>) -> Vec<(str, str)> {
     h.push(("x-amz-request-id", o.r.token.clone()))
-    if o.settings is .Some(b) && !b.settings.is_empty() && raw(o).header("origin") is .Some(origin) {
-        if bucket.cors(b, origin, o.r.head.method, []) is .Some(more) { h.append_cloned(more) }
+    if o.settings is .Some(b) && !b.settings.is_empty() {
+        let added = false
+        if raw(o).header("origin") is .Some(origin) {
+            if bucket.cors(b, origin, o.r.head.method, []) is .Some(more) { h.append_cloned(more); added = true }
+        }
+        // A cache must not hand an answer made without CORS headers to a page of another origin.
+        if !added && !(o.r.op is .Options) && bucket.setting(b, "cors").is_some() && !h.any({ x => x.0 == "vary" }) {
+            h.push(("vary", "Origin"))
+        }
     }
     h
 }

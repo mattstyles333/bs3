@@ -31,7 +31,7 @@ docker cp -q "$box:/etc/ssl/certs/ca-certificates.crt" "$out/image/ca-certificat
 echo "caddy $CADDY_VERSION, Apache License 2.0, https://github.com/caddyserver/caddy" > "$out/image/licenses/NOTICE"
 cp "$here/licenses/"* "$out/image/licenses/"
 
-cp "$here/Caddyfile" "$here/Caddyfile.website" "$here/entrypoint.sh" "$out/image/"
+cp "$here/Caddyfile" "$here/Caddyfile.website" "$here/Caddyfile.cloudflare" "$here/entrypoint.sh" "$out/image/"
 chmod 755 "$out/image/entrypoint.sh"
 docker build -q --build-arg "BASE_IMAGE=$BASE_IMAGE" -f "$here/Dockerfile" -t "bs3:$version" -t "s0:$version" "$out/image"
 

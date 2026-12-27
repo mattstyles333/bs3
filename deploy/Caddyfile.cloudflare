@@ -1,0 +1,68 @@
+# bs3 behind Cloudflare: the S3 API, website buckets at <bucket>.<BS3_WEB_DOMAIN>, and custom bucket domains.
+# Not used unless chosen: BS3_CADDYFILE=/etc/s0/Caddyfile.cloudflare. Publish port 443 to 9443.
+#
+# Proxied DNS with SSL/TLS "Full (strict)": Cloudflare connects to this proxy over TLS and checks the certificate.
+# Make an Origin CA certificate (SSL/TLS > Origin Server) that names every host served here: the S3 name,
+# *.<web domain> and each custom domain. Only Cloudflare trusts it, so the DNS records must stay proxied.
+#   S0_TLS="/certs/origin.pem /certs/origin.key"       the S3 API
+#   BS3_WEB_TLS="/certs/origin.pem /certs/origin.key"  websites and custom domains
+# Custom domains need BS3_WEB_TLS set: the default "internal" makes no certificate for names not listed here.
+# Both files must be readable by the user Caddy runs as (10001 in the image).
+#
+# Cloudflare Tunnel (cloudflared) is the other way: no open port and no Origin CA certificate. Point it at this
+# proxy (with originServerName or noTLSVerify) and add cloudflared's address to trusted_proxies in a copy of
+# this file, or client addresses are lost.
+#
+# On the S3 API name, bypass Cloudflare's cache. Cloudflare can change headers that S3 signatures cover
+# (Accept-Encoding), and limits the size of uploads; use a DNS-only record for S3 clients that run into either.
+{
+	admin off
+	log {
+		level WARN
+	}
+	auto_https disable_redirects
+	skip_install_trust
+	https_port {$S0_HTTPS_PORT:9443}
+	default_sni {$S0_NAME:localhost}
+	servers {
+		protocols h1 h2
+		# Only Cloudflare's addresses may say who the client is: https://www.cloudflare.com/ips/
+		trusted_proxies static 173.245.48.0/20 103.21.244.0/22 103.22.200.0/22 103.31.4.0/22 141.101.64.0/18 108.162.192.0/18 190.93.240.0/20 188.114.96.0/20 197.234.240.0/22 198.41.128.0/17 162.158.0.0/15 104.16.0.0/13 104.24.0.0/14 172.64.0.0/13 131.0.72.0/22 2400:cb00::/32 2606:4700::/32 2803:f800::/32 2405:b500::/32 2405:8100::/32 2a06:98c0::/29 2c0f:f248::/32
+		client_ip_headers Cf-Connecting-Ip
+	}
+}
+
+(bs3) {
+	reverse_proxy 127.0.0.1:9000 {
+		# The visitor, not the Cloudflare server in between.
+		header_up X-Forwarded-For {client_ip}
+		# The signature covers the request, so the proxy must not change it.
+		flush_interval -1
+		transport http {
+			compression off
+		}
+	}
+}
+
+https://{$S0_NAME:localhost} {
+	bind {$S0_BIND:127.0.0.1}
+	tls {$S0_TLS:internal}
+	@console path /s0/console/* /bs3/console/*
+	encode @console zstd gzip
+	import bs3
+}
+
+https://*.{$BS3_WEB_DOMAIN:web.localhost} {
+	bind {$S0_BIND:127.0.0.1}
+	tls {$BS3_WEB_TLS:internal}
+	encode zstd gzip
+	import bs3
+}
+
+# Any other name: a custom bucket domain.
+https:// {
+	bind {$S0_BIND:127.0.0.1}
+	tls {$BS3_WEB_TLS:internal}
+	encode zstd gzip
+	import bs3
+}

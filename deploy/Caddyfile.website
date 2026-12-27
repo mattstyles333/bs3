@@ -37,7 +37,8 @@
 https://{$S0_NAME:localhost} {
 	bind {$S0_BIND:127.0.0.1}
 	tls {$S0_TLS:internal}
-	encode /s0/console/* zstd gzip
+	@console path /s0/console/* /bs3/console/*
+	encode @console zstd gzip
 	import bs3
 }
 
