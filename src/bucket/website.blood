@@ -1,0 +1,347 @@
+namespace bucket
+
+// Static website hosting (`?website`) and custom bucket domains.
+//
+// Paths and keys given to the resolvers are percent-decoded. Every `location` they return is
+// percent-encoded, so nothing from a request can add a header or change the host.
+
+@derive(Eq)
+pub struct RedirectAll { pub host_name: str, pub protocol: Option<str> }
+
+@derive(Eq)
+pub struct RuleCondition { pub key_prefix: Option<str>, pub error_code: Option<u32> }
+
+@derive(Eq)
+pub struct RuleRedirect {
+    pub protocol: Option<str>
+    pub host_name: Option<str>
+    pub replace_key_prefix: Option<str>
+    pub replace_key: Option<str>
+    pub http_code: Option<u32>
+}
+
+@derive(Eq)
+pub struct RoutingRule { pub condition: RuleCondition, pub redirect: RuleRedirect }
+
+/// `index_doc` is empty only with `redirect_all`; `error_doc` is empty when there is none.
+@derive(Eq)
+pub struct Website {
+    pub index_doc: str
+    pub error_doc: str
+    pub redirect_all: Option<RedirectAll>
+    pub rules: Vec<RoutingRule>
+}
+
+@derive(std.Json)
+pub struct DomainBinding { pub bucket: str, pub prefix: str }
+
+pub enum WebsiteAction {
+    Serve { key: str }
+    Redirect { location: str, status: u32 }
+    NotWebsite
+}
+
+const MAX_RULES: u64 = 50
+
+pub fn parse_website_xml(body: [u8]) -> Result<Website, base.Fault> {
+    let n = try { read(body)? } catch { std.Malformed { .. } => return .Err(base.s3("MalformedXML")) }
+    let top = ["RedirectAllRequestsTo", "IndexDocument", "ErrorDocument", "RoutingRules"]
+    if n.name != "WebsiteConfiguration" || !n.shaped(top, []) { return .Err(malformed("Unknown element")) }
+    let w = Website { index_doc: "", error_doc: "", redirect_all: .None, rules: [] }
+    if n.kid("RedirectAllRequestsTo") is .Some(r) {
+        if n.kids.len() != 1 { return .Err(invalid("RedirectAllRequestsTo can't be combined with anything else")) }
+        if fields(r, ["HostName", "Protocol"]) is .Some(f) { return .Err(f) }
+        let host_name = r.get_text("HostName") ?? ""
+        if !host_ok(host_name) { return .Err(invalid("HostName is missing or not a host name")) }
+        let protocol = r.get_text("Protocol")
+        if protocol_bad(protocol) { return .Err(invalid("Protocol is http or https")) }
+        w.redirect_all = .Some(RedirectAll { host_name, protocol })
+        return .Ok(w)
+    }
+    let .Some(index) = n.kid("IndexDocument") else { return .Err(invalid("IndexDocument is missing")) }
+    if fields(index, ["Suffix"]) is .Some(f) { return .Err(f) }
+    w.index_doc = index.get_text("Suffix") ?? ""
+    if w.index_doc.is_empty() || w.index_doc.contains("/") || dotted(w.index_doc) { return .Err(invalid("The index Suffix is a name without a slash")) }
+    if n.kid("ErrorDocument") is .Some(e) {
+        if fields(e, ["Key"]) is .Some(f) { return .Err(f) }
+        w.error_doc = e.get_text("Key") ?? ""
+        if w.error_doc.is_empty() || dotted(w.error_doc) { return .Err(invalid("The error document Key is missing or has a . or .. segment")) }
+    }
+    if n.kid("RoutingRules") is .Some(rules) {
+        if !rules.shaped([], ["RoutingRule"]) || rules.kids.is_empty() || rules.kids.len() > MAX_RULES { return .Err(malformed("1 to 50 routing rules")) }
+        for r in rules.kids {
+            match routing_rule(r) {
+                .Ok(rule) => w.rules.push(rule),
+                .Err(f) => return .Err(f),
+            }
+        }
+    }
+    .Ok(w)
+}
+
+priv fn routing_rule(r: Node) -> Result<RoutingRule, base.Fault> {
+    if !r.shaped(["Condition", "Redirect"], []) { return .Err(malformed("A rule is a Condition and a Redirect")) }
+    let condition = RuleCondition { key_prefix: .None, error_code: .None }
+    if r.kid("Condition") is .Some(c) {
+        if fields(c, ["KeyPrefixEquals", "HttpErrorCodeReturnedEquals"]) is .Some(f) { return .Err(f) }
+        if c.kids.is_empty() { return .Err(malformed("A Condition needs a prefix or an error code")) }
+        condition.key_prefix = c.get_text("KeyPrefixEquals")
+        if c.get_text("HttpErrorCodeReturnedEquals") is .Some(t) {
+            let code = std.num.parse_u64(t) ?? 0
+            if code < 400 || code > 599 { return .Err(invalid("HttpErrorCodeReturnedEquals is a 4XX or 5XX status")) }
+            condition.error_code = .Some(code.to_u32())
+        }
+    }
+    let .Some(d) = r.kid("Redirect") else { return .Err(malformed("Redirect is missing")) }
+    if fields(d, ["Protocol", "HostName", "ReplaceKeyPrefixWith", "ReplaceKeyWith", "HttpRedirectCode"]) is .Some(f) { return .Err(f) }
+    if d.kids.is_empty() { return .Err(malformed("A Redirect is empty")) }
+    if d.has("ReplaceKeyPrefixWith") && d.has("ReplaceKeyWith") { return .Err(invalid("ReplaceKeyPrefixWith or ReplaceKeyWith, not both")) }
+    let redirect = RuleRedirect {
+        protocol: d.get_text("Protocol"),
+        host_name: d.get_text("HostName"),
+        replace_key_prefix: d.get_text("ReplaceKeyPrefixWith"),
+        replace_key: d.get_text("ReplaceKeyWith"),
+        http_code: .None,
+    }
+    if protocol_bad(redirect.protocol) { return .Err(invalid("Protocol is http or https")) }
+    if d.get_text("HostName") is .Some(h) && !host_ok(h) { return .Err(invalid("HostName is not a host name")) }
+    if d.get_text("HttpRedirectCode") is .Some(t) {
+        let code = std.num.parse_u64(t) ?? 0
+        if code != 301 && code != 302 && code != 303 && code != 307 && code != 308 { return .Err(invalid("HttpRedirectCode is 301, 302, 303, 307 or 308")) }
+        redirect.http_code = .Some(code.to_u32())
+    }
+    .Ok(RoutingRule { condition, redirect })
+}
+
+/// Each named element at most once, holding only text without control characters.
+priv fn fields(n: Node, names: [str]) -> Option<base.Fault> {
+    if !n.shaped(names, []) { return .Some(malformed("Unknown or repeated element in ${n.name}")) }
+    for k in n.kids {
+        if !k.kids.is_empty() { return .Some(malformed("${k.name} holds text")) }
+        if k.text.len() > 1024 || controls(k.text) { return .Some(invalid("${k.name} is too long or has a control character")) }
+    }
+    .None
+}
+
+priv fn controls(s: str) -> bool {
+    for i in 0..s.len() { if s.byte(i) < 32 || s.byte(i) == 127 { return true } }
+    false
+}
+
+/// Whether a path has a `.` or `..` segment.
+priv fn dotted(s: str) -> bool {
+    for part in s.split("/") { if part == "." || part == ".." { return true } }
+    false
+}
+
+priv fn protocol_bad(p: Option<str>) -> bool {
+    let .Some(name) = p else { return false }
+    name != "http" && name != "https"
+}
+
+/// A name or address, with an optional port: nothing that could end the authority of a URL.
+priv fn host_ok(h: str) -> bool {
+    if h.is_empty() || h.len() > 260 { return false }
+    for i in 0..h.len() {
+        let c = h.byte(i)
+        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '-' || c == '_' || c == ':' || c == '[' || c == ']'
+        if !ok { return false }
+    }
+    true
+}
+
+pub fn website_xml(w: Website) -> Vec<u8> {
+    let x = base.Xml.new()
+    x.open("WebsiteConfiguration $XMLNS")
+    if w.redirect_all is .Some(r) {
+        x.open("RedirectAllRequestsTo")
+        x.leaf("HostName", r.host_name)
+        optional(mut x, "Protocol", r.protocol)
+        x.close("RedirectAllRequestsTo")
+    } else {
+        x.open("IndexDocument")
+        x.leaf("Suffix", w.index_doc)
+        x.close("IndexDocument")
+        if !w.error_doc.is_empty() {
+            x.open("ErrorDocument")
+            x.leaf("Key", w.error_doc)
+            x.close("ErrorDocument")
+        }
+        if !w.rules.is_empty() {
+            x.open("RoutingRules")
+            for rule in w.rules {
+                x.open("RoutingRule")
+                let c = rule.condition.clone()
+                if c.key_prefix.is_some() || c.error_code.is_some() {
+                    x.open("Condition")
+                    optional(mut x, "KeyPrefixEquals", c.key_prefix)
+                    if c.error_code is .Some(code) { x.leaf("HttpErrorCodeReturnedEquals", "$code") }
+                    x.close("Condition")
+                }
+                let d = rule.redirect.clone()
+                x.open("Redirect")
+                optional(mut x, "Protocol", d.protocol)
+                optional(mut x, "HostName", d.host_name)
+                optional(mut x, "ReplaceKeyPrefixWith", d.replace_key_prefix)
+                optional(mut x, "ReplaceKeyWith", d.replace_key)
+                if d.http_code is .Some(code) { x.leaf("HttpRedirectCode", "$code") }
+                x.close("Redirect")
+                x.close("RoutingRule")
+            }
+            x.close("RoutingRules")
+        }
+    }
+    x.close("WebsiteConfiguration")
+    x.finish()
+}
+
+priv fn optional(mut x: base.Xml, tag: str, value: Option<str>) {
+    if value is .Some(v) { x.leaf(tag, v) }
+}
+
+/// The body of a `domain` document. `prefix` may be left out.
+pub fn parse_domain_doc(body: [u8]) -> Option<DomainBinding> {
+    try {
+        let c = std.json.Cursor.new(body)
+        let bucket = c.field("bucket")?.as_str()?
+        let prefix = c.opt_str("prefix")? ?? ""
+        if !valid_name(bucket) || controls(prefix) || dotted(prefix) { return .None }
+        .Some(DomainBinding { bucket, prefix })
+    } catch { std.json.Bad { .. } => .None }
+}
+
+pub fn encode_domain_doc(b: DomainBinding) -> Vec<u8> { std.bytes.of_str(std.json.encode(b)) }
+
+/// Lower case, without the port and the final dot.
+pub fn normalize_host(host: str) -> str {
+    let h = lower(host.trim())
+    let end = h.len()
+    let at = std.text.rfind(h, ":") ?? h.len()
+    if at < h.len() {
+        let digits = true
+        for i in at + 1..h.len() { if h.byte(i) < '0' || h.byte(i) > '9' { digits = false } }
+        // A bare IPv6 address has colons of its own.
+        let first = std.text.find_byte_in(h, 0, h.len(), ':')
+        if digits && (first == at || (at > 0 && h.byte(at - 1) == ']')) { end = at }
+    }
+    if end > 0 && h.byte(end - 1) == '.' { end -= 1 }
+    h[0..end].clone()
+}
+
+/// The bucket and key prefix a host name serves: a custom domain first, then `<bucket>.<web_domain>`.
+pub fn resolve_website_host(host: str, web_domain: str, custom_domains: Vec<(str, DomainBinding)>) -> Option<(str, str)> {
+    let name = normalize_host(host)
+    if name.is_empty() { return .None }
+    for d in custom_domains {
+        if normalize_host(d.0) == name { return .Some((d.1.bucket.clone(), d.1.prefix.clone())) }
+    }
+    let web = normalize_host(web_domain)
+    if web.is_empty() || !name.ends_with(".$web") { return .None }
+    let bucket = name[0..name.len() - web.len() - 1].clone()
+    if !valid_name(bucket) { return .None }
+    .Some((bucket, ""))
+}
+
+/// The object key for `key` under a domain's prefix. `None` if either could climb out of it.
+pub fn website_key(prefix: str, key: str) -> Option<str> {
+    if controls(prefix) || controls(key) || dotted(prefix) || dotted(key) { return .None }
+    let from: u64 = 0
+    let to = prefix.len()
+    while from < to && prefix.byte(from) == '/' { from += 1 }
+    while to > from && prefix.byte(to - 1) == '/' { to -= 1 }
+    if from == to { return .Some(key.clone()) }
+    .Some("${prefix[from..to]}/$key")
+}
+
+priv fn relative(path: str) -> str {
+    if path.starts_with("/") { path[1..path.len()].clone() } else { path.clone() }
+}
+
+/// What a GET of `path` does. A served key includes `prefix`.
+pub fn resolve_website_path(w: Website, path: str, prefix: str, host: str, tls: bool) -> WebsiteAction {
+    let key = relative(path)
+    if controls(key) || dotted(key) { return .NotWebsite }
+    if w.redirect_all is .Some(r) {
+        return .Redirect { location: absolute(r.protocol, .Some(r.host_name.clone()), host, tls, escape(key, false)), status: 301 }
+    }
+    for rule in w.rules {
+        if rule.condition.error_code.is_none() && prefix_matches(rule.condition, key) { return follow(rule, key, host, tls) }
+    }
+    if w.index_doc.is_empty() { return .NotWebsite }
+    let asked = if key.is_empty() || key.ends_with("/") { "$key${w.index_doc}" } else { key.clone() }
+    let .Some(full) = website_key(prefix, asked) else { return .NotWebsite }
+    .Serve { key: full }
+}
+
+/// For a `path` that is no object but has an index document below it: send the browser to `path/`.
+pub fn resolve_website_directory(path: str, host: str, tls: bool) -> WebsiteAction {
+    let key = relative(path)
+    if key.is_empty() || key.ends_with("/") || controls(key) || dotted(key) { return .NotWebsite }
+    .Redirect { location: absolute(.None, .None, host, tls, "${escape(key, false)}/"), status: 302 }
+}
+
+/// What to answer instead of an error with this status, if anything. `key` is the path asked for, and
+/// a served key is relative to the website's root: join the domain's prefix with `website_key`.
+pub fn resolve_website_error(w: Website, key: str, status: u32, host: str, tls: bool) -> Option<WebsiteAction> {
+    let asked = relative(key)
+    if w.redirect_all.is_some() || controls(asked) || dotted(asked) { return .None }
+    for rule in w.rules {
+        if rule.condition.error_code == .Some(status) && prefix_matches(rule.condition, asked) { return .Some(follow(rule, asked, host, tls)) }
+    }
+    if w.error_doc.is_empty() || status < 400 || status > 499 { return .None }
+    .Some(.Serve { key: w.error_doc.clone() })
+}
+
+priv fn prefix_matches(c: RuleCondition, key: str) -> bool {
+    let .Some(p) = c.key_prefix else { return true }
+    key.starts_with(p)
+}
+
+priv fn follow(rule: RoutingRule, key: str, host: str, tls: bool) -> WebsiteAction {
+    let d = rule.redirect.clone()
+    let target = escape(key, false)
+    if d.replace_key is .Some(k) {
+        target = escape(k, true)
+    } else if d.replace_key_prefix is .Some(p) {
+        let matched = rule.condition.key_prefix ?? ""
+        target = "${escape(p, true)}${escape(key[matched.len()..key.len()], false)}"
+    }
+    .Redirect { location: absolute(d.protocol, d.host_name, host, tls, target), status: d.http_code ?? 301 }
+}
+
+/// `target` is already encoded. Without a usable host the location stays on this one, and never
+/// starts with `//`, which would name another.
+priv fn absolute(protocol: Option<str>, to: Option<str>, host: str, tls: bool, target: str) -> str {
+    let from: u64 = 0
+    while from < target.len() && target.byte(from) == '/' { from += 1 }
+    let path = target[from..target.len()].clone()
+    let name = to ?? host.clone()
+    if !host_ok(name) { return "/$path" }
+    let scheme = protocol ?? (if tls { "https" } else { "http" })
+    "$scheme://$name/$path"
+}
+
+/// Percent-encodes a key for a URL. A configured replacement may also hold a query or a fragment.
+priv fn escape(s: str, configured: bool) -> str {
+    let HEX = "0123456789ABCDEF"
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let plain = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '.' || c == '_' || c == '~' || c == '/'
+        let reserved = configured && (c == '?' || c == '#' || c == '!' || c == '&' || c == '=')
+        if plain || reserved {
+            out.push_byte(c)
+        } else {
+            out.push_byte('%')
+            out.push_byte(HEX.byte((c / 16).to_u64()))
+            out.push_byte(HEX.byte((c % 16).to_u64()))
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// Whether `x-amz-website-redirect-location` may be stored.
+pub fn valid_redirect_location(loc: str) -> bool {
+    if loc.len() > 2048 || controls(loc) { return false }
+    loc.starts_with("/") || loc.starts_with("http://") || loc.starts_with("https://")
+}
