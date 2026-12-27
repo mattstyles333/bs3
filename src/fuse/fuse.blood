@@ -1,0 +1,115 @@
+namespace fuse
+
+pub const ENOENT: i32 = 2
+pub const EIO: i32 = 5
+pub const EACCES: i32 = 13
+pub const EEXIST: i32 = 17
+pub const ENOTDIR: i32 = 20
+pub const EISDIR: i32 = 21
+pub const EINVAL: i32 = 22
+pub const ENOSPC: i32 = 28
+pub const EROFS: i32 = 30
+pub const ENOSYS: i32 = 38
+pub const ENOTEMPTY: i32 = 39
+
+/// The `errno` a request is answered with.
+@derive(Copy, std.Show)
+pub struct FuseErr {
+    pub errno: i32
+}
+
+@derive(Copy)
+pub struct Attr {
+    pub ino: u64
+    pub size: u64
+    pub blocks: u64
+    pub atime_s: u64
+    pub mtime_s: u64
+    pub ctime_s: u64
+    pub mode: u32
+    pub nlink: u32
+    pub uid: u32
+    pub gid: u32
+    pub blksize: u32
+}
+
+@derive(Copy)
+pub struct EntryOut {
+    pub ino: u64
+    pub generation: u64
+    pub entry_ttl_s: u64
+    pub attr_ttl_s: u64
+    pub attr: Attr
+}
+
+pub struct DirEntry {
+    pub ino: u64
+    /// The `offset` that `readdir` is called with to continue after this entry.
+    pub offset: u64
+    /// A `DT_*` value (4 directory, 8 regular file). A `S_IF*` mode is taken too.
+    pub kind: u32
+    pub name: str
+    pub attr: Option<Attr>
+}
+
+@derive(Copy)
+pub struct OpenOut {
+    pub fh: u64
+    pub flags: u32
+}
+
+@derive(Copy)
+pub struct StatfsOut {
+    pub blocks: u64
+    pub bfree: u64
+    pub bavail: u64
+    pub files: u64
+    pub ffree: u64
+    pub bsize: u32
+    pub namelen: u32
+    pub frsize: u32
+}
+
+pub struct MountOpts {
+    pub mountpoint: str
+    pub fsname: str
+    pub subtype: str
+    pub read_only: bool
+    pub allow_other: bool
+    /// Held to 1..=32. Each worker answers one request at a time.
+    pub workers: u64 = 8
+    /// 0 means 1 MiB, the largest.
+    pub max_write: u32
+    /// 0 means what the kernel offers.
+    pub max_readahead: u32
+}
+
+/// What a file system answers. Workers call it side by side.
+///
+/// Lookup counts: a `lookup`, `create` or `mkdir` that succeeds gives the kernel one reference to its `ino`, and
+/// so does every `readdir` entry that has an `attr` when `plus` is set. `forget` gives them back, also for the
+/// entries the kernel doesn't keep (`.`, `..` and those that didn't fit in its buffer).
+pub shareable service Handler {
+    fn lookup(parent: u64, name: str) -> EntryOut fails { FuseErr }
+    /// Answers the attributes and for how many seconds they may be cached.
+    fn getattr(ino: u64, fh: Option<u64>) -> (Attr, u64) fails { FuseErr }
+    fn setattr(ino: u64, size: Option<u64>, mode: Option<u32>, mtime_s: Option<u64>, fh: Option<u64>) -> (Attr, u64) fails { FuseErr }
+    fn opendir(ino: u64, flags: u32) -> OpenOut fails { FuseErr }
+    fn readdir(ino: u64, fh: u64, offset: u64, plus: bool, max_entries: u64) -> Vec<DirEntry> fails { FuseErr }
+    fn releasedir(ino: u64, fh: u64) fails { FuseErr }
+    fn open(ino: u64, flags: u32) -> OpenOut fails { FuseErr }
+    /// `mode` has the caller's umask taken off already, as in `mkdir`.
+    fn create(parent: u64, name: str, mode: u32, flags: u32) -> (EntryOut, OpenOut) fails { FuseErr }
+    /// Fewer than `size` bytes means the end of the file.
+    fn read(ino: u64, fh: u64, offset: u64, size: u32) -> Vec<u8> fails { FuseErr }
+    fn write(ino: u64, fh: u64, offset: u64, data: [u8]) -> u32 fails { FuseErr }
+    /// Also answers `fsync`.
+    fn flush(ino: u64, fh: u64) fails { FuseErr }
+    fn release(ino: u64, fh: u64) fails { FuseErr }
+    fn unlink(parent: u64, name: str) fails { FuseErr }
+    fn mkdir(parent: u64, name: str, mode: u32) -> EntryOut fails { FuseErr }
+    fn rmdir(parent: u64, name: str) fails { FuseErr }
+    fn rename(parent: u64, name: str, newparent: u64, newname: str, flags: u32) fails { FuseErr }
+    fn statfs(ino: u64) -> StatfsOut fails { FuseErr }
+    fn forget(ino: u64, nlookup: u64)
+}
