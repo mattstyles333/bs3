@@ -128,11 +128,11 @@ pub fn State.new() -> State {
     }
 }
 
-pub fn State.note_change(mut s: State, bucket: u64, key: Vec<u8>) {
+pub fn State.note_change(mut s: State, bucket: u64, move key: Vec<u8>) {
     if s.changes.entries.len() >= CHANGES_MAX {
         if s.changes.entries.pop_front() is .Some(old) { s.changes.floor = old.index }
     }
-    s.changes.entries.push_back(ChangeEntry { index: s.at.index, bucket, key: key.clone() })
+    s.changes.entries.push_back(ChangeEntry { index: s.at.index, bucket, key: move key })
 }
 
 const GENERATION: u64 = 1 << 40

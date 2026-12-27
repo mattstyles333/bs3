@@ -16,6 +16,13 @@ priv fn live(s: State, mut c: Cache, bucket: u64, key: Vec<u8>) -> Option<Vec<u8
     if deleted(v)? { .None } else { .Some(v.clone()) }
 }
 
+/// `.None` for a damaged value, `.Some(.None)` for a delete mark.
+priv fn file_meta(v: [u8]) -> Option<Option<base.Object>> {
+    let h = head(v) catch { std.Malformed { .. } => return .None }
+    if h.deleted { return .Some(.None) }
+    try { .Some(.Some(bare_object(v)?)) } catch { std.Malformed { .. } => .None }
+}
+
 /// Errs on the side of yes if there are too many delete marks to look through.
 priv fn has_under(s: State, mut c: Cache, bucket: u64, dir: Vec<u8>) -> bool fails { Wait, Broken } {
     let all = within(CURRENT, bucket, dir)
@@ -27,8 +34,9 @@ priv fn has_under(s: State, mut c: Cache, bucket: u64, dir: Vec<u8>) -> bool fai
 
 priv fn stat(s: State, mut c: Cache, bucket: u64, key: Vec<u8>) -> StatEntry fails { Wait, Broken } {
     if key.is_empty() { return entry(key, "dir") }
-    if live(s, mut c, bucket, key)? is .Some(v) {
-        let o = bare_object(v) catch { std.Malformed { .. } => fail Broken {} }
+    // Read where it is, without copying an inline body. A delete mark gives `.Some(.None)`.
+    let found = look(s, mut c, current(bucket, key)) { v => file_meta(v) }?
+    if found is .Some(x) && x is .Some(o) {
         return StatEntry { key: key.clone(), kind: "file", size: o.size, mtime_ms: o.modified_ms, etag: o.etag.clone() }
     }
     let dir = key.clone()
@@ -61,7 +69,13 @@ pub fn changes_since(s: State, bucket: str, since: u64, max: u32) -> ChangeFeed 
     let seen: Set<Vec<u8>> = Set.new()
     let keys: Vec<Vec<u8>> = []
     let n = s.changes.entries.len()
+    // The ring is in log order, so the first entry after `since` is found by halving.
     let i: u64 = 0
+    let end = n
+    while i < end {
+        let mid = i + (end - i) / 2
+        if s.changes.entries.get(mid) is .Some(e) && e.index <= since { i = mid + 1 } else { end = mid }
+    }
     let done = since
     while i < n {
         let .Some(first) = s.changes.entries.get(i) else { break }
@@ -71,7 +85,7 @@ pub fn changes_since(s: State, bucket: str, since: u64, max: u32) -> ChangeFeed 
             let .Some(e) = s.changes.entries.get(i) else { break }
             if e.index != index { break }
             i += 1
-            if index > since && e.bucket == b.id && !seen.contains(e.key) {
+            if e.bucket == b.id && !seen.contains(e.key) {
                 let _ = seen.insert(e.key.clone())
                 group.push(e.key.clone())
             }
@@ -80,8 +94,8 @@ pub fn changes_since(s: State, bucket: str, since: u64, max: u32) -> ChangeFeed 
             if keys.is_empty() { return reset }
             return ChangeFeed { cursor: done, reset: false, keys: move keys }
         }
-        for k in group { keys.push(k.clone()) }
-        done = std.num.max(index, since)
+        keys.append_move(move group)
+        done = index
     }
     ChangeFeed { cursor: s.at.index, reset: false, keys: move keys }
 }

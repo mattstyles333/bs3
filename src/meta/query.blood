@@ -25,7 +25,10 @@ pub fn query(s: State, mut c: Cache, q: base.MetaReq, work: u64) -> base.MetaRsp
             if s.buckets.get_view(bucket).is_none() { return sorry("NoSuchBucket") }
             let (at, found) = lookup_many(s, mut c, bucket, keys)?
             let rows: Vec<base.StatRow> = []
-            for e in found { rows.push(base.StatRow { key: e.key.clone(), kind: e.kind.clone(), size: e.size, mtime_ms: e.mtime_ms, etag: e.etag.clone() }) }
+            for e in move found {
+                let StatEntry { key, kind, size, mtime_ms, etag } = move e
+                rows.push(base.StatRow { key: move key, kind: move kind, size, mtime_ms, etag: move etag })
+            }
             .FoundMany { at, rows: move rows }
         }
         .Changes { bucket, since, max } => {

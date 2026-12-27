@@ -26,15 +26,25 @@ pub fn whole(v: [u8]) -> base.Object fails { Broken } { base.decode<base.Object>
 
 pub fn newest(s: State, mut c: Cache, bucket: u64, key: Vec<u8>) -> Option<At> fails { Wait, Broken } { look(s, mut c, current(bucket, key)) { v => at(v, true) }? }
 
-pub fn version(s: State, mut c: Cache, bucket: u64, key: Vec<u8>, top: Option<At>, vid: Option<str>) -> Option<At> fails { Wait, Broken } {
-    let .Some(t) = top else { return .None }
-    let .Some(v) = vid else { return top.clone() }
-    if t.obj.vid == v { return top.clone() }
+pub fn version(s: State, mut c: Cache, bucket: u64, key: Vec<u8>, move top: Option<At>, vid: Option<str>) -> Option<At> fails { Wait, Broken } {
+    let .Some(t) = move top else { return .None }
+    let .Some(v) = vid else { return .Some(move t) }
+    if t.obj.vid == v { return .Some(move t) }
+    old_version(s, mut c, bucket, key, v)?
+}
+
+/// A version that isn't the newest one.
+priv fn old_version(s: State, mut c: Cache, bucket: u64, key: Vec<u8>, v: str) -> Option<At> fails { Wait, Broken } {
     if v.len() > ID_MAX { return .None }
     if pos_of(v) is .Some(p) {
         let o = look(s, mut c, history(bucket, key, p)) { x => at(x, false) }?
         if o is .Some(x) && x.obj.vid == v { return o }
     }
+    by_alias(s, mut c, bucket, key, v)?
+}
+
+/// The old version that an ID finds only through its alias row.
+priv fn by_alias(s: State, mut c: Cache, bucket: u64, key: Vec<u8>, v: str) -> Option<At> fails { Wait, Broken } {
     let p = look(s, mut c, alias(bucket, key, v)) { x => if x.len() == 8 { .Some(std.bytes.load_u64_be(x, 0)) } else { .None } }?
     if p is .Some(i) { look(s, mut c, history(bucket, key, i)) { x => at(x, false) }? } else { .None }
 }
@@ -55,19 +65,22 @@ priv fn lives(kind: u8, val: [u8]) -> Fate fails { Broken } {
 
 priv fn aliased(o: base.Object) -> bool { o.vid != vid_at(o.pos) }
 
-/// `val` is the new object, whose version ID is `vid`.
-priv fn place_newest(mut v: Verdict, s: State, mut c: Cache, b: base.Bucket, key: Vec<u8>, top: Option<At>, vid: str, move val: Vec<u8>) fails { Wait, Broken } {
+/// `val` is the new object, whose version ID is `vid`. `minted`: the ID was made for this change's own position,
+/// so no history row can be at that position yet, and only an imported ID's alias can collide with it.
+priv fn place_newest(mut v: Verdict, s: State, mut c: Cache, b: base.Bucket, key: Vec<u8>, move top: Option<At>, vid: str, move val: Vec<u8>, minted: bool) fails { Wait, Broken } {
     let here = current(b.id, key)
-    let .Some(t) = top else { put(mut v, move here, move val, true, .Dies); return }
+    let .Some(t) = move top else { put(mut v, move here, move val, true, .Dies); return }
     if t.obj.vid == vid { put(mut v, move here, move val, true, .Dies); return }
-    if version(s, mut c, b.id, key, top, .Some(vid.clone()))? is .Some(old) { drop_old(mut v, b.id, key, old.obj, .Dies) }
+    let same = if minted { by_alias(s, mut c, b.id, key, vid)? } else { old_version(s, mut c, b.id, key, vid)? }
+    if same is .Some(old) { drop_old(mut v, b.id, key, old.obj, .Dies) }
+    let fate = lives(CURRENT, t.val)?
     put(mut v, history(b.id, key, t.obj.pos), t.val.clone(), false, .Dies)
     if aliased(t.obj) {
         let pos: Vec<u8> = []
         pos.push_u64_be(t.obj.pos)
         put(mut v, alias(b.id, key, t.obj.vid), move pos, false, .Dies)
     }
-    put(mut v, move here, move val, true, lives(CURRENT, t.val)?)
+    put(mut v, move here, move val, true, move fate)
 }
 
 priv fn drop_old(mut v: Verdict, bucket: u64, key: Vec<u8>, o: base.Object, move old: Fate) {
@@ -75,7 +88,11 @@ priv fn drop_old(mut v: Verdict, bucket: u64, key: Vec<u8>, o: base.Object, move
     if aliased(o) { drop(mut v, alias(bucket, key, o.vid), .Dies) }
 }
 
-priv fn drop_newest(mut v: Verdict, s: State, mut c: Cache, bucket: u64, key: Vec<u8>) fails { Wait, Broken } {
+/// A bucket that never had versions has no history, so there is nothing to look for. Versioning can't go back to
+/// `Never`, and such a bucket takes no imported version IDs.
+priv fn drop_newest(mut v: Verdict, s: State, mut c: Cache, b: base.Bucket, key: Vec<u8>) fails { Wait, Broken } {
+    let bucket = b.id
+    if b.versioning is .Never { drop(mut v, current(bucket, key), .Dies); return }
     let all = of_key(HISTORY, bucket, key)
     let sc = Scan.new(s, all, past(all), std.u64.MAX)
     sc.hope = 1
@@ -142,14 +159,14 @@ priv fn delete(s: State, mut c: Cache, k: Case, b: base.Bucket, key: Vec<u8>, vi
         mark.modified_ms = k.wall
         mark.vid = new_vid(b, k)
         mark.pos = k.pos
-        place_newest(mut v, s, mut c, b, key, top, mark.vid, base.encode(mark))?
+        place_newest(mut v, s, mut c, b, key, top, mark.vid, base.encode(mark), true)?
         event(mut v, "s3:ObjectRemoved:DeleteMarkerCreated", b, key, mark.vid, mark, k)
         v.answer = done(k, mark.vid, .Some(mark.clone()))
         return v
     }
     let .Some(old) = version(s, mut c, b.id, key, top, vid)? else { v.answer = done(k, vid.clone() ?? "", .None); return v }
     if locked(old.obj, bypass, k)? { return no("AccessDenied") }
-    if old.latest { drop_newest(mut v, s, mut c, b.id, key)? } else { drop_old(mut v, b.id, key, old.obj, .Dies) }
+    if old.latest { drop_newest(mut v, s, mut c, b, key)? } else { drop_old(mut v, b.id, key, old.obj, .Dies) }
     event(mut v, "s3:ObjectRemoved:Delete", b, key, old.obj.vid, old.obj, k)
     v.answer = done(k, old.obj.vid, .Some(old.obj.clone()))
     v
@@ -210,7 +227,7 @@ pub fn judge(s: State, mut c: Cache, k: Case, change: base.Change) -> Verdict fa
             if refused(top, cond) is .Some(r) { return r }
             if import && cond.if_none_match == "*" && top.is_some() { return no("PreconditionFailed") }
             let vid = if keep { obj.vid.clone() } else { new_vid(b, k) }
-            place_newest(mut v, s, mut c, b, key, top, vid, encode_as(obj, vid, k.pos, if import { obj.modified_ms } else { k.wall }))?
+            place_newest(mut v, s, mut c, b, key, top, vid, encode_as(obj, vid, k.pos, if import { obj.modified_ms } else { k.wall }), !keep)?
             event(mut v, "s3:ObjectCreated:Put", b, key, vid, obj, k)
             v.answer = done(k, vid, .None)
         }
@@ -285,7 +302,7 @@ pub fn judge(s: State, mut c: Cache, k: Case, change: base.Change) -> Verdict fa
             o.modified_ms = k.wall
             o.vid = new_vid(b, k)
             o.pos = k.pos
-            place_newest(mut v, s, mut c, b, key, top, o.vid, base.encode(o))?
+            place_newest(mut v, s, mut c, b, key, top, o.vid, base.encode(o), true)?
             event(mut v, "s3:ObjectCreated:CompleteMultipartUpload", b, key, o.vid, o, k)
             v.answer = done(k, o.vid, .Some(bare(o)))
         }
