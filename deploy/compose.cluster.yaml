@@ -4,7 +4,7 @@ name: s0-cluster
 x-machines: &machines "s0-1=${S0_SUBNET:-10.88.77}.11:9001,s0-2=${S0_SUBNET:-10.88.77}.12:9001,s0-3=${S0_SUBNET:-10.88.77}.13:9001"
 x-machine: &machine
   depends_on: { keys: { condition: service_completed_successfully } }
-  image: ${S0_IMAGE:-s0:0.1.0}
+  image: ${BS3_IMAGE:-${S0_IMAGE:-bs3:0.1.0}}
   restart: unless-stopped
   stop_grace_period: 30s
   read_only: true
@@ -17,9 +17,16 @@ x-machine: &machine
     S0_KEYS: ${S0_KEYS:-}
     S0_KEYS_FILE: /var/lib/s0/keys
     S0_NAME: ${S0_NAME:-localhost}
+    BS3_METRICS_TOKEN: ${BS3_METRICS_TOKEN:-}
+    S0_METRICS_TOKEN: ${S0_METRICS_TOKEN:-}
+    BS3_WEB_DOMAIN: ${BS3_WEB_DOMAIN:-}
+    BS3_WEB_TLS: ${BS3_WEB_TLS:-internal}
+    BS3_CUSTOM_DOMAINS: ${BS3_CUSTOM_DOMAINS:-none\.invalid}
+    BS3_CUSTOM_TLS_ISSUER: ${BS3_CUSTOM_TLS_ISSUER:-acme}
+    BS3_WAN: ${BS3_WAN:-}
 services:
   keys:
-    image: ${S0_IMAGE:-s0:0.1.0}
+    image: ${BS3_IMAGE:-${S0_IMAGE:-bs3:0.1.0}}
     command: [make-keys, /var/lib/s0/keys, /disk-1, /disk-2, /disk-3]
     read_only: true
     network_mode: none

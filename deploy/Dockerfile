@@ -3,8 +3,10 @@ FROM ${BASE_IMAGE}
 RUN addgroup -S -g 10001 s0 && adduser -S -D -H -u 10001 -G s0 -h /var/lib/s0 -s /bin/false s0 \
  && install -d -o s0 -g s0 -m 700 /data /data1 /data2 /var/lib/s0
 COPY ca-certificates.crt /etc/ssl/certs/
-COPY s0 caddy /usr/local/bin/
-COPY Caddyfile /etc/s0/Caddyfile
+COPY bs3 caddy /usr/local/bin/
+# The old name keeps working.
+RUN ln -s bs3 /usr/local/bin/s0
+COPY Caddyfile Caddyfile.website /etc/s0/
 COPY entrypoint.sh /usr/local/bin/s0-entrypoint
 COPY licenses /usr/share/doc/s0/
 ENV S0_BIND=0.0.0.0 XDG_DATA_HOME=/var/lib/s0 XDG_CONFIG_HOME=/var/lib/s0

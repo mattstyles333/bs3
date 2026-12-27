@@ -228,9 +228,9 @@ priv fn health(mut a: Control) -> Vec<base.ClusterOp> {
         if !(n.state is .Leaving) && (!(n.state is .Waiting) || present(a, n.id)) { members += 1 }
         let quiet = silent(a, n.id)
         let state = n.state
-        if (n.state is .Up) && quiet > SILENT { state = .Down }
+        if (n.state is .Up) && quiet > a.timing.silent_us { state = .Down }
         if (n.state is .Down) && present(a, n.id) { state = .Up }
-        if (n.state is .Down) && quiet > GONE { gone.push(n.id) }
+        if (n.state is .Down) && quiet > a.timing.gone_us { gone.push(n.id) }
         let release = a.releases.remove(n.id) ?? n.release.clone()
         if state != n.state || release != n.release { ops.push(.SetNode { node: base.Node { state, release, ..n.clone() } }) }
     }

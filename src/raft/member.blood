@@ -69,7 +69,7 @@ priv fn step_voters(mut r: Raft, mut out: base.Out) {
         if has(now, v.id) { continue }
         joining = true
         for p in r.peers {
-            if p.voter.id != v.id || r.now.mono > p.heard + 3 * BEAT || p.have == 0 || p.doubt || r.log.bytes(p.have, r.log.last().index) > APPEND_MAX || p.have < r.log.start.index { continue }
+            if p.voter.id != v.id || r.now.mono > p.heard + 3 * r.timing.beat_us || p.have == 0 || p.doubt || r.log.bytes(p.have, r.log.last().index) > r.timing.append_max || p.have < r.log.start.index { continue }
             now.push(v)
             write_voters(mut r, move now, mut out)
             return

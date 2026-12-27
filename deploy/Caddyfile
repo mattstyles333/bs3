@@ -1,4 +1,5 @@
-# Blood's own TLS isn't audited yet, so clients never talk to s0 directly.
+# Blood's own TLS isn't audited yet, so clients never talk to bs3 directly. This file serves the S3 API.
+# With BS3_WEB_DOMAIN set, the container uses Caddyfile.website, which adds websites and custom domains.
 {
 	admin off
 	log {

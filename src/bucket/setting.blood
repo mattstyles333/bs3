@@ -1,8 +1,8 @@
 namespace bucket
 
-const SETTINGS: [(str, str); 13] = [("versioning", "versioning"), ("lifecycle", "lifecycle"), ("cors", "cors"), ("policy", "policy"),
+const SETTINGS: [(str, str); 14] = [("versioning", "versioning"), ("lifecycle", "lifecycle"), ("cors", "cors"), ("policy", "policy"),
     ("policyStatus", "policy-status"), ("tagging", "tagging"), ("notification", "notification"), ("replication", "replication"),
-    ("encryption", "encryption"), ("object-lock", "object-lock"), ("publicAccessBlock", "public-access"), ("ownershipControls", "ownership"), ("quota", "quota")]
+    ("encryption", "encryption"), ("object-lock", "object-lock"), ("publicAccessBlock", "public-access"), ("ownershipControls", "ownership"), ("quota", "quota"), ("website", "website")]
 
 pub fn setting_of(r: base.S3Req) -> Option<str> {
     let out: Option<str> = .None
@@ -43,6 +43,13 @@ priv fn get_setting(r: base.S3Req, b: base.Bucket) -> base.Step {
         "notification" if doc.is_none() => {
             x.open("NotificationConfiguration $XMLNS")
             x.close("NotificationConfiguration")
+        }
+        "website" => {
+            if doc is .Some(d) { return base.reply(200, [("content-type", "application/xml")], d) }
+            let none = base.error_answer(base.s3("NoSuchWebsiteConfiguration"), r.head.path, r.token)
+            // `base.s3_status` doesn't know this code yet, and would answer 400.
+            none.status = 404
+            return .Reply { answer: none }
         }
         "ownership" => {
             x.open("OwnershipControls $XMLNS")
@@ -93,6 +100,9 @@ pub fn check(name: str, body: [u8], b: base.Bucket, token: str) -> Result<Vec<u8
         if auth.check_policy(body, b.name) is .Some(f) { return .Err(f) }
         if auth.is_public(body) && stored(b, "public-access") is .Some(n) && n.get_text("BlockPublicPolicy") == .Some("true") { return .Err(base.s3("AccessDenied")) }
         return .Ok(body.to_vec())
+    }
+    if name == "website" {
+        return match parse_website_xml(body) { .Ok(w) => .Ok(website_xml(w)), .Err(f) => .Err(f) }
     }
     let n = try { read(body)? } catch { std.Malformed { .. } => return .Err(base.s3("MalformedXML")) }
     let f: Option<base.Fault> = match name {

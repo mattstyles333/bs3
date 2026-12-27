@@ -1,0 +1,12 @@
+# prek: `prek install` once, then every push of .blood changes is checked.
+default_install_hook_types: [pre-push]
+repos:
+  - repo: local
+    hooks:
+      - id: blood-check-lint
+        name: blood check + lint
+        entry: deploy/check-quick.sh
+        language: system
+        files: \.blood$
+        pass_filenames: false
+        stages: [pre-push]

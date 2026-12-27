@@ -13,7 +13,7 @@ priv fn lead(mut r: Raft, mut out: base.Out) {
     r.ships.clear()
     r.ship_next = if r.flaw == .PieceFromEnd { r.log.last() } else { r.log.start }
     r.shipped = 0
-    r.beat_due = r.now.mono + BEAT
+    r.beat_due = r.now.mono + r.timing.beat_us
     append(mut r, .Noop)
     save(mut r, .None, mut out)
     next_round(mut r, mut out)
@@ -60,7 +60,7 @@ priv fn send_log(mut r: Raft, i: u64, beat: bool, mut out: base.Out) {
     let sent = false
     while true {
         let from = r.peers[i].next - 1
-        let room = r.peers[i].probing || r.log.bytes(r.peers[i].have, from) < WINDOW
+        let room = r.peers[i].probing || r.log.bytes(r.peers[i].have, from) < r.timing.window
         let upto = if room { r.log.fit(from, r.batch) } else { from }
         if upto == from && (sent || !beat) { return }
         let prev = base.LogPos { term: r.log.term_at(from) ?? 0, index: from }
@@ -83,7 +83,7 @@ priv fn on_append_rsp(mut r: Raft, from: base.Voter, term: u64, ok: bool, told: 
     r.peers[i].heard = r.now.mono
     r.peers[i].doubt = doubt
     if round >= r.peers[i].round && round <= r.round { r.peers[i].round = round; r.peers[i].wall = wall }
-    if !ok && told == 0 && r.log.start.index > 0 { r.peers[i].gone_until = r.now.mono + 4 * PATIENCE }
+    if !ok && told == 0 && r.log.start.index > 0 { r.peers[i].gone_until = r.now.mono + 4 * r.timing.patience_us }
     if ok {
         r.peers[i].have = if doubt { upto } else { std.num.max(r.peers[i].have, upto) }
         if upto + 1 >= r.peers[i].next { r.peers[i].probing = false; r.peers[i].next = upto + 1 }
@@ -146,7 +146,7 @@ priv fn hand_over(mut r: Raft, mut out: base.Out) {
     let best: Option<u64> = .None
     for i in 0..r.peers.len() {
         let p = r.peers[i]
-        if !has(all, p.voter.id) || p.doubt || r.now.mono < p.gone_until || r.now.mono > p.heard + 3 * BEAT { continue }
+        if !has(all, p.voter.id) || p.doubt || r.now.mono < p.gone_until || r.now.mono > p.heard + 3 * r.timing.beat_us { continue }
         if best is .Some(b) && r.peers[b].have >= p.have { continue }
         best = .Some(i)
     }
@@ -162,9 +162,9 @@ priv fn hand_over_gone(mut r: Raft, mut out: base.Out) {
 priv fn lead_time(mut r: Raft, mut out: base.Out) {
     let now = r.now.mono
     let heard = most_reach(r, now) { p => p.heard }
-    if heard + PATIENCE < now { step_down(mut r, mut out); return }
+    if heard + r.timing.patience_us < now { step_down(mut r, mut out); return }
     if now >= r.beat_due {
-        r.beat_due = now + BEAT
+        r.beat_due = now + r.timing.beat_us
         next_round(mut r, mut out)
         read(mut r, mut out)
         if r.handing { hand_over(mut r, mut out) } else { hand_over_gone(mut r, mut out) }
