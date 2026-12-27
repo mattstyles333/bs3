@@ -169,15 +169,14 @@ pub enum ThereV2 {
     Unmarked { mtime_ms: u64 }
 }
 
-/// The total order of writes: `(hlc_ms, hlc_seq, site, origin, pos)`. Between two v1 marks of one
-/// origin only `pos` differs.
+/// The total order of writes: `(hlc_ms, hlc_seq, site, origin, pos)`. Within one origin its log
+/// position alone decides, also when its clock steps back.
 priv fn later(a: Mark, b: Mark) -> bool {
-    if a.hlc_ms != b.hlc_ms && !(b.is_v1() && a.origin == b.origin) { return a.hlc_ms > b.hlc_ms }
-    if b.is_v1() && a.origin == b.origin { return a.pos > b.pos }
+    if a.origin == b.origin { return a.pos > b.pos }
+    if a.hlc_ms != b.hlc_ms { return a.hlc_ms > b.hlc_ms }
     if a.hlc_seq != b.hlc_seq { return a.hlc_seq > b.hlc_seq }
     if a.site != b.site { return a.site > b.site }
-    if a.origin != b.origin { return a.origin > b.origin }
-    a.pos > b.pos
+    a.origin > b.origin
 }
 
 /// `local_site` names the side that is written to: a write that has been there never returns.

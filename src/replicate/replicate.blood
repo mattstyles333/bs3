@@ -22,6 +22,9 @@ pub enum Flaw {
 /// came with the delete, if any. Without it the other side just counts as empty.
 priv const TOMBSTONE: str = "x-bs3-tombstone"
 
+/// Set by a server on HEAD: the write time in ms. S3 only tells seconds.
+priv const MTIME: str = "x-bs3-mtime-ms"
+
 /// How far one target is behind. `lag_ms` is the age of the oldest change that still waits.
 @derive(Eq, Show)
 pub struct SiteLag { pub target: str, pub last_ok_ms: u64, pub lag_ms: u64, pub pending: u64, pub errors: u64 }
@@ -354,6 +357,17 @@ priv fn passes_on(a: Replicate, k: Task, m: Mark) -> bool {
         && m.site != k.lane && !m.hops.contains(k.lane) && !m.hops.contains(a.site)
 }
 
+/// Orders writes of one time. Both sides can tell it from the object itself, and a delete wins.
+priv fn tie(etag: str, deleted: bool) -> u32 {
+    if deleted { return std.u32.MAX }
+    let n: u32 = 0
+    for i in 0..std.num.min(etag.len(), 7) {
+        let c = etag.byte(i)
+        n = n * 16 + (if c >= 'a' { c - 'a' + 10 } else if c >= '0' && c <= '9' { c - '0' } else { 0 }).to_u32()
+    }
+    n
+}
+
 /// The mark that goes out with `k.obj`. A copy that goes on keeps its place in the order.
 priv fn stamp(a: Replicate, k: Task) -> Mark {
     let at = place(k.to, k.e.key)
@@ -367,6 +381,7 @@ priv fn stamp(a: Replicate, k: Task) -> Mark {
         return out
     }
     own.hlc_ms = k.obj.modified_ms
+    own.hlc_seq = tie(k.obj.etag, k.obj.deleted)
     own.site = a.site.clone()
     own.hops = [a.site.clone()]
     own
@@ -386,14 +401,17 @@ priv fn on_clock(mut a: Replicate, n: u64, mut k: Task, clock: u64) -> End {
 }
 
 /// `mark` is one that this bucket wrote; `any` is one of any origin for this key.
-priv struct Seen { mark: Option<Mark>, any: Option<Mark>, etag: str, vid: str, lock: base.Lock, mtime_ms: u64 }
+/// `exact`: `mtime_ms` is to the millisecond.
+priv struct Seen { mark: Option<Mark>, any: Option<Mark>, etag: str, vid: str, lock: base.Lock, mtime_ms: u64, exact: bool }
 priv fn seen(k: Task, r: base.HttpReply) -> Seen fails { std.Malformed } {
     let t = migrate.read_object(r)?
     let any = mark_of(t.obj.headers)
     if any is .Some(x) && x.place != place(k.to, k.e.key) { any = .None }
     let m = any.clone()
     if m is .Some(x) && x.origin != k.origin { m = .None }
-    Seen { mark: move m, any: move any, etag: t.obj.etag.clone(), vid: t.obj.vid.clone(), lock: t.obj.lock, mtime_ms: t.obj.modified_ms }
+    let ms: Option<u64> = .None
+    if migrate.header(r, MTIME) is .Some(x) { ms = .Some(std.num.parse_u64(x) ?? t.obj.modified_ms) }
+    Seen { mark: move m, any: move any, etag: t.obj.etag.clone(), vid: t.obj.vid.clone(), lock: t.obj.lock, mtime_ms: ms ?? t.obj.modified_ms, exact: ms.is_some() }
 }
 
 /// The delete mark that hides the key over there, if that side can tell.
@@ -403,26 +421,36 @@ priv fn tombstone(k: Task, r: base.HttpReply) -> Option<ThereV2> {
     .Some(.Unmarked { mtime_ms: ms })
 }
 
-/// `decide_hlc` for what was found over there.
+/// `decide_hlc` for what was found over there. What has no v2 mark is placed by its own time and
+/// ETag. Where the other side only tells seconds, seconds are compared with seconds.
 priv fn settle_hlc(a: Replicate, k: Task, s: Option<Seen>, tomb: Option<ThereV2>) -> Act {
-    let there: ThereV2 = match s {
-        .None => tomb.clone() ?? ThereV2.Absent,
-        .Some(x) => match x.any {
-            // A v1 mark of another origin says nothing about time.
-            .Some(m) if !m.site.is_empty() || m.origin == k.origin => ThereV2.Marked { mark: m.clone() },
-            _ => ThereV2.Unmarked { mtime_ms: x.mtime_ms },
-        },
-    }
     let sent = stamp(a, k)
+    let there: ThereV2 = match s {
+        .None => match tomb.clone() ?? ThereV2.Absent {
+            .Unmarked { mtime_ms } => ThereV2.Marked { mark: native(mtime_ms, std.u32.MAX) },
+            other => other.clone(),
+        },
+        .Some(x) => {
+            // A v1 mark of another origin says nothing about time.
+            let have = match x.any {
+                .Some(m) if !m.site.is_empty() || m.origin == k.origin => m.clone(),
+                _ => native(x.mtime_ms, tie(x.etag, false)),
+            }
+            if !x.exact { have.hlc_ms = have.hlc_ms / 1000 * 1000; sent.hlc_ms = sent.hlc_ms / 1000 * 1000 }
+            ThereV2.Marked { mark: move have }
+        }
+    }
     let to = if k.lane == a.site { "" } else { k.lane.clone() }
     let act = decide_hlc(there, sent, to, k.obj.deleted)
-    if tomb.is_some() {
-        if k.obj.deleted { return .Nothing }
-        return if act == .Replace { .Create } else { act }
-    }
-    // Written on both sides within one second: the greater ETag wins, whoever looks.
-    if act == .Nothing && !k.obj.deleted && s is .Some(x) && there is .Unmarked { .. } && sent.hlc_ms / 1000 == x.mtime_ms / 1000 && k.obj.etag > x.etag { return .Replace }
-    act
+    if tomb.is_none() { return act }
+    if k.obj.deleted { return .Nothing }
+    if act == .Replace { .Create } else { act }
+}
+priv fn native(ms: u64, seq: u32) -> Mark {
+    let m = Mark.v1("", 0, "", "")
+    m.hlc_ms = ms
+    m.hlc_seq = seq
+    m
 }
 priv fn good(r: base.HttpReply) -> bool {
     if r.status < 200 || r.status > 299 { return false }
