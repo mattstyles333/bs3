@@ -6,7 +6,7 @@ COPY ca-certificates.crt /etc/ssl/certs/
 COPY bs3 caddy /usr/local/bin/
 # The old name keeps working.
 RUN ln -s bs3 /usr/local/bin/s0
-COPY Caddyfile Caddyfile.website /etc/s0/
+COPY Caddyfile Caddyfile.website Caddyfile.cloudflare /etc/s0/
 COPY entrypoint.sh /usr/local/bin/s0-entrypoint
 COPY licenses /usr/share/doc/s0/
 ENV S0_BIND=0.0.0.0 XDG_DATA_HOME=/var/lib/s0 XDG_CONFIG_HOME=/var/lib/s0

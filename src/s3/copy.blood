@@ -59,7 +59,7 @@ priv fn changes_something(h: base.Head) -> bool fails { base.Fault } {
     if replaces(h, "x-amz-metadata-directive")? { return true }
     let _ = replaces(h, "x-amz-tagging-directive")?
     for x in h.headers {
-        if x.0.starts_with("x-amz-server-side-encryption") || x.0 == "x-amz-storage-class" || x.0.starts_with("x-amz-object-lock-") || x.0 == "x-amz-checksum-algorithm" { return true }
+        if x.0.starts_with("x-amz-server-side-encryption") || x.0 == "x-amz-storage-class" || x.0.starts_with("x-amz-object-lock-") || x.0 == "x-amz-checksum-algorithm" || x.0 == "x-amz-website-redirect-location" { return true }
     }
     false
 }
@@ -124,7 +124,17 @@ priv fn start_copy(mut a: S3, mut o: Op, all: Vec<base.MetaRsp>, now: base.Now, 
 priv fn like_source(o: Op, mut x: base.Object) fails { base.Fault } {
     let .Some(s) = o.src else { return }
     let .Some(old) = s.obj else { return }
-    if !replaces(o.r.head, "x-amz-metadata-directive")? { x.headers = old.headers.clone() }
+    if !replaces(o.r.head, "x-amz-metadata-directive")? {
+        x.headers = old.headers.clone()
+        // The redirect can be set without replacing the rest of the metadata.
+        if o.r.head.header("x-amz-website-redirect-location") is .Some(to) {
+            let found = false
+            for i in 0..x.headers.len() {
+                if x.headers[i].0 == "x-amz-website-redirect-location" { x.headers[i].1 = to.clone(); found = true }
+            }
+            if !found { x.headers.push(("x-amz-website-redirect-location", to.clone())) }
+        }
+    }
     if !replaces(o.r.head, "x-amz-tagging-directive")? { x.tags = old.tags.clone() }
 }
 

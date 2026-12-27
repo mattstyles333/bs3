@@ -96,7 +96,7 @@ priv fn open_file(mut a: S3, mut o: Op, data: [u8], now: base.Now, mut out: base
     let h: Vec<(str, str)> = []
     for x in f.fields {
         if x.0 == "acl" { h.push(("x-amz-acl", x.1.clone())) }
-        else if listed(" content-type cache-control content-disposition content-encoding expires ", x.0) || (x.0.starts_with("x-amz-") && !signing(x.0)) { h.push(x.clone()) }
+        else if listed(" content-type cache-control content-disposition content-encoding content-language expires ", x.0) || (x.0.starts_with("x-amz-") && !signing(x.0)) { h.push(x.clone()) }
         else if x.0 == "tagging" { fail refuse("NotImplemented", "The field tagging isn't supported here. Use x-amz-tagging.") }
     }
     for x in h { for i in 0..x.1.len() { if x.1.byte(i) < ' ' || x.1.byte(i) == 127 { fail refuse("InvalidArgument", "The field ${x.0} has a control character.") } } }

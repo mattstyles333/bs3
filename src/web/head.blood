@@ -250,10 +250,19 @@ pub fn read_head(d: [u8], from: Origin) -> Request fails { Refusal } {
 priv fn forwarded(ip: std.sys.IpAddr, headers: [(str, str)]) -> (std.sys.IpAddr, bool) {
     let peer = ip
     let tls = false
+    let seen_for = false
+    let seen_proto = false
+    let cf_ip: Option<std.sys.IpAddr> = .None
+    let cf_tls = false
     for h in headers {
-        if h.0 == "x-forwarded-for" { peer = parse_ip(last(h.1)) ?? ip }
-        if h.0 == "x-forwarded-proto" { tls = std.text.eq_ignore_ascii_case(last(h.1), "https") }
+        if h.0 == "x-forwarded-for" { seen_for = true; peer = parse_ip(last(h.1)) ?? ip }
+        if h.0 == "x-forwarded-proto" { seen_proto = true; tls = std.text.eq_ignore_ascii_case(last(h.1), "https") }
+        if h.0 == "cf-connecting-ip" { cf_ip = parse_ip(h.1.trim()) }
+        if h.0 == "cf-visitor" { cf_tls = h.1.contains("\"https\"") }
     }
+    // Cloudflare's own headers count only where the usual ones are missing.
+    if !seen_for && cf_ip is .Some(c) { peer = c }
+    if !seen_proto && cf_tls { tls = true }
     (peer, tls)
 }
 
