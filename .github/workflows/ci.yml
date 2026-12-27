@@ -10,7 +10,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     env:
-      BLOOD_VERSION: 0.0.22
+      BLOOD_VERSION: 0.0.24
     steps:
       - uses: actions/checkout@v4
       - name: Cache the Blood toolchain
@@ -18,7 +18,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.blood
-          key: blood-${{ runner.os }}-${{ runner.arch }}-0.0.22
+          key: blood-${{ runner.os }}-${{ runner.arch }}-0.0.24
       - name: Install Blood
         if: steps.blood.outputs.cache-hit != 'true'
         run: |

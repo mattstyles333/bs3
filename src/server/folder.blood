@@ -53,7 +53,7 @@ pub struct Vote { pub voter: base.Voter, pub log: u64, pub note: u64, pub blank:
 pub fn faulty(kind: std.sys.IoKind) -> bool {
     match kind {
         // `Invalid` is also what `wal` says about a file from a newer version of s0.
-        .Denied | .WouldBlock | .Invalid => false,
+        .Denied | .NotPermitted | .WouldBlock | .Invalid => false,
         // EINTR, ENOMEM, ENFILE, EMFILE, EFBIG, ENOSPC, and EDQUOT on Linux and macOS.
         .Other { code } => !(code is 4 | 12 | 23 | 24 | 27 | 28 | 69 | 122),
         _ => true,
