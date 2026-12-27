@@ -537,9 +537,11 @@ priv fn again_later(mut a: Meta, id: u64, move f: Fetch) {
 priv fn fetched(mut a: Meta, move f: Fetch, now: base.Now, mut out: base.Out) {
     let w = f.what
     if w.block != INDEX {
-        let keep: Set<Want> = Set.new()
-        for k in a.waiting.keys_view() { let _ = keep.insert(k) }
-        a.c.trim(keep)
+        if a.c.over() {
+            let keep: Set<Want> = Set.new()
+            for k in a.waiting.keys_view() { let _ = keep.insert(k) }
+            a.c.trim(keep)
+        }
         a.c.add_block(w, move f.data)
         return arrived(mut a, w)
     }
