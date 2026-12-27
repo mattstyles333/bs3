@@ -206,9 +206,13 @@ priv fn claim_of(credential: view str, signed: view str, sig: view str, move sta
     Claim { credential, access, scope: credential[date_at..], date, aws_region: credential[region_at..service_at - 1], service, signed, sig, stamp: move stamp, at_ms, payload, token, presigned, expires_s }
 }
 
+/// From this many headers on they are sorted first. Fewer are quicker to just look through.
+priv const SORT_FROM: u64 = 16
+
 /// The positions of the headers in the order of their names, equal names in the order they came, so that a signed name
-/// is found without a look at every header.
+/// is found without a look at every header. Empty for a few headers, which are looked through in the order they came.
 priv fn by_name(h: base.Head) -> Vec<u64> {
+    if h.headers.len() < SORT_FROM { return [] }
     let order = Vec.with_capacity<u64>(h.headers.len())
     for i in 0..h.headers.len() { order.push(i) }
     order.sort_by { a, b => std.text.cmp(h.headers[a].0, h.headers[b].0) }
@@ -226,9 +230,28 @@ priv fn first_named(h: base.Head, order: Vec<u64>, name: str) -> u64 {
     lo
 }
 
+priv fn is_signed(signed: str, name: str) -> bool {
+    let at: u64 = 0
+    while at <= signed.len() {
+        let end = std.text.find_byte_in(signed, at, signed.len(), ';')
+        if signed[at..end] == name { return true }
+        at = end + 1
+    }
+    false
+}
+
+priv fn must_sign(name: str) -> bool { name.starts_with("x-amz-") && name != "x-amz-content-sha256" }
+
 /// Otherwise whoever holds a presigned URL could add a copy source to it. The payload's hash is signed anyway, as the last
 /// line of the canonical request.
 priv fn all_signed(h: base.Head, order: Vec<u64>, signed: str) -> bool {
+    if order.is_empty() {
+        for i in 0..h.headers.len() {
+            let name: view str = h.headers[i].0
+            if must_sign(name) && !is_signed(signed, name) { return false }
+        }
+        return true
+    }
     let covered = Vec.with_capacity<bool>(order.len())
     for _ in 0..order.len() { covered.push(false) }
     let at: u64 = 0
@@ -245,7 +268,7 @@ priv fn all_signed(h: base.Head, order: Vec<u64>, signed: str) -> bool {
     }
     for i in 0..order.len() {
         let name: view str = h.headers[order[i]].0
-        if !covered[i] && name.starts_with("x-amz-") && name != "x-amz-content-sha256" { return false }
+        if !covered[i] && must_sign(name) { return false }
     }
     true
 }
@@ -282,12 +305,22 @@ priv fn canonical_into(mut out: std.bytes.Bytes, h: base.Head, order: Vec<u64>, 
         out.push_str(name)
         out.push_byte(':')
         let many = false
-        let next = first_named(h, order, name)
-        while next < order.len() && h.headers[order[next]].0 == name {
-            if many { out.push_byte(',') }
-            many = true
-            push_squeezed(mut out, h.headers[order[next]].1)
-            next += 1
+        if order.is_empty() {
+            for i in 0..h.headers.len() {
+                if h.headers[i].0 == name {
+                    if many { out.push_byte(',') }
+                    many = true
+                    push_squeezed(mut out, h.headers[i].1)
+                }
+            }
+        } else {
+            let next = first_named(h, order, name)
+            while next < order.len() && h.headers[order[next]].0 == name {
+                if many { out.push_byte(',') }
+                many = true
+                push_squeezed(mut out, h.headers[order[next]].1)
+                next += 1
+            }
         }
         if !many && name == "content-length" { if h.length is .Some(n) { out.push_u64(n) } }
         out.push_byte('\n')

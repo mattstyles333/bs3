@@ -1,8 +1,6 @@
 namespace s3
 
-pub const WINDOW: u64 = 4194304
-/// Below this window there are many at once, and each upload only takes what the blob store has room for.
-priv const CROWDED: u64 = 1048576
+pub const WINDOW: u64 = 1048576
 priv const GRANT: u64 = 262144
 /// What all requests of one gateway may have waiting together. Each gets an equal part, but at most `WINDOW`.
 priv const HOLD: u64 = 8388608
@@ -629,7 +627,7 @@ priv fn take_more(a: S3, mut o: Op, mut out: base.Out)
     let busy = o.granted - o.got + backlog(a, o)
     let window = window(a)
     if busy >= window { return }
-    if window < CROWDED && o.up.cur != 0 {
+    if window < WINDOW && o.up.cur != 0 {
         // With many at once, nobody sends what the blob store has no room for yet.
         let most = std.num.min(window, o.up.room)
         if busy >= most || busy > window / 2 { return }

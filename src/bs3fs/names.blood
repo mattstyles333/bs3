@@ -16,8 +16,8 @@ pub fn Vfs.unlink(v: Vfs, parent: u64, name: str) needs { base.Outbound, std.sys
     if !others { v.keep_dir(parent_of(n.key))? }
 }
 
-/// Deletes a file's object. Whether a listing that is still trusted shows something else in its
-/// directory, which then needs no marker.
+/// Deletes a file's object. Whether a listing or a name that is still trusted shows something else
+/// in its directory, which then needs no marker.
 fn Vfs.delete_held(v: Vfs, parent: u64, ino: u64, n: Node) -> bool needs { base.Outbound, std.sys.Clock } fails { FsErr } {
     let gone = v.full(n.key)
     v.backend.delete(gone)?
@@ -34,10 +34,22 @@ fn Vfs.delete_held(v: Vfs, parent: u64, ino: u64, n: Node) -> bool needs { base.
         let others = !left.is_empty()
         // The listing stays as old as it was, less the name that went.
         if others { m.listings.insert(parent, Listing { items: move left, at_ms: at }) }
-        others
+        others || m.sibling(n.key, now, ttl)
     }
     if v.take(ino) is .Some(s) { v.discard(ino, move s) }
     others
+}
+
+/// Whether another name in the directory of `key` is known to be on the server, and still trusted. A file
+/// with its newest content here doesn't count: the server may not have it.
+fn Meta.sibling(m: Meta, key: str, now: u64, ttl: u64) -> bool {
+    let dir = parent_of(key)
+    if dir.is_empty() { return false }
+    let below = "$dir/"
+    for k in m.names.keys_view() {
+        if k.starts_with(below) && m.names.lookup(k) is .Some(id) && m.nodes.lookup(id) is .Some(c) && !c.local && now < c.at_ms + ttl { return true }
+    }
+    false
 }
 
 pub fn Vfs.mkdir(v: Vfs, parent: u64, name: str, mode: u32) -> FsEntry needs { base.Outbound, std.sys.Clock } fails { FsErr } {
