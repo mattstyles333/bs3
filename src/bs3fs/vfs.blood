@@ -45,6 +45,8 @@ fn Vfs.take(v: Vfs, ino: u64) -> Option<Stage> { v.writes.with { mut w => w.remo
 
 fn Vfs.keep(v: Vfs, ino: u64, move s: Stage) { v.writes.with { mut w => w.insert(ino, move s) } }
 
+pub fn Vfs.attr_ttl_s(v: Vfs) -> u64 { v.config.attr_ttl_s }
+
 fn Vfs.node(v: Vfs, ino: u64) -> Node fails { FsErr } { v.meta.with { mut m => m.node(ino)? } }
 
 fn Vfs.writable(v: Vfs) fails { FsErr } { if v.config.read_only { fail FsErr { errno: EROFS } } }
