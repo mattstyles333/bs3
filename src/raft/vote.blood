@@ -69,7 +69,7 @@ priv fn on_vote(mut r: Raft, from: base.Voter, term: u64, last: base.LogPos, pre
     let newer = last.term > mine.term || (last.term == mine.term && last.index >= mine.index)
     let sure = !r.doubt
     if pre {
-        let quiet = r.part != .Leader && (r.leader.is_none() || r.now.mono > r.heard + PATIENCE)
+        let quiet = r.part != .Leader && (r.leader.is_none() || r.now.mono > r.heard + r.timing.patience_us)
         let yes = term > r.hard.term && newer && quiet && sure
         to_voter(r, from, .VoteRsp { term: if yes { term } else { r.hard.term }, pre: true, yes }, mut out)
         return

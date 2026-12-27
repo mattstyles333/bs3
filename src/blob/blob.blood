@@ -42,6 +42,8 @@ priv struct Known { own: Vec<u32>, all: Vec<u32> }
 
 pub struct Blob {
     pub me: base.Addr
+    /// Where this machine is. Empty means what the cluster state says.
+    pub local_zone: str
     state: base.Cluster
     broad: bool
     homes: Map<u32, (u32, bool)>
@@ -85,13 +87,21 @@ pub struct Blob {
 }
 
 pub fn Blob.new(me: base.Addr, move state: base.Cluster, seed: u64) -> Blob {
-    let a = Blob { me, state: base.Cluster.empty(), broad: false, homes: Map.new(), ranks: [], apart: [], voter_disks: [], ahead: .None, session: 0, leader: me.node, session_ask: 0,
+    let a = Blob { me, local_zone: "", state: base.Cluster.empty(), broad: false, homes: Map.new(), ranks: [], apart: [], voter_disks: [], ahead: .None, session: 0, leader: me.node, session_ask: 0,
         session_sent: 0, seq: 0, dice: seed ^ (me.node.to_u64() << 32) ^ me.lane.to_u64(), last: base.first_id(seed), names: Map.new(), writes: Map.new(), reads: Map.new(), frees: Map.new(),
         asks: Map.new(), suspect: Map.new(), heard: Map.new(), quiet: Set.new(), probed: 0, heads: Map.new(), heads_before: Map.new(), heads_size: 0, hold: HOLD, stats_at: 0, stored: 0, bytes_in: 0, bytes_out: 0,
         failed: 0, rebuilt: 0, wrong: 0 }
     learn(mut a, move state)
     a
 }
+
+pub fn Blob.set_local_zone(mut b: Blob, zone: str) { b.local_zone = zone.clone() }
+
+priv fn zone_of(a: Blob, node: u32) -> str {
+    for n in a.state.nodes { if n.id == node { return n.zone.clone() } }
+    ""
+}
+priv fn own_zone(a: Blob) -> str { if a.local_zone.is_empty() { zone_of(a, a.me.node) } else { a.local_zone.clone() } }
 
 pub fn Blob.held(a: Blob) -> u64 {
     let n: u64 = 0

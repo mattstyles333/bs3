@@ -196,7 +196,9 @@ priv fn plan(mut a: Blob, mut r: Read, now: base.Now) {
     }
 }
 
+/// A healthy disk of this machine, else one in this zone, else any healthy one.
 priv fn nearest(mut a: Blob, r: Read, now: base.Now) -> u8 {
+    let zone = own_zone(a)
     let total = r.views.len()
     let start = roll(mut a, total)
     let best: u64 = 0
@@ -204,7 +206,8 @@ priv fn nearest(mut a: Blob, r: Read, now: base.Now) -> u8 {
     for j in 0..total {
         let i = (start + j) % total
         let .Some(d) = disk_of(a, r.blob, i, r.views[i].place) else { continue }
-        let p: u64 = if !(r.views[i].health is .Good) || suspected(a, d, now) { 1 } else if node_of(a, d) == a.me.node { 3 } else { 2 }
+        let p: u64 = if !(r.views[i].health is .Good) || suspected(a, d, now) { 1 } else if node_of(a, d) == a.me.node { 4 }
+            else if !zone.is_empty() && zone_of(a, node_of(a, d)) == zone { 3 } else { 2 }
         if p > points { points = p; best = i }
     }
     best.to_u8()
