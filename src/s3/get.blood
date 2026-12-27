@@ -16,7 +16,12 @@ priv fn plan(move body: Vec<base.Extent>, from: u64, len: u64) -> Vec<Fetch> {
         let take = std.num.min(n - skip, left)
         if take == 0 { break }
         match move e {
-            .Inline { data } => out.push(.Here { data: if take == n { move data } else { base.copy_of(data[skip..skip + take]) } }),
+            .Inline { data } => {
+                let part = move data
+                if skip > 0 { part.drop_front(skip) }
+                part.truncate(take)
+                out.push(.Here { data: move part })
+            }
             .Packed { pack, off, crc, .. } => out.push(.Blob { blob: pack, off: off + skip, len: take, crc: if take == n { .Some(crc) } else { .None } }),
             .Whole { blob } => out.push(.Blob { blob, off: skip, len: take, crc: .None }),
         }
@@ -71,7 +76,8 @@ priv fn aim(a: S3, mut d: Down, move x: base.Object, h: base.Head, from: u64, le
         let body: Vec<base.Extent> = []
         while have < want && next < x.body.len() {
             have += x.body[next].len()
-            if used { body.push(x.body[next].clone()) }
+            // Each extent belongs to one part, so it can move.
+            if used { body.push(std.mem.replace(mut x.body[next], .Inline { data: [] })) }
             next += 1
         }
         if have != want { fail .Damaged }
@@ -147,7 +153,8 @@ priv fn send_object(mut a: S3, mut o: Op, move x: base.Object, latest: bool, now
     if latest { expiry(o, x, mut h) }
     let failing: u32 = if o.site is .Some(s) { site_type(o.r.key, mut h); s.status } else { 0 }
     // An error document is sent whole and as it is.
-    match if failing != 0 { judge_read(base.Head { headers: [], ..o.r.head.clone() }, "", x.etag, x.modified_ms) } else { judge_read(o.r.head, "", x.etag, x.modified_ms) } {
+    let verdict: Verdict = if failing != 0 { .Go } else { judge_read(o.r.head, "", x.etag, x.modified_ms) }
+    match verdict {
         .Failed => fail refuse("PreconditionFailed", "At least one of the pre-conditions you specified did not hold"),
         .NotModified => return reply(mut a, mut o, base.Answer { status: 304, headers: move h, body: [] }, mut out),
         .Go => {}

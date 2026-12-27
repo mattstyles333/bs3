@@ -101,60 +101,103 @@ priv fn again(seen: Vec<base.MetaRsp>, i: u64) -> u64 {
     0
 }
 
-priv fn put_key(mut x: base.Xml, w: Want, k: [u8]) {
-    if !w.url { return x.bytes(k) }
-    let out = std.bytes.Bytes.new()
+// The listing goes straight into one buffer, byte for byte as `base.Xml` would write it, without a string for each row.
+
+priv fn open(mut x: std.bytes.Bytes, tag: str) {
+    x.push_byte('<')
+    x.push_str(tag)
+    x.push_byte('>')
+}
+priv fn close(mut x: std.bytes.Bytes, tag: str) {
+    x.push_str("</")
+    x.push_str(tag)
+    x.push_byte('>')
+}
+priv fn escaped(mut out: std.bytes.Bytes, text: [u8]) {
+    let done: u64 = 0
+    for i in 0..text.len() {
+        let c = text[i]
+        if c > '>' || (c != '<' && c != '>' && c != '&' && c != '"' && c != '\r') { continue }
+        out.push_bytes(text[done..i])
+        out.push_str(match c { '<' => "&lt;", '>' => "&gt;", '&' => "&amp;", '"' => "&quot;", _ => "&#13;" })
+        done = i + 1
+    }
+    out.push_bytes(text[done..])
+}
+priv fn leaf(mut x: std.bytes.Bytes, tag: str, text: str) {
+    open(mut x, tag)
+    escaped(mut x, text)
+    close(mut x, tag)
+}
+priv fn owner(mut x: std.bytes.Bytes, tag: str, id: str) {
+    open(mut x, tag)
+    leaf(mut x, "ID", id)
+    leaf(mut x, "DisplayName", id)
+    close(mut x, tag)
+}
+
+priv fn put_key(mut x: std.bytes.Bytes, w: Want, k: [u8]) {
+    if !w.url {
+        if std.bytes.is_valid_utf8(k) { return escaped(mut x, k) }
+        return escaped(mut x, std.text.from_utf8_lossy(k))
+    }
+    // What stays as it is needs no XML escaping either.
     let done: u64 = 0
     for i in 0..k.len() {
         let c = k[i]
         if (c >= 'a' && c <= 'z') || (c >= '-' && c <= '9') || (c >= 'A' && c <= 'Z') || c == '_' || c == '~' { continue }
-        out.push_bytes(k[done..i])
-        out.push_byte('%')
-        out.push_byte(std.enc.hex_digit_upper((c >> 4).to_u64()))
-        out.push_byte(std.enc.hex_digit_upper((c & 15).to_u64()))
+        x.push_bytes(k[done..i])
+        x.push_byte('%')
+        x.push_byte(std.enc.hex_digit_upper((c >> 4).to_u64()))
+        x.push_byte(std.enc.hex_digit_upper((c & 15).to_u64()))
         done = i + 1
     }
-    if done == 0 { return x.bytes(k) }
-    out.push_bytes(k[done..])
-    x.bytes(out.view_of())
+    // All safe bytes are ASCII, so only an empty rest is left to check.
+    x.push_bytes(k[done..])
 }
-priv fn key_leaf(mut x: base.Xml, w: Want, tag: str, k: [u8]) {
-    x.open(tag)
+priv fn key_leaf(mut x: std.bytes.Bytes, w: Want, tag: str, k: [u8]) {
+    open(mut x, tag)
     put_key(mut x, w, k)
-    x.close(tag)
+    close(mut x, tag)
 }
-
 priv fn show(r: base.S3Req, form: Form, w: Want, seen: Vec<base.MetaRsp>, g: Got) -> base.Step {
-    let x = base.Xml.new()
+    let rows: u64 = 0
+    for i in g.at..seen.len() { if seen[i] is .Page { page } { for row in page.rows { rows += 384 + row.key.len() * (if w.url { 3 } else { 1 }) } } }
+    let x = std.bytes.Bytes.with_capacity(1024 + rows + g.groups * 64)
+    x.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
     let root = match form { .V1 | .V2 => "ListBucketResult", .Versions => "ListVersionsResult", .Uploads => "ListMultipartUploadsResult" }
     let max = if form is .Uploads { "MaxUploads" } else { "MaxKeys" }
-    x.open("$root ${bucket.XMLNS}")
-    x.leaf(if form is .Uploads { "Bucket" } else { "Name" }, r.bucket)
-    if form is .V1 { x.leaf("Prefix", w.prefix) } else { key_leaf(mut x, w, "Prefix", w.prefix) }
+    open(mut x, "$root ${bucket.XMLNS}")
+    leaf(mut x, if form is .Uploads { "Bucket" } else { "Name" }, r.bucket)
+    if form is .V1 { leaf(mut x, "Prefix", w.prefix) } else { key_leaf(mut x, w, "Prefix", w.prefix) }
     if !w.delimiter.is_empty() { key_leaf(mut x, w, "Delimiter", w.delimiter) }
-    x.leaf(max, "${w.max}")
-    if w.url { x.leaf("EncodingType", "url") }
-    x.leaf("IsTruncated", flag(g.more))
+    open(mut x, max)
+    x.push_u64(w.max)
+    close(mut x, max)
+    if w.url { leaf(mut x, "EncodingType", "url") }
+    leaf(mut x, "IsTruncated", flag(g.more))
     match form {
         .V1 => {
             key_leaf(mut x, w, "Marker", w.after)
             if g.more && (!w.delimiter.is_empty() || g.rows == 0) { key_leaf(mut x, w, "NextMarker", g.next) }
         }
         .V2 => {
-            x.leaf("KeyCount", "${g.rows + g.groups}")
-            if r.arg("continuation-token") is .Some(t) { x.leaf("ContinuationToken", t) }
+            open(mut x, "KeyCount")
+            x.push_u64(g.rows + g.groups)
+            close(mut x, "KeyCount")
+            if r.arg("continuation-token") is .Some(t) { leaf(mut x, "ContinuationToken", t) }
             if r.arg("start-after") is .Some(t) { key_leaf(mut x, w, "StartAfter", t) }
-            if g.more { x.leaf("NextContinuationToken", bucket.to_token(g.next)) }
+            if g.more { leaf(mut x, "NextContinuationToken", bucket.to_token(g.next)) }
         }
         .Versions | .Uploads => {
             let id = if form is .Versions { "VersionIdMarker" } else { "UploadIdMarker" }
             key_leaf(mut x, w, "KeyMarker", w.after)
-            x.leaf(id, w.after_id)
+            leaf(mut x, id, w.after_id)
             if g.more {
                 key_leaf(mut x, w, "NextKeyMarker", g.next)
                 let at = g.next_id.find("@") ?? g.next_id.len()
                 let next = if at == 0 { g.next_id.clone() } else { g.next_id[..at].clone() }
-                if !next.is_empty() { x.leaf("Next$id", next) }
+                if !next.is_empty() { leaf(mut x, "Next$id", next) }
             }
         }
     }
@@ -163,41 +206,46 @@ priv fn show(r: base.S3Req, form: Form, w: Want, seen: Vec<base.MetaRsp>, g: Got
     for i in g.at..seen.len() {
         if seen[i] is .Page { page } {
             for k in again(seen, i)..page.prefixes.len() {
-                x.raw("<CommonPrefixes><Prefix>")
+                x.push_str("<CommonPrefixes><Prefix>")
                 put_key(mut x, w, page.prefixes[k])
-                x.raw("</Prefix></CommonPrefixes>")
+                x.push_str("</Prefix></CommonPrefixes>")
             }
         }
     }
-    x.close(root)
-    bucket.xml_reply(move x)
+    close(mut x, root)
+    base.reply(200, [("content-type", "application/xml")], std.bytes.Bytes.into_vec(move x))
 }
 
-priv fn one(mut x: base.Xml, form: Form, w: Want, row: base.ListRow, owners: bool) {
+priv fn one(mut x: std.bytes.Bytes, form: Form, w: Want, row: base.ListRow, owners: bool) {
     let o = row.obj
     let tag = match form { .V1 | .V2 => "Contents", .Versions => if o.deleted { "DeleteMarker" } else { "Version" }, .Uploads => "Upload" }
-    x.open(tag)
+    open(mut x, tag)
     key_leaf(mut x, w, "Key", row.key)
     if form is .Versions {
-        x.leaf("VersionId", row.id)
-        x.leaf("IsLatest", flag(row.latest))
+        leaf(mut x, "VersionId", row.id)
+        leaf(mut x, "IsLatest", flag(row.latest))
     }
     if form is .Uploads {
-        x.leaf("UploadId", row.id)
-        bucket.owner(mut x, "Initiator", o.owner)
+        leaf(mut x, "UploadId", row.id)
+        owner(mut x, "Initiator", o.owner)
     }
-    x.leaf(if form is .Uploads { "Initiated" } else { "LastModified" }, bucket.iso(o.modified_ms))
+    let when = if form is .Uploads { "Initiated" } else { "LastModified" }
+    open(mut x, when)
+    bucket.push_iso(mut x, o.modified_ms)
+    close(mut x, when)
     if !(form is .Uploads) && !o.deleted {
-        x.raw("<ETag>&quot;")
-        x.text(o.etag)
-        x.raw("&quot;</ETag>")
-        for s in o.sums { x.leaf("ChecksumAlgorithm", kind_name(s.kind)) }
-        if !o.sums.is_empty() { x.leaf("ChecksumType", if o.sums[0].full { "FULL_OBJECT" } else { "COMPOSITE" }) }
-        x.leaf("Size", "${o.size}")
+        x.push_str("<ETag>&quot;")
+        escaped(mut x, o.etag)
+        x.push_str("&quot;</ETag>")
+        for s in o.sums { leaf(mut x, "ChecksumAlgorithm", kind_name(s.kind)) }
+        if !o.sums.is_empty() { leaf(mut x, "ChecksumType", if o.sums[0].full { "FULL_OBJECT" } else { "COMPOSITE" }) }
+        open(mut x, "Size")
+        x.push_u64(o.size)
+        close(mut x, "Size")
     }
-    if owners { bucket.owner(mut x, "Owner", o.owner) }
-    if !o.deleted { x.raw("<StorageClass>STANDARD</StorageClass>") }
-    x.close(tag)
+    if owners { owner(mut x, "Owner", o.owner) }
+    if !o.deleted { x.push_str("<StorageClass>STANDARD</StorageClass>") }
+    close(mut x, tag)
 }
 
 pub fn kind_name(k: base.SumKind) -> str {

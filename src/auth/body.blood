@@ -108,7 +108,7 @@ pub struct Body {
     sha: std.crypto.Sha256
     sum: Option<Summer>
     signed: bool
-    key: [u8; 32]
+    key: Option<std.crypto.HmacSha256>
     prefix: str
     last: str
     said: str
@@ -126,13 +126,16 @@ priv fn sums_are_elsewhere(h: base.Head) -> bool {
 
 pub fn Body.new(d: Directory, h: base.Head, who: base.Identity) -> Result<Body, base.Fault> { try open_body(d, h, who) }
 
-priv fn open_body(d: Directory, h: base.Head, who: base.Identity) -> Body fails { base.Fault } {
+/// `Body.new` with the signing key this memo has from checking the request.
+pub fn Memo.body(m: Memo, d: Directory, h: base.Head, who: base.Identity) -> Result<Body, base.Fault> { try open_body(d, h, who, .Some(m)) }
+
+priv fn open_body(d: Directory, h: base.Head, who: base.Identity, memo: Option<view Memo> = .None) -> Body fails { base.Fault } {
     let args: Vec<(str, str)> = if d.testing { [] } else { query_args(h.query)? }
     let claim: Option<Claim> = if d.testing { .None } else { read_claim(h, args)? }
     if !d.testing && (if claim is .Some(c) { c.access != who.access } else { !who.access.is_empty() }) { fail base.s3("AccessDenied") }
     let said: view str = if claim is .Some(c) { c.payload } else { seen(h, "x-amz-content-sha256") ?? "" }
     let b = Body { at: .Plain, line: [], count: 0, want_len: h.length, want_sha: "", sha: std.crypto.Sha256.new(), sum: .None,
-        signed: false, key: [0; 32], prefix: "", last: "", said: "", trailer: .None, trailer_text: "", trailer_sig: "", trailers: 0 }
+        signed: false, key: .None, prefix: "", last: "", said: "", trailer: .None, trailer_text: "", trailer_sig: "", trailers: 0 }
     let chunked = false
     let trailing = false
     match said {
@@ -155,14 +158,26 @@ priv fn open_body(d: Directory, h: base.Head, who: base.Identity) -> Body fails 
     }
     if b.signed {
         if claim is .Some(c) {
-            let holder = find_holder(d, c.access)?
-            b.key = signing_key(holder.secret, c.date, c.aws_region, c.service)
+            b.key = .Some(chunk_key(d, c, memo)?)
             b.prefix = "${c.stamp}\n${c.scope}\n"
             b.last = c.sig.to_owned()
         } else if d.testing { b.signed = false } else { fail bad("InvalidRequest", "Signed chunks need a signed request") }
     }
     claimed_sums(h, trailing, mut b)?
     b
+}
+
+priv fn chunk_key(d: Directory, c: Claim, memo: Option<view Memo>) -> std.crypto.HmacSha256 fails { base.Fault } {
+    if memo is .Some(m) { if m.known.get_view_str(c.credential) is .Some(k) { return k.key.fork() } }
+    let holder = find_holder(d, c.access)?
+    std.crypto.HmacSha256.new(signing_key(holder.secret, c.date, c.aws_region, c.service))
+}
+
+priv fn hmac_hex(key: Option<std.crypto.HmacSha256>, text: str) -> str fails { base.Fault } {
+    let .Some(k) = key else { fail base.s3("InternalError") }
+    let h = k.fork()
+    h.update(text)
+    std.enc.hex_str(h.finish())
 }
 
 priv fn claimed_sums(h: base.Head, trailing: bool, mut b: Body) fails { base.Fault } {
@@ -286,7 +301,7 @@ priv fn end_chunk(mut b: Body) fails { base.Fault } {
     if !b.signed { return }
     let h = std.mem.replace(mut b.sha, std.crypto.Sha256.new())
     let text = "AWS4-HMAC-SHA256-PAYLOAD\n${b.prefix}${b.last}\n$EMPTY_SHA\n${std.enc.hex_str(h.finish())}"
-    let want = std.enc.hex_str(std.crypto.hmac_sha256(b.key, text))
+    let want = hmac_hex(b.key, text)?
     if !std.crypto.ct_eq(want, b.said) { fail bad("SignatureDoesNotMatch", "The signature of a chunk doesn't match") }
     b.last = move want
 }
@@ -297,7 +312,7 @@ priv fn trailer_line(mut b: Body, text: str) fails { base.Fault } {
             if b.trailers == 0 { fail bad("InvalidRequest", "The announced trailer is missing") }
             if b.signed {
                 let hash = std.enc.hex_str(std.crypto.sha256(b.trailer_text))
-                let want = std.enc.hex_str(std.crypto.hmac_sha256(b.key, "AWS4-HMAC-SHA256-TRAILER\n${b.prefix}${b.last}\n$hash"))
+                let want = hmac_hex(b.key, "AWS4-HMAC-SHA256-TRAILER\n${b.prefix}${b.last}\n$hash")?
                 if !std.crypto.ct_eq(want, b.trailer_sig) { fail bad("SignatureDoesNotMatch", "The signature of the trailer doesn't match") }
             }
         }

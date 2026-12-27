@@ -118,11 +118,13 @@ priv fn number(s: str) -> u64 fails { Refusal } {
     n
 }
 
-priv fn only_once(name: str) -> bool {
+/// The bit of a header that may come only once, or 0 for any other.
+priv fn only_once(name: str) -> u64 {
     match name {
-        "host" | "content-length" | "transfer-encoding" | "expect" | "authorization" | "range" | "content-md5" | "content-type" => true,
-        "x-amz-date" | "x-amz-content-sha256" | "x-amz-security-token" | "x-amz-decoded-content-length" | "x-amz-copy-source" => true,
-        _ => false,
+        "host" => 1, "content-length" => 2, "transfer-encoding" => 4, "expect" => 8, "authorization" => 16, "range" => 32,
+        "content-md5" => 64, "content-type" => 128, "x-amz-date" => 256, "x-amz-content-sha256" => 512,
+        "x-amz-security-token" => 1024, "x-amz-decoded-content-length" => 2048, "x-amz-copy-source" => 4096,
+        _ => 0,
     }
 }
 
@@ -169,6 +171,7 @@ pub fn read_head(d: [u8], from: Origin) -> Request fails { Refusal } {
     let expect: Option<str> = .None
     let close = false
     let stay = false
+    let seen: u64 = 0
     let at = line_end + 2
     while at < d.len() {
         let end = std.bytes.find_byte(d, at, d.len(), '\r')
@@ -183,7 +186,9 @@ pub fn read_head(d: [u8], from: Origin) -> Request fails { Refusal } {
         let name = text(row[0..colon])?
         if has_upper(row[0..colon]) { name = std.text.ascii_lower_str(name) }
         let value = text(raw)?
-        if only_once(name) { for h in headers { if h.0 == name { fail Refusal.Malformed } } }
+        let bit = only_once(name)
+        if seen & bit != 0 { fail Refusal.Malformed }
+        seen |= bit
         if headers.len() == HEADERS_MAX { fail Refusal.HeadTooLong }
         match name {
             "host" => { host = .Some(value.clone()) }

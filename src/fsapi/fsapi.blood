@@ -17,23 +17,6 @@ pub struct Rename { pub bucket: str, pub from: Vec<u8>, pub to: Vec<u8>, pub pre
 pub struct File { pub key: Vec<u8>, pub size: u64, pub mtime_ms: u64, pub etag: str }
 pub struct Listing { pub cursor: u64, pub more: bool, pub next: Vec<u8>, pub dirs: Vec<Vec<u8>>, pub files: Vec<File> }
 
-@derive(std.Json)
-priv struct Info { protocol: u32, server: str, release: str, features: Vec<str>, max_batch: u64, max_rename_keys: u32 }
-@derive(std.Json)
-priv struct EntryJson { key: str, kind: str, size: u64, mtime_ms: u64, etag: str }
-@derive(std.Json)
-priv struct StatJson { cursor: u64, entries: Vec<EntryJson> }
-@derive(std.Json)
-priv struct FileJson { key: str, size: u64, mtime_ms: u64, etag: str }
-@derive(std.Json)
-priv struct ReaddirJson { cursor: u64, more: bool, next: str, dirs: Vec<str>, files: Vec<FileJson> }
-@derive(std.Json)
-priv struct ChangesJson { cursor: u64, reset: bool, keys: Vec<str> }
-@derive(Copy, std.Json)
-priv struct RenameJson { cursor: u64, moved: u64 }
-@derive(std.Json)
-priv struct ErrorJson { error: str, message: str }
-
 priv fn bad(why: str) -> base.Fault { base.Fault.S3 { code: "InvalidArgument", detail: why.clone() } }
 
 priv fn bucket_name(name: str) -> str fails { base.Fault } {
@@ -108,29 +91,97 @@ pub fn parse_changes(args: Vec<(str, str)>) -> Changes fails { base.Fault } {
     Changes { bucket: bucket_name(bucket)?, since, max: max.to_u32() }
 }
 
-priv fn text(k: Vec<u8>) -> str { std.text.from_utf8_lossy(k) }
+// Answers are written straight into one buffer, as `std.json.encode` would write them.
+
+priv fn name(mut o: std.bytes.Bytes, lead: str, value: str) {
+    o.push_str(lead)
+    std.json.push_str(mut o, value)
+}
+priv fn count(mut o: std.bytes.Bytes, lead: str, n: u64) {
+    o.push_str(lead)
+    o.push_u64(n)
+}
+/// A key, which may not be UTF-8.
+priv fn key(mut o: std.bytes.Bytes, k: [u8]) {
+    if std.bytes.is_valid_utf8(k) { std.json.push_str_bytes(mut o, k) } else { std.json.push_str(mut o, std.text.from_utf8_lossy(k)) }
+}
+priv fn keys(mut o: std.bytes.Bytes, lead: str, all: Vec<Vec<u8>>) {
+    o.push_str(lead)
+    for i in 0..all.len() {
+        if i > 0 { o.push_byte(',') }
+        key(mut o, all[i])
+    }
+    o.push_byte(']')
+}
+priv fn flag(mut o: std.bytes.Bytes, lead: str, on: bool) {
+    o.push_str(lead)
+    o.push_str(if on { "true" } else { "false" })
+}
+priv fn done(move o: std.bytes.Bytes) -> str { o.to_str() ?? "" }
 
 pub fn info_json() -> str {
-    std.json.encode(Info { protocol: PROTOCOL, server: "bs3", release: RELEASE, features: ["stat", "readdir", "changes", "rename"], max_batch: MAX_BATCH, max_rename_keys: MAX_RENAME_KEYS })
+    let o = std.bytes.Bytes.with_capacity(256)
+    count(mut o, "{\"protocol\":", PROTOCOL.to_u64())
+    name(mut o, ",\"server\":", "bs3")
+    name(mut o, ",\"release\":", RELEASE)
+    o.push_str(",\"features\":[\"stat\",\"readdir\",\"changes\",\"rename\"]")
+    count(mut o, ",\"max_batch\":", MAX_BATCH)
+    count(mut o, ",\"max_rename_keys\":", MAX_RENAME_KEYS.to_u64())
+    o.push_byte('}')
+    done(move o)
 }
 pub fn stat_json(cursor: u64, entries: Vec<meta.StatEntry>) -> str {
-    let out: Vec<EntryJson> = []
-    for e in entries { out.push(EntryJson { key: text(e.key), kind: e.kind.clone(), size: e.size, mtime_ms: e.mtime_ms, etag: e.etag.clone() }) }
-    std.json.encode(StatJson { cursor, entries: move out })
+    let o = std.bytes.Bytes.with_capacity(64 + entries.len() * 160)
+    count(mut o, "{\"cursor\":", cursor)
+    o.push_str(",\"entries\":[")
+    for i in 0..entries.len() {
+        if i > 0 { o.push_byte(',') }
+        o.push_str("{\"key\":")
+        key(mut o, entries[i].key)
+        name(mut o, ",\"kind\":", entries[i].kind)
+        count(mut o, ",\"size\":", entries[i].size)
+        count(mut o, ",\"mtime_ms\":", entries[i].mtime_ms)
+        name(mut o, ",\"etag\":", entries[i].etag)
+        o.push_byte('}')
+    }
+    o.push_str("]}")
+    done(move o)
 }
 pub fn readdir_json(l: Listing) -> str {
-    let dirs: Vec<str> = []
-    for d in l.dirs { dirs.push(text(d)) }
-    let files: Vec<FileJson> = []
-    for f in l.files { files.push(FileJson { key: text(f.key), size: f.size, mtime_ms: f.mtime_ms, etag: f.etag.clone() }) }
-    std.json.encode(ReaddirJson { cursor: l.cursor, more: l.more, next: text(l.next), dirs: move dirs, files: move files })
+    let o = std.bytes.Bytes.with_capacity(128 + l.files.len() * 160 + l.dirs.len() * 48)
+    count(mut o, "{\"cursor\":", l.cursor)
+    flag(mut o, ",\"more\":", l.more)
+    o.push_str(",\"next\":")
+    key(mut o, l.next)
+    keys(mut o, ",\"dirs\":[", l.dirs)
+    o.push_str(",\"files\":[")
+    for i in 0..l.files.len() {
+        if i > 0 { o.push_byte(',') }
+        o.push_str("{\"key\":")
+        key(mut o, l.files[i].key)
+        count(mut o, ",\"size\":", l.files[i].size)
+        count(mut o, ",\"mtime_ms\":", l.files[i].mtime_ms)
+        name(mut o, ",\"etag\":", l.files[i].etag)
+        o.push_byte('}')
+    }
+    o.push_str("]}")
+    done(move o)
 }
 pub fn changes_json(f: meta.ChangeFeed) -> str {
-    let keys: Vec<str> = []
-    for k in f.keys { keys.push(text(k)) }
-    std.json.encode(ChangesJson { cursor: f.cursor, reset: f.reset, keys: move keys })
+    let o = std.bytes.Bytes.with_capacity(64 + f.keys.len() * 48)
+    count(mut o, "{\"cursor\":", f.cursor)
+    flag(mut o, ",\"reset\":", f.reset)
+    keys(mut o, ",\"keys\":[", f.keys)
+    o.push_byte('}')
+    done(move o)
 }
-pub fn rename_json(cursor: u64, moved: u64) -> str { std.json.encode(RenameJson { cursor, moved }) }
+pub fn rename_json(cursor: u64, moved: u64) -> str {
+    let o = std.bytes.Bytes.with_capacity(64)
+    count(mut o, "{\"cursor\":", cursor)
+    count(mut o, ",\"moved\":", moved)
+    o.push_byte('}')
+    done(move o)
+}
 
 /// The HTTP status and body for a fault.
 pub fn error_answer(f: base.Fault) -> (u32, str) {
@@ -144,5 +195,9 @@ pub fn error_answer(f: base.Fault) -> (u32, str) {
         "ServiceUnavailable" => 503,
         _ => base.s3_status(code),
     }
-    (status, std.json.encode(ErrorJson { error: move code, message: move detail }))
+    let o = std.bytes.Bytes.with_capacity(128)
+    name(mut o, "{\"error\":", code)
+    name(mut o, ",\"message\":", detail)
+    o.push_byte('}')
+    (status, done(move o))
 }

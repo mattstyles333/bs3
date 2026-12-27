@@ -26,9 +26,11 @@ priv struct Up {
     sum: Option<auth.Summer>
     sums: Vec<base.Sum>
     at_ms: u64
+    /// The `x-amz-expiration` of the object committed.
+    expires: Option<str>
 }
 priv fn no_up() -> Up {
-    Up { seal: .None, envelope: [], md5: .None, plain: 0, announced: .None, total: 0, buf: Pile.new(), cur: 0, room: 0, sent: 0, crc: 0, pieces: [], closing: false, etag: "", cover: "", sum: .None, sums: [], at_ms: 0 }
+    Up { seal: .None, envelope: [], md5: .None, plain: 0, announced: .None, total: 0, buf: Pile.new(), cur: 0, room: 0, sent: 0, crc: 0, pieces: [], closing: false, etag: "", cover: "", sum: .None, sums: [], at_ms: 0, expires: .None }
 }
 
 priv fn part_number(o: Op) -> u32 fails { base.Fault } {
@@ -40,7 +42,7 @@ priv fn part_number(o: Op) -> u32 fails { base.Fault } {
 priv fn start_upload(mut a: S3, mut o: Op, mut out: base.Out) fails { base.Fault } {
     let _ = claimed_md5(o.r.head)?
     prepare_upload(mut a, mut o, if auth.seen(o.r.head, "x-amz-decoded-content-length") is .Some(t) { number(t) } else { o.r.head.length })?
-    o.check = .Some(auth.Body.new(a.dir, raw(o), o.r.who)?)
+    o.check = .Some(a.memo.body(a.dir, raw(o), o.r.who)?)
     o.stage = .Upload
     if o.ended {
         o.ended = false
@@ -289,6 +291,7 @@ priv fn commit_upload(mut a: S3, mut o: Op, move body: Vec<base.Extent>, now: ba
         x.body = move body
         x.sums = o.up.sums.clone()
         x.crypt = o.up.envelope.clone()
+        o.up.expires = if o.settings is .Some(b) && bucket.setting(b, "lifecycle").is_some() { lifecycle.expiration(b, o.r.key, x) } else { .None }
         .Put { bucket: o.r.bucket.clone(), key: o.r.key.clone(), obj: move x, cond: write_cond(o.r.head)?, import: false }
     }
     let q = commit(mut a, mut o, move change)
@@ -312,15 +315,7 @@ priv fn expiry(o: Op, x: base.Object, mut h: Vec<(str, str)>) {
 
 priv fn uploaded(mut a: S3, mut o: Op, vid: str, mut out: base.Out) {
     let h: Vec<(str, str)> = crypt.headers(sealed_by(o))
-    if !(o.r.op is .UploadPart | .UploadPartCopy) && o.settings is .Some(b) && bucket.setting(b, "lifecycle").is_some() {
-        let made: Result<base.Object, base.Fault> = try { describe(o, o.at)? }
-        if made is .Ok(x0) {
-            let x = x0.clone()
-            x.size = o.up.plain
-            x.modified_ms = o.up.at_ms
-            expiry(o, x, mut h)
-        }
-    }
+    if o.up.expires is .Some(v) { h.push(("x-amz-expiration", v.clone())) }
     let versions = if o.settings is .Some(b) { (b.versioning is .On) && !(o.r.op is .UploadPart | .UploadPartCopy) } else { false }
     if versions && !vid.is_empty() { h.push(("x-amz-version-id", vid.clone())) }
     if o.src.is_some() { return copied(mut a, mut o, move h, mut out) }

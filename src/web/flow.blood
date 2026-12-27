@@ -26,7 +26,15 @@ pub struct Seg {
     pub data: Vec<u8>
     pub at: u64
     pub counts: bool
+    /// Bytes of chunk framing before and after the data in `data`. They don't count as sent body.
+    priv pre: u64 = 0
+    priv post: u64 = 0
+    /// A response head, whose buffer the next one reuses.
+    priv head: bool = false
 }
+
+/// Up to this size a chunk is copied between its framing, so that it leaves in one call.
+priv const JOIN_MAX: u64 = 65536
 
 pub struct Flow {
     pub stage: Stage = .Head
@@ -51,6 +59,7 @@ pub struct Flow {
     priv wait: Wait = .Nothing
     priv since: u64 = 0
     priv moved: u64 = 0
+    priv spare: Vec<u8> = []
 }
 
 pub fn Flow.new(id: u64, move origin: Origin) -> Flow { Flow { id, origin: move origin } }
@@ -99,7 +108,10 @@ pub fn Flow.feed(mut f: Flow, move data: Vec<u8>) {
             if !data.is_empty() { f.tell(.Body { data: move data }) }
             f.step()
         }
-        _ => { f.rx.push_bytes(data); f.step() }
+        _ => {
+            if f.rx.is_empty() { f.rx = std.bytes.Bytes.from_vec(move data) } else { f.rx.push_bytes(data) }
+            f.step()
+        }
     }
 }
 
@@ -172,10 +184,9 @@ priv fn Flow.step_body(mut f: Flow) -> bool {
                 .Data { bytes } => {
                     if f.open {
                         f.credit -= bytes
-                        let data = base.copy_of(f.rx.view_range(0, bytes))
+                        let data = f.take_rx(bytes)
                         f.tell(.Body { data: move data })
-                    }
-                    f.rx.consume(bytes)
+                    } else { f.rx.consume(bytes) }
                 }
             }
         }
@@ -186,10 +197,9 @@ priv fn Flow.step_body(mut f: Flow) -> bool {
             f.left -= n
             if f.open {
                 f.credit -= n
-                let data = base.copy_of(f.rx.view_range(0, n))
+                let data = f.take_rx(n)
                 f.tell(.Body { data: move data })
-            }
-            f.rx.consume(n)
+            } else { f.rx.consume(n) }
         }
         if f.left > 0 { return false }
     }
@@ -201,6 +211,14 @@ priv fn Flow.step_body(mut f: Flow) -> bool {
     f.stage = .Full
     f.wait = .Nothing
     true
+}
+
+/// The first `n` bytes of `rx`. The buffer itself goes if they are all of it and fill most of it.
+priv fn Flow.take_rx(mut f: Flow, n: u64) -> Vec<u8> {
+    if n == f.rx.len() && n * 2 >= f.rx.cap() { return std.bytes.Bytes.into_vec(std.mem.take(mut f.rx)) }
+    let data = base.copy_of(f.rx.view_range(0, n))
+    f.rx.consume(n)
+    data
 }
 
 priv fn Flow.go_on(mut f: Flow) { f.put(std.bytes.of_str("HTTP/1.1 100 Continue\r\n\r\n"), false) }
@@ -222,10 +240,15 @@ pub fn Flow.wrote(mut f: Flow, n: u64) {
     while rest > 0 {
         let .Some(s) = f.tx.pop_front() else { break }
         let take = std.num.min(rest, s.data.len() - s.at)
+        if s.counts {
+            let from = std.num.max(s.at, s.pre)
+            let to = std.num.min(s.at + take, s.data.len() - s.post)
+            if to > from { body += to - from }
+        }
         s.at += take
         rest -= take
-        if s.counts { body += take }
         if s.at < s.data.len() { f.tx.push_front(move s) }
+        else if s.head && s.data.cap() <= 4096 { f.spare = std.mem.take(mut s.data) }
     }
     if body > 0 { f.tell(.Sent { bytes: body }) }
     if f.tx.is_empty() && !f.open {
@@ -289,7 +312,9 @@ pub fn Flow.act(mut f: Flow, id: u64, move a: base.HttpAct, date: [u8]) {
             f.framed = !bare && length.is_none() && !f.old
             if !bare && length.is_none() && f.old { f.keep = false }
             f.owed = if bare { .Some(0) } else { length }
-            let o = std.bytes.Bytes.with_capacity(512)
+            let buf = std.mem.take(mut f.spare)
+            buf.clear()
+            let o = if buf.cap() == 0 { std.bytes.Bytes.with_capacity(512) } else { std.bytes.Bytes.from_vec(move buf) }
             push_line(mut o, status)
             o.push_str("Server: s0\r\n")
             o.push_bytes(date)
@@ -304,7 +329,7 @@ pub fn Flow.act(mut f: Flow, id: u64, move a: base.HttpAct, date: [u8]) {
             else if status != 204 && status != 304 { if length is .Some(n) { o.push_str("Content-Length: "); o.push_u64(n); o.push_str("\r\n") } }
             if !f.keep { o.push_str("Connection: close\r\n") } else if f.old { o.push_str("Connection: keep-alive\r\n") }
             o.push_str("\r\n")
-            f.put(std.bytes.Bytes.into_vec(move o), false)
+            f.tx.push_back(Seg { data: std.bytes.Bytes.into_vec(move o), at: 0, counts: false, head: true })
             f.more(if bare { [] } else { move body }, last)
         }
         .Body { data, last } => { if f.answered { f.more(move data, last) } else { f.cut() } }
@@ -318,14 +343,26 @@ priv fn Flow.more(mut f: Flow, move data: Vec<u8>, last: bool) {
         if n > owed || last && n < owed { f.cut(); return }
         f.owed = .Some(owed - n)
     }
+    let tail = if !f.framed { "" } else if last && n > 0 { "\r\n0\r\n\r\n" } else if last { "0\r\n\r\n" } else if n > 0 { "\r\n" } else { "" }
     if f.framed && n > 0 {
-        let o = std.bytes.Bytes.new()
+        let join = n <= JOIN_MAX
+        let o = std.bytes.Bytes.with_capacity(if join { n + 32 } else { 20 })
         o.push_hex(n, hex_digits(n), .Lower)
         o.push_str("\r\n")
-        f.put(std.bytes.Bytes.into_vec(move o), false)
+        if join {
+            let pre = o.len()
+            o.push_bytes(data)
+            o.push_str(tail)
+            f.tx.push_back(Seg { data: std.bytes.Bytes.into_vec(move o), at: 0, counts: true, pre, post: tail.len() })
+        } else {
+            f.put(std.bytes.Bytes.into_vec(move o), false)
+            f.put(move data, true)
+            f.put(std.bytes.of_str(tail), false)
+        }
+    } else {
+        f.put(move data, true)
+        f.put(std.bytes.of_str(tail), false)
     }
-    f.put(move data, true)
-    if f.framed { f.put(std.bytes.of_str(if last && n > 0 { "\r\n0\r\n\r\n" } else if last { "0\r\n\r\n" } else if n > 0 { "\r\n" } else { "" }), false) }
     if last {
         f.open = false
         f.wait = .Nothing
