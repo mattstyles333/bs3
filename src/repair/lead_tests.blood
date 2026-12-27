@@ -159,7 +159,8 @@ test "a pause holds back moves, but not repairs" {
         for g in w.c.groups { if !place.settled(g) { moving = true } }
         for x in w.want {
             let g = w.c.groups[w.c.group_at(x.0.group) ?? 0].clone()
-            for s in 0..g.disks.len() { if g.disks[s] == 200 && !right_at(w, x.0, s, 200) { return false } }
+            // A shard on its way to disk 200 from another disk is a move: it may wait, but must still be there.
+            for s in 0..g.disks.len() { if g.disks[s] == 200 && !right_at(w, x.0, s, 200) && !(g.from[s] != 200 && right_at(w, x.0, s, g.from[s])) { return false } }
         }
         change(mut w, .Setting { name: "rebalance-paused", value: "" })
         moving && heal(mut w, mut t, 3000)

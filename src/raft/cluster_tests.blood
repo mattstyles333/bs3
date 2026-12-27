@@ -558,4 +558,7 @@ test "mistake: voters are swapped at once" { caught("SwapVoters", Plan { flaw: .
 test "mistake: a new leader keeps its log to itself" { caught("NoAhead", Plan { flaw: .NoAhead, ..PLAN }) }
 test "mistake: a newer checkpoint for the same place is ignored" { caught("OldCheckpoint", Plan { flaw: .OldCheckpoint, ..PLAN }) }
 test "mistake: a voter without a checkpoint keeps it to itself" { caught("KeepsGone", Plan { flaw: .KeepsGone, ..PLAN }) }
-test "mistake: a late message cuts the log" { caught("CutOnLate", Plan { flaw: .CutOnLate, ..PLAN }) }
+/// This one shows in only about one run in a thousand, so it gets more runs. They stop at the first that catches it.
+test "mistake: a late message cuts the log" {
+    verify.breaks("CutOnLate", runs("CutOnLate", Plan { flaw: .CutOnLate, ..PLAN }, 5, 20000), .{}).assert_caught()
+}
