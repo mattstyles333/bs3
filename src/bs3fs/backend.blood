@@ -19,7 +19,10 @@ const ENOTEMPTY: i32 = 39
 
 const ANSWER_MAX: u64 = 67_108_864
 
-/// Where the objects are. It holds no state that changes, so every worker can use it at once.
+/// The SigV4 signing key of one day, made once and forked for every request.
+struct SignCache { day: str, key: std.crypto.HmacSha256 }
+
+/// Where the objects are. Only the cached signing key changes, behind a lock, so every worker can use it at once.
 pub struct Backend {
     pub url: str
     pub host: str
@@ -27,12 +30,18 @@ pub struct Backend {
     pub bucket: str
     pub keys: auth.Keys
     pub native: bool
+    signer: std.sync.Mutex<SignCache>
 }
 
 pub fn Backend.new(c: MountConfig) -> Backend {
     let tls = c.server.starts_with("https://")
     let host = c.server[if tls { 8 } else { 7 }..].clone()
-    Backend { url: c.server.clone(), host, tls, bucket: c.bucket.clone(), keys: auth.Keys { access: c.access.clone(), secret: c.secret.clone(), token: c.session_token.clone(), aws_region: c.r#region.clone() }, native: false }
+    Backend { url: c.server.clone(), host, tls, bucket: c.bucket.clone(), keys: auth.Keys { access: c.access.clone(), secret: c.secret.clone(), token: c.session_token.clone(), aws_region: c.r#region.clone() }, native: false, signer: std.sync.Mutex.new(SignCache { day: "", key: std.crypto.HmacSha256.new([]) }) }
+}
+
+fn Backend.close(move b: Backend) {
+    let Backend { url: _, host: _, tls: _, bucket: _, keys: _, native: _, signer } = move b
+    let _ = std.sync.Mutex.into_inner(move signer)
 }
 
 /// Percent-encodes everything but the unreserved characters, and `/` when it separates a path.
@@ -62,12 +71,114 @@ fn query_of(args: Vec<(str, str)>) -> str {
     out
 }
 
+const UNSIGNED: str = "UNSIGNED-PAYLOAD"
+
+fn Backend.signing_key(b: Backend, day: str) -> std.crypto.HmacSha256 {
+    b.signer.with { mut c =>
+        if c.day != day {
+            let k = std.crypto.hmac_sha256("AWS4${b.keys.secret}", day)
+            let k = std.crypto.hmac_sha256(k, b.keys.aws_region)
+            let k = std.crypto.hmac_sha256(k, "s3")
+            c.key = std.crypto.HmacSha256.new(std.crypto.hmac_sha256(k, "aws4_request"))
+            c.day = day.clone()
+        }
+        c.key.fork()
+    }
+}
+
+/// A header value as SigV4 reads it: trimmed, with each run of blanks as one space.
+fn push_squeezed(mut out: std.bytes.Bytes, s: str) {
+    let any = false
+    let gap = false
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == ' ' || c == '\t' { gap = any; continue }
+        if gap { out.push_byte(' '); gap = false }
+        any = true
+        out.push_byte(c)
+    }
+}
+
+/// What `auth.sign` adds to a request with an unsigned payload, byte for byte, without deriving the key
+/// or reading the query back each time. `head.path` and `head.query` are made by `encode`, so the path is
+/// canonical as it is, and `args` are what the query was made of.
+fn Backend.sign(b: Backend, mut head: base.Head, args: Vec<(str, str)>, stamp: str) {
+    head.headers.push(("x-amz-date", stamp.clone()))
+    head.headers.push(("x-amz-content-sha256", UNSIGNED))
+    if !b.keys.token.is_empty() { head.headers.push(("x-amz-security-token", b.keys.token.clone())) }
+    let signed: Vec<(str, u64)> = Vec.with_capacity(head.headers.len())
+    for i in 0..head.headers.len() {
+        let name = head.headers[i].0.clone()
+        if name == "host" || name == "content-type" || name == "content-md5" || name.starts_with("x-amz-") { signed.push((name, i)) }
+    }
+    signed.sort()
+    let canon = std.bytes.Bytes.with_capacity(512)
+    canon.push_str(head.method)
+    canon.push_byte('\n')
+    canon.push_str(head.path)
+    canon.push_byte('\n')
+    let pairs: Vec<(str, str)> = []
+    for a in args { pairs.push((encode(a.0, false), encode(a.1, false))) }
+    pairs.sort()
+    for i in 0..pairs.len() {
+        if i > 0 { canon.push_byte('&') }
+        canon.push_str(pairs[i].0)
+        canon.push_byte('=')
+        canon.push_str(pairs[i].1)
+    }
+    canon.push_byte('\n')
+    let names = std.bytes.Bytes.with_capacity(96)
+    let i: u64 = 0
+    while i < signed.len() {
+        let name = signed[i].0.clone()
+        if !names.is_empty() { names.push_byte(';') }
+        names.push_str(name)
+        canon.push_str(name)
+        canon.push_byte(':')
+        let many = false
+        while i < signed.len() && signed[i].0 == name {
+            if many { canon.push_byte(',') }
+            many = true
+            push_squeezed(mut canon, head.headers[signed[i].1].1)
+            i += 1
+        }
+        canon.push_byte('\n')
+    }
+    let names = names.to_str() ?? ""
+    canon.push_byte('\n')
+    canon.push_str(names)
+    canon.push_byte('\n')
+    canon.push_str(UNSIGNED)
+    let day = stamp[..8].clone()
+    let scope = "$day/${b.keys.aws_region}/s3/aws4_request"
+    let text = std.bytes.Bytes.with_capacity(192)
+    text.push_str("AWS4-HMAC-SHA256\n")
+    text.push_str(stamp)
+    text.push_byte('\n')
+    text.push_str(scope)
+    text.push_byte('\n')
+    text.push_str(std.enc.hex_32(std.crypto.sha256(canon.view_of())))
+    let key = b.signing_key(day)
+    key.update(text.view_of())
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("AWS4-HMAC-SHA256 Credential=")
+    out.push_str(b.keys.access)
+    out.push_byte('/')
+    out.push_str(scope)
+    out.push_str(",SignedHeaders=")
+    out.push_str(names)
+    out.push_str(",Signature=")
+    out.push_str(std.enc.hex_32(key.finish()))
+    head.headers.push(("authorization", out.to_str() ?? ""))
+}
+
 /// One signed request. `path` is already encoded.
 pub fn Backend.send(b: Backend, method: str, path: str, args: Vec<(str, str)>, extra: Vec<(str, str)>, move body: Vec<u8>) -> base.HttpReply needs { base.Outbound, std.sys.Clock } fails { FsErr } {
-    let headers: Vec<(str, str)> = [("host", b.host.clone())]
+    let headers: Vec<(str, str)> = Vec.with_capacity(extra.len() + 5)
+    headers.push(("host", b.host.clone()))
     for h in extra { headers.push(h.clone()) }
     let head = base.Head { method: method.clone(), path: path.clone(), query: query_of(args), headers, length: .Some(body.len()), peer: "", tls: b.tls }
-    auth.sign(mut head, b.keys, "UNSIGNED-PAYLOAD", base.Now { mono: 0, wall: wall_ms() })
+    b.sign(mut head, args, auth.stamp_text(wall_ms()))
     let url = "${b.url}${head.path}"
     if !head.query.is_empty() { url.push("?"); url.push(head.query) }
     try { base.Outbound.call(base.HttpCall { url, head, body, timeout_ms: 120_000 })? } catch { base.Unreachable { .. } => fail FsErr { errno: EIO } }

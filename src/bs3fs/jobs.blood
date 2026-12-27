@@ -1,15 +1,21 @@
 namespace bs3fs
 
 /// How many threads run `Vfs.work`.
-pub const BACKGROUND: u64 = 10
-/// How many of them read ahead.
-const READERS: u64 = 2
+pub const BACKGROUND: u64 = 11
+/// How many of them read ahead and look at the change feed.
+const READERS: u64 = 3
 
 /// How long a waiter sleeps between looks, at most.
 const TICK_NS: u64 = 1_000_000
 
-/// Work done beside the FUSE workers: a part to upload, or a window to read ahead.
-struct Job { put: bool, ticket: u64, key: str, id: str, number: u64, body: Vec<u8>, from: u64, len: u64 }
+/// Work done beside the FUSE workers: a part to upload, a window to read ahead, or a look at the change feed.
+@derive(Copy, Eq)
+enum Work { Put, Ahead, Poll }
+
+struct Job { work: Work, ticket: u64, key: str, id: str, number: u64, body: Vec<u8>, block: BlockKey, from: u64, len: u64 }
+
+/// The block of a job that reads none.
+const NO_BLOCK: BlockKey = BlockKey { ino: 0, gen: 0, index: 0, small: false }
 
 /// How a part upload ended: its ETag, or an errno.
 struct Done { etag: str, errno: i32 }
@@ -30,8 +36,10 @@ pub fn Vfs.stop(v: Vfs) {
 }
 
 fn Vfs.run_job(v: Vfs, move job: Job) needs { base.Outbound, std.sys.Clock } {
-    let Job { put, ticket, key, id, number, body, from, len } = job
-    if put {
+    let Job { work, ticket, key, id, number, body, block, from, len } = job
+    if work == .Poll {
+        v.take_changes()
+    } else if work == .Put {
         let n = body.len()
         let done = try v.backend.upload_part(key, id, number, move body)
         let done = match done { .Ok(etag) => Done { etag: etag.clone(), errno: 0 }, .Err(e) => Done { etag: "", errno: e.errno } }
@@ -40,15 +48,15 @@ fn Vfs.run_job(v: Vfs, move job: Job) needs { base.Outbound, std.sys.Clock } {
         v.done.with { mut d => d.insert(ticket, move done) }
         let _ = v.ticks.try_send(ticket)
     } else {
-        // Read ahead: `id` is the cache key. A failure is left for the read itself to meet.
+        // Read ahead. A failure is left for the read itself to meet.
         let got = try v.backend.get_range(key, from, len)
         v.meta.with { mut m =>
             match got {
                 // A short answer isn't the window, so it isn't kept.
-                .Ok(data) => if data.len() == len { m.blocks.put(id, move data) },
+                .Ok(data) => if data.len() == len { m.blocks.put(block, move data) },
                 .Err(_) => {}
             }
-            let _ = m.loading.remove(id)
+            let _ = m.loading.remove(block)
         }
         let _ = v.ticks.try_send(ticket)
     }

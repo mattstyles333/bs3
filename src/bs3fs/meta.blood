@@ -5,7 +5,7 @@ const UNKNOWN_INO: u64 = 4_294_967_295
 const CHANGES_EVERY_MS: u64 = 1000
 
 /// `key` is below the mounted prefix and has no slash at its end. `local` means that the newest content is still here.
-struct Node { key: str, dir: bool, size: u64, mtime_ms: u64, etag: str, at_ms: u64, lookups: u64, local: bool }
+struct Node { key: str, dir: bool, size: u64, mtime_ms: u64, etag: str, at_ms: u64, lookups: u64, local: bool, gen: u64 }
 
 /// `next` is where a read in order would go on, `streak` how many came so.
 @derive(Copy)
@@ -23,16 +23,22 @@ struct Meta {
     listings: Map<u64, Listing>
     blocks: Blocks
     /// The windows on their way, by cache key, with the inode.
-    loading: Map<str, u64>
+    loading: Map<BlockKey, u64>
     last_ino: u64
     last_fh: u64
+    /// The last version number given to a node's content.
+    last_gen: u64
     cursor: u64
+    /// When the change feed was last asked, and when the last question that was answered was asked.
     polled_ms: u64
+    synced_ms: u64
+    /// A question to the change feed is queued or on its way.
+    polling: bool
 }
 
 fn Meta.new(cache_mb: u64) -> Meta {
-    let m = Meta { nodes: Map.new(), names: Map.new(), handles: Map.new(), dirs: Map.new(), listings: Map.new(), blocks: Blocks.new(cache_mb), loading: Map.new(), last_ino: ROOT, last_fh: 0, cursor: 0, polled_ms: 0 }
-    m.nodes.insert(ROOT, Node { key: "", dir: true, size: 0, mtime_ms: 0, etag: "", at_ms: 0, lookups: 1, local: false })
+    let m = Meta { nodes: Map.new(), names: Map.new(), handles: Map.new(), dirs: Map.new(), listings: Map.new(), blocks: Blocks.new(cache_mb), loading: Map.new(), last_ino: ROOT, last_fh: 0, last_gen: 0, cursor: 0, polled_ms: 0, synced_ms: 0, polling: false }
+    m.nodes.insert(ROOT, Node { key: "", dir: true, size: 0, mtime_ms: 0, etag: "", at_ms: 0, lookups: 1, local: false, gen: 0 })
     m.names.insert("", ROOT)
     m
 }
@@ -44,6 +50,7 @@ fn Meta.intern(mut m: Meta, key: str, x: Item, now: u64) -> u64 {
     if m.names.lookup(key) is .Some(ino) {
         if m.nodes.lookup(ino) is .Some(n) {
             if !n.local {
+                if n.size != x.size || n.etag != x.etag || (x.mtime_ms > 0 && n.mtime_ms != x.mtime_ms) { n.gen = m.new_gen() }
                 n.dir = x.dir
                 n.size = x.size
                 if x.mtime_ms > 0 { n.mtime_ms = x.mtime_ms }
@@ -56,9 +63,16 @@ fn Meta.intern(mut m: Meta, key: str, x: Item, now: u64) -> u64 {
     }
     m.last_ino += 1
     let ino = m.last_ino
-    m.nodes.insert(ino, Node { key: key.clone(), dir: x.dir, size: x.size, mtime_ms: x.mtime_ms, etag: x.etag.clone(), at_ms: now, lookups: 0, local: false })
+    let gen = m.new_gen()
+    m.nodes.insert(ino, Node { key: key.clone(), dir: x.dir, size: x.size, mtime_ms: x.mtime_ms, etag: x.etag.clone(), at_ms: now, lookups: 0, local: false, gen })
     m.names.insert(key.clone(), ino)
     ino
+}
+
+/// A number no content has had. Every change of a node's `etag`, `size` or `mtime_ms` takes one.
+fn Meta.new_gen(mut m: Meta) -> u64 {
+    m.last_gen += 1
+    m.last_gen
 }
 
 fn Meta.writing(m: Meta, ino: u64) -> bool {
@@ -112,7 +126,8 @@ fn Meta.moved(mut m: Meta, from: str, to: str) {
 }
 
 fn Meta.changed(mut m: Meta, prefix: str, c: Changes) {
-    m.cursor = c.cursor
+    // An answer that comes late doesn't take the cursor back. A reset may.
+    m.cursor = if c.reset { c.cursor } else { std.num.max(m.cursor, c.cursor) }
     if c.reset {
         m.listings.clear()
         let all: Vec<u64> = []
@@ -131,7 +146,8 @@ fn Meta.changed(mut m: Meta, prefix: str, c: Changes) {
 }
 
 fn Meta.expire(mut m: Meta, ino: u64) {
-    if m.nodes.lookup(ino) is .Some(n) { n.at_ms = 0; m.nodes.insert(ino, move n) }
+    // What is newest here isn't made older by what the server says.
+    if m.nodes.lookup(ino) is .Some(n) && !n.local { n.at_ms = 0; m.nodes.insert(ino, move n) }
 }
 
 fn parent_of(key: str) -> str {

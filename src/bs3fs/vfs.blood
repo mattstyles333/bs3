@@ -34,17 +34,30 @@ pub struct Vfs {
 pub fn Vfs.new(c: MountConfig) -> Vfs needs { base.Outbound, std.sys.Clock } fails { FsErr } {
     let backend = Backend.new(c)
     if !(c.mode is .S3) {
-        backend.native = backend.probe_native()?
-        if c.mode is .Native && !backend.native { fail FsErr { errno: EINVAL } }
+        match try backend.probe_native() {
+            .Ok(native) => backend.native = native,
+            .Err(e) => { backend.close(); fail e }
+        }
+        if c.mode is .Native && !backend.native { backend.close(); fail FsErr { errno: EINVAL } }
+    }
+    let meta = Meta.new(c.cache_mb)
+    // Starts the change feed where the server is now, so that the first poll doesn't say to forget everything.
+    // A failure is left for the first poll, which then does say that.
+    if backend.native && (try backend.changes(0)) is .Ok(at) {
+        let now = wall_ms()
+        meta.cursor = at.cursor
+        meta.polled_ms = now
+        meta.synced_ms = now
     }
     let gates: Vec<std.sync.Mutex<u64>> = []
     for i in 0..GATES { gates.push(std.sync.Mutex.new(i)) }
-    Vfs { config: c.clone(), backend, meta: std.sync.Mutex.new(Meta.new(c.cache_mb)), writes: std.sync.Mutex.new<Map<u64, Stage>>(Map.new()), gates, jobs: std.sync.Channel.new(0), reads: std.sync.Channel.new(0), uploading: std.sync.Atomic.new(0u64), done: std.sync.Mutex.new<Map<u64, Done>>(Map.new()), ticks: std.sync.Channel.new(64), tickets: std.sync.Atomic.new(1u64), buffered: std.sync.Atomic.new(0u64) }
+    Vfs { config: c.clone(), backend, meta: std.sync.Mutex.new(move meta), writes: std.sync.Mutex.new<Map<u64, Stage>>(Map.new()), gates, jobs: std.sync.Channel.new(0), reads: std.sync.Channel.new(0), uploading: std.sync.Atomic.new(0u64), done: std.sync.Mutex.new<Map<u64, Done>>(Map.new()), ticks: std.sync.Channel.new(64), tickets: std.sync.Atomic.new(1u64), buffered: std.sync.Atomic.new(0u64) }
 }
 
 pub fn Vfs.close(move v: Vfs) {
-    let Vfs { config: _, backend: _, meta, writes, gates, jobs, reads, uploading: _, done, ticks, tickets: _, buffered: _ } = v
+    let Vfs { config: _, backend, meta, writes, gates, jobs, reads, uploading: _, done, ticks, tickets: _, buffered: _ } = v
     std.Vec.drain_with(move gates) { move m => let _ = std.sync.Mutex.into_inner(move m) }
+    backend.close()
     std.sync.Channel.release(move jobs)
     std.sync.Channel.release(move reads)
     std.sync.Channel.release(move ticks)
@@ -76,17 +89,42 @@ fn Vfs.full(v: Vfs, key: str) -> str { "${v.config.prefix}$key" }
 
 fn Vfs.dir_prefix(v: Vfs, key: str) -> str { if key.is_empty() { v.config.prefix.clone() } else { "${v.config.prefix}$key/" } }
 
-/// Takes over what other clients of a BS3 server changed, at most once a second.
+/// Has what other clients of a BS3 server changed taken over, at most once a second. A worker in `work`
+/// asks, so that the caller doesn't wait. Only when names and attributes are trusted for longer than the
+/// feed may be late, and it is late, as after a pause, the caller asks itself.
 fn Vfs.poll(v: Vfs) needs { base.Outbound, std.sys.Clock } {
     if !v.backend.native { return }
     let now = wall_ms()
-    let (due, since) = v.meta.with { mut m =>
+    let (late, queue) = v.meta.with { mut m =>
         let due = now >= m.polled_ms + CHANGES_EVERY_MS
-        if due { m.polled_ms = now }
-        (due, m.cursor)
+        let late = due && v.config.attr_ttl_s * 1000 > CHANGES_EVERY_MS && now >= m.synced_ms + 2 * CHANGES_EVERY_MS
+        let queue = due && !late && !m.polling
+        if late || queue { m.polled_ms = now }
+        if queue { m.polling = true }
+        (late, queue)
     }
-    if !due { return }
-    if (try v.backend.changes(since)) is .Ok(c) { v.meta.with { mut m => m.changed(v.config.prefix, c) } }
+    if late { v.take_changes() }
+    if !queue { return }
+    let job = Job { work: .Poll, ticket: 0, key: "", id: "", number: 0, body: [], block: NO_BLOCK, from: 0, len: 0 }
+    if v.reads.try_send(move job) is .Err(_) { v.meta.with { mut m => m.polling = false } }
+}
+
+/// Asks the change feed and applies its answer.
+fn Vfs.take_changes(v: Vfs) needs { base.Outbound, std.sys.Clock } {
+    let now = wall_ms()
+    let since = v.meta.with { mut m => m.cursor }
+    let got = try v.backend.changes(since)
+    v.meta.with { mut m =>
+        match got {
+            .Ok(c) => {
+                m.changed(v.config.prefix, c)
+                m.synced_ms = std.num.max(m.synced_ms, now)
+            }
+            .Err(_) => {}
+        }
+        // A caller that asked itself may clear this early, which only lets one more question be queued.
+        m.polling = false
+    }
 }
 
 fn Vfs.stat(v: Vfs, key: str) -> Option<Item> needs { base.Outbound, std.sys.Clock } fails { FsErr } {
@@ -201,7 +239,7 @@ pub fn Vfs.setattr(v: Vfs, ino: u64, size: Option<u64>, mode: Option<u32>, mtime
         v.truncate(ino, to, fh.is_none())?
     }
     if mtime_s is .Some(t) {
-        v.meta.with { mut m => if m.nodes.lookup(ino) is .Some(n) { n.mtime_ms = t * 1000; m.nodes.insert(ino, move n) } }
+        v.meta.with { mut m => if m.nodes.lookup(ino) is .Some(n) { n.mtime_ms = t * 1000; n.gen = m.new_gen(); m.nodes.insert(ino, move n) } }
     }
     let n = v.node(ino)?
     (v.attr(ino, n), v.config.attr_ttl_s)
@@ -365,7 +403,7 @@ fn Vfs.read_staged(v: Vfs, ino: u64, offset: u64, size: u64) -> Option<Vec<u8>> 
         v.keep(ino, move s)
         return .Some(move out)
     }
-    v.commit_into(ino, move s)?
+    v.commit_into(ino, move s, false)?
     .None
 }
 
@@ -389,14 +427,13 @@ fn Vfs.read_remote(v: Vfs, ino: u64, fh: u64, n: Node, offset: u64, size: u64) -
         }
         in_order
     }
-    let windows = v.config.cache_mb * 1_048_576 >= (PREFETCH + 2) * WINDOW
-    let version = "$ino:${n.etag}:${n.size}:${n.mtime_ms}:"
+    let windows = v.config.cache_mb * 1_048_576 >= (PREFETCH + 1) * WINDOW
     let out: Vec<u8> = Vec.with_capacity(end - offset)
     let at = offset
     while at < end {
         let index = at / WINDOW
-        let window = "${version}w$index"
-        let small = "${version}s${at / SMALL}"
+        let window = BlockKey { ino, gen: n.gen, index, small: false }
+        let small = BlockKey { ino, gen: n.gen, index: at / SMALL, small: true }
         let (took, coming) = v.meta.with { mut m =>
             let took = m.blocks.read_into(window, at - index * WINDOW, end - at, mut out)
             let took = if took.is_some() { took } else { m.blocks.read_into(small, at % SMALL, end - at, mut out) }
@@ -408,18 +445,18 @@ fn Vfs.read_remote(v: Vfs, ino: u64, fh: u64, n: Node, offset: u64, size: u64) -
             continue
         }
         if coming { v.tick(); continue }
-        let got = if in_order && windows { v.fetch_window(ino, key, window, n.size, at, end, mut out)? }
-            else { v.fetch_small(key, version, n.size, at, end, mut out)? }
+        let got = if in_order && windows { v.fetch_window(key, window, n.size, at, end, mut out)? }
+            else { v.fetch_small(key, small, n.size, at, end, mut out)? }
         if got == 0 { break }
         at += got
     }
-    if in_order && windows { v.read_ahead(ino, key, version, n.size, (end - 1) / WINDOW) }
+    if in_order && windows { v.read_ahead(key, BlockKey { ino, gen: n.gen, index: (end - 1) / WINDOW, small: false }, n.size) }
     out
 }
 
 /// Fetches the window that holds `at`, keeps it as it came, and appends what `out` wants of it.
 /// While another is fetching it, waits for that.
-fn Vfs.fetch_window(v: Vfs, ino: u64, key: str, window: str, size: u64, at: u64, end: u64, mut out: Vec<u8>) -> u64 needs { base.Outbound, std.sys.Clock } fails { FsErr } {
+fn Vfs.fetch_window(v: Vfs, key: str, window: BlockKey, size: u64, at: u64, end: u64, mut out: Vec<u8>) -> u64 needs { base.Outbound, std.sys.Clock } fails { FsErr } {
     let index = at / WINDOW
     let start = index * WINDOW
     let skip = at - start
@@ -427,7 +464,7 @@ fn Vfs.fetch_window(v: Vfs, ino: u64, key: str, window: str, size: u64, at: u64,
         let (took, ours) = v.meta.with { mut m =>
             let took = m.blocks.read_into(window, skip, end - at, mut out)
             let ours = took.is_none() && !m.loading.contains(window)
-            if ours { m.loading.insert(window.clone(), ino) }
+            if ours { m.loading.insert(window, window.ino) }
             (took, ours)
         }
         if took is .Some(k) { return k }
@@ -453,8 +490,8 @@ fn Vfs.fetch_window(v: Vfs, ino: u64, key: str, window: str, size: u64, at: u64,
     }
 }
 
-/// Fetches only the small blocks that `at..end` touches, within one window.
-fn Vfs.fetch_small(v: Vfs, key: str, version: str, size: u64, at: u64, end: u64, mut out: Vec<u8>) -> u64 needs { base.Outbound, std.sys.Clock } fails { FsErr } {
+/// Fetches only the small blocks that `at..end` touches, within one window. `block` is the one of `at`.
+fn Vfs.fetch_small(v: Vfs, key: str, block: BlockKey, size: u64, at: u64, end: u64, mut out: Vec<u8>) -> u64 needs { base.Outbound, std.sys.Clock } fails { FsErr } {
     let start = (at / SMALL) * SMALL
     let want = std.num.min(size, ((end + SMALL - 1) / SMALL) * SMALL) - start
     let got = v.backend.get_range(key, start, want)?
@@ -464,27 +501,27 @@ fn Vfs.fetch_small(v: Vfs, key: str, version: str, size: u64, at: u64, end: u64,
     let from: u64 = 0
     while from < got.len() {
         let data = base.copy_of(got[from..std.num.min(from + SMALL, got.len())])
-        v.meta.with { mut m => m.blocks.put("${version}s${(start + from) / SMALL}", move data) }
+        v.meta.with { mut m => m.blocks.put(BlockKey { index: (start + from) / SMALL, ..block }, move data) }
         from += SMALL
     }
     take
 }
 
-/// Has the windows after `index` fetched, at most `PREFETCH` at a time for one file.
-fn Vfs.read_ahead(v: Vfs, ino: u64, key: str, version: str, size: u64, index: u64) {
+/// Has the windows after `last` fetched, at most `PREFETCH` at a time for one file.
+fn Vfs.read_ahead(v: Vfs, key: str, last: BlockKey, size: u64) {
     for i in 1..=PREFETCH {
-        let start = (index + i) * WINDOW
+        let start = (last.index + i) * WINDOW
         if start >= size { return }
-        let window = "${version}w${index + i}"
+        let window = BlockKey { index: last.index + i, ..last }
         let take = v.meta.with { mut m =>
             let mine: u64 = 0
-            for k in m.loading.keys_view() { if m.loading.lookup(k) == .Some(ino) { mine += 1 } }
+            for k in m.loading.keys_view() { if m.loading.lookup(k) == .Some(last.ino) { mine += 1 } }
             let take = mine < PREFETCH && !m.blocks.contains(window) && !m.loading.contains(window)
-            if take { m.loading.insert(window.clone(), ino) }
+            if take { m.loading.insert(window, last.ino) }
             take
         }
         if !take { continue }
-        let job = Job { put: false, ticket: 0, key: key.clone(), id: window.clone(), number: 0, body: [], from: start, len: std.num.min(WINDOW, size - start) }
+        let job = Job { work: .Ahead, ticket: 0, key: key.clone(), id: "", number: 0, body: [], block: window, from: start, len: std.num.min(WINDOW, size - start) }
         if v.reads.try_send(move job) is .Err(_) { v.meta.with { mut m => let _ = m.loading.remove(window) } }
     }
 }
@@ -519,14 +556,15 @@ fn Vfs.staged(v: Vfs, ino: u64, size: u64, dirty: bool) needs { std.sys.Clock } 
             n.size = size
             n.mtime_ms = now
             n.local = dirty
+            n.gen = m.new_gen()
             m.nodes.insert(ino, move n)
         }
     }
 }
 
 /// Writes the buffer to the server. It is kept while it holds the whole file, or when the write failed.
-/// The inode's gate is held.
-fn Vfs.commit_into(v: Vfs, ino: u64, move s: Stage) needs { base.Outbound, std.sys.Clock } fails { FsErr } {
+/// With `last` no writer is left, so the buffer is given away rather than copied. The inode's gate is held.
+fn Vfs.commit_into(v: Vfs, ino: u64, move s: Stage, last: bool) needs { base.Outbound, std.sys.Clock } fails { FsErr } {
     if !s.dirty { v.keep(ino, move s); return }
     let n = v.node(ino)?
     let named = v.meta.with { mut m => m.named(ino, n.key) }
@@ -535,10 +573,10 @@ fn Vfs.commit_into(v: Vfs, ino: u64, move s: Stage) needs { base.Outbound, std.s
         return
     }
     if s.id.is_empty() { s.key = v.full(n.key) }
-    let done = try v.commit(mut s)
+    let size = s.size()
+    let done = try v.commit(mut s, last)
     match done {
         .Ok((etag, whole)) => {
-            let size = s.size()
             let now = wall_ms()
             v.meta.with { mut m =>
                 if m.nodes.lookup(ino) is .Some(x) {
@@ -546,6 +584,7 @@ fn Vfs.commit_into(v: Vfs, ino: u64, move s: Stage) needs { base.Outbound, std.s
                     x.etag = etag.clone()
                     x.local = false
                     x.at_ms = now
+                    x.gen = m.new_gen()
                     m.nodes.insert(ino, move x)
                 }
                 m.touched(n.key)
@@ -579,7 +618,7 @@ fn Vfs.truncate_held(v: Vfs, ino: u64, size: u64, now_too: bool) needs { base.Ou
     } else {
         let s = v.take_stage(ino, 0)?
         if size < s.tail_start {
-            v.commit_into(ino, move s)?
+            v.commit_into(ino, move s, false)?
             v.take_stage(ino, 0)?
         } else { move s }
     }
@@ -589,7 +628,7 @@ fn Vfs.truncate_held(v: Vfs, ino: u64, size: u64, now_too: bool) needs { base.Ou
     v.staged(ino, s.size(), true)
     if !now_too { v.keep(ino, move s) }
     else {
-        v.commit_into(ino, move s)?
+        v.commit_into(ino, move s, false)?
         let writing = v.meta.with { mut m => m.writing(ino) }
         if !writing && v.take(ino) is .Some(left) { v.drop_stage(move left) }
     }
@@ -607,7 +646,7 @@ fn Vfs.write_held(v: Vfs, ino: u64, offset: u64, data: [u8]) needs { base.Outbou
     let end = offset + data.len()
     let s = v.take_stage(ino, offset)?
     if offset < s.tail_start {
-        v.commit_into(ino, move s)?
+        v.commit_into(ino, move s, false)?
         s = v.take_stage(ino, offset)?
     }
     // A streamed buffer holds no more than one part; the rest is counted as it is sent.
@@ -671,7 +710,7 @@ fn Vfs.fill(v: Vfs, mut s: Stage, at: u64, data: [u8]) needs { base.Outbound, st
 }
 
 pub fn Vfs.flush(v: Vfs, ino: u64, fh: u64) needs { base.Outbound, std.sys.Clock } fails { FsErr } {
-    v.gates[ino % GATES].with { mut _g => if v.take(ino) is .Some(s) { v.commit_into(ino, move s)? } }
+    v.gates[ino % GATES].with { mut _g => if v.take(ino) is .Some(s) { v.commit_into(ino, move s, false)? } }
 }
 
 /// The last writer to close a file writes what is left and frees the buffer.
@@ -686,7 +725,7 @@ fn Vfs.release_held(v: Vfs, ino: u64, fh: u64) needs { base.Outbound, std.sys.Cl
     }
     if others { return }
     let .Some(s) = v.take(ino) else { return }
-    let done = try v.commit_into(ino, move s)
+    let done = try v.commit_into(ino, move s, true)
     if v.take(ino) is .Some(left) {
         if left.dirty { v.discard(ino, move left) } else { v.drop_stage(move left) }
     }

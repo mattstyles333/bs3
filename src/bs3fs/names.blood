@@ -144,7 +144,7 @@ fn Vfs.move_held(v: Vfs, gate: u64, ino: u64, n: Node, to: str, overwrite: bool)
     let replaced: Vec<u64> = []
     for id in pending {
         if v.node(id)?.key == to { replaced.push(id); continue }
-        if v.take(id) is .Some(s) { v.commit_into(id, move s)? }
+        if v.take(id) is .Some(s) { v.commit_into(id, move s, false)? }
     }
     let from = if n.dir { v.dir_prefix(n.key) } else { v.full(n.key) }
     let dest = if n.dir { v.dir_prefix(to) } else { v.full(to) }

@@ -6,88 +6,120 @@ pub struct Changes { pub cursor: u64, pub reset: bool, pub keys: Vec<str> }
 pub fn Backend.probe_native(b: Backend) -> bool needs { base.Outbound, std.sys.Clock } fails { FsErr } {
     let r = b.send("GET", "/bs3/fs/v1/info", [], [], [])?
     if r.status != 200 { return false }
-    let v = try { std.json.Value.parse_bytes(r.body)? } catch { std.json.Bad { .. } => return false }
-    num_of(v, "protocol") == 1 && str_of(v, "server") == "bs3"
+    try {
+        let root = std.json.Cursor.new(r.body)
+        num_of(root, "protocol")? == 1 && str_of(root, "server")? == "bs3"
+    } catch { std.json.Bad { .. } => false }
 }
 
-fn str_of(v: std.json.Value, name: str) -> str {
-    if v.get_view(name) is .Some(x) && x.as_str() is .Some(s) { s.clone() } else { "" }
+// The answers are read as they lie, without building a tree of them. A member that is missing or of
+// another kind counts as empty; broken JSON fails.
+
+fn str_of(c: std.json.Cursor, name: str) -> str fails { std.json.Bad } {
+    let .Some(x) = c.get_field(name)? else { return "" }
+    x.as_str() ?? ""
 }
-fn num_of(v: std.json.Value, name: str) -> u64 {
-    if v.get_view(name) is .Some(x) { x.as_u64() ?? 0 } else { 0 }
+fn num_of(c: std.json.Cursor, name: str) -> u64 fails { std.json.Bad } {
+    let .Some(x) = c.get_field(name)? else { return 0 }
+    x.as_u64() ?? 0
 }
-fn flag_of(v: std.json.Value, name: str) -> bool {
-    if v.get_view(name) is .Some(x) { x.as_bool() ?? false } else { false }
+fn flag_of(c: std.json.Cursor, name: str) -> bool fails { std.json.Bad } {
+    let .Some(x) = c.get_field(name)? else { return false }
+    x.as_bool() ?? false
 }
 
-fn json_of(r: base.HttpReply) -> std.json.Value fails { FsErr } {
-    expect_ok(r)?
-    try { std.json.Value.parse_bytes(r.body)? } catch { std.json.Bad { .. } => fail FsErr { errno: EIO } }
+/// One object of `stat` or of the `files` of `readdir`, read in one pass. `dir` is from its `kind`.
+/// `.None` when its `kind` is `missing`.
+fn item_of(move object: std.json.Cursor) -> Option<Item> fails { std.json.Bad } {
+    let c = move object
+    let item = Item { key: "", dir: false, size: 0, mtime_ms: 0, etag: "" }
+    let missing = false
+    while c.next_field()? is .Some(f) {
+        if f.key_eq("key") { item.key = f.value.as_str() ?? "" }
+        else if f.key_eq("kind") {
+            let kind = f.value.as_str() ?? ""
+            item.dir = kind == "dir"
+            missing = kind == "missing"
+        }
+        else if f.key_eq("size") { item.size = f.value.as_u64() ?? 0 }
+        else if f.key_eq("mtime_ms") { item.mtime_ms = f.value.as_u64() ?? 0 }
+        else if f.key_eq("etag") { item.etag = (f.value.as_str() ?? "").replace("\"", "") }
+    }
+    if missing { return .None }
+    .Some(move item)
 }
 
 fn post_json(b: Backend, what: str, move body: std.bytes.Bytes) -> base.HttpReply needs { base.Outbound, std.sys.Clock } fails { FsErr } {
     b.send("POST", "/bs3/fs/v1/$what", [], [("content-type", "application/json")], std.bytes.Bytes.into_vec(move body))?
 }
 
-fn begin(b: Backend) -> std.bytes.Bytes {
-    let out = std.bytes.Bytes.new()
+/// The start of a request body, with room for `more` bytes of members.
+fn begin(b: Backend, more: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(more + b.bucket.len())
     out.push_str("{\"bucket\":")
     std.json.push_str(mut out, b.bucket)
     out
 }
 
+fn stat_of(body: [u8]) -> Option<Item> fails { std.json.Bad } {
+    item_of(std.json.Cursor.new(body).field("entries")?.index(0)?)?
+}
+
 /// `.None` when there is neither an object nor anything below `key/`.
 pub fn Backend.stat_native(b: Backend, key: str) -> Option<Item> needs { base.Outbound, std.sys.Clock } fails { FsErr } {
-    let body = begin(b)
+    let body = begin(b, 128 + key.len())
     body.push_str(",\"keys\":[")
     std.json.push_str(mut body, key)
     body.push_str("]}")
-    let v = json_of(post_json(b, "stat", move body)?)?
-    let .Some(entries) = v.get_view("entries") else { fail FsErr { errno: EIO } }
-    let .Some(e) = entries.at_view(0) else { fail FsErr { errno: EIO } }
-    let kind = if e.get_view("kind") is .Some(k) { k.as_str() ?? "" } else { "" }
-    if kind == "missing" { return .None }
-    let size = if e.get_view("size") is .Some(x) { x.as_u64() ?? 0 } else { 0 }
-    let mtime_ms = if e.get_view("mtime_ms") is .Some(x) { x.as_u64() ?? 0 } else { 0 }
-    let etag = if e.get_view("etag") is .Some(x) { (x.as_str() ?? "").replace("\"", "") } else { "" }
-    .Some(Item { key: key.clone(), dir: kind == "dir", size, mtime_ms, etag })
+    let r = post_json(b, "stat", move body)?
+    expect_ok(r)?
+    let found = try { stat_of(r.body)? } catch { std.json.Bad { .. } => fail FsErr { errno: EIO } }
+    // The answer's key is the one asked for.
+    if found is .Some(x) { return .Some(Item { key: key.clone(), ..x.clone() }) }
+    .None
+}
+
+fn page_of(body: [u8]) -> Page fails { std.json.Bad } {
+    let root = std.json.Cursor.new(body)
+    let items: Vec<Item> = []
+    if root.get_field("dirs")? is .Some(found) {
+        let dirs = found
+        while dirs.next_elem()? is .Some(d) { items.push(Item { key: d.as_str() ?? "", dir: true, size: 0, mtime_ms: 0, etag: "" }) }
+    }
+    if root.get_field("files")? is .Some(found) {
+        let files = found
+        while files.next_elem()? is .Some(f) { if item_of(f.clone())? is .Some(x) { items.push(x.clone()) } }
+    }
+    let next = if flag_of(root, "more")? { str_of(root, "next")? } else { "" }
+    Page { items, next }
 }
 
 pub fn Backend.readdir_native(b: Backend, prefix: str, after: str) -> Page needs { base.Outbound, std.sys.Clock } fails { FsErr } {
-    let body = begin(b)
+    let body = begin(b, 256 + prefix.len() + after.len())
     body.push_str(",\"prefix\":")
     std.json.push_str(mut body, prefix)
     body.push_str(",\"after\":")
     std.json.push_str(mut body, after)
     body.push_str(",\"max\":1000}")
-    let v = json_of(post_json(b, "readdir", move body)?)?
-    let items: Vec<Item> = []
-    if v.get_view("dirs") is .Some(dirs) {
-        for i in 0..dirs.len() {
-            if dirs.at_view(i) is .Some(d) { items.push(Item { key: (d.as_str() ?? "").clone(), dir: true, size: 0, mtime_ms: 0, etag: "" }) }
-        }
+    let r = post_json(b, "readdir", move body)?
+    expect_ok(r)?
+    try { page_of(r.body)? } catch { std.json.Bad { .. } => fail FsErr { errno: EIO } }
+}
+
+fn changes_of(body: [u8]) -> Changes fails { std.json.Bad } {
+    let root = std.json.Cursor.new(body)
+    let keys: Vec<str> = []
+    if root.get_field("keys")? is .Some(found) {
+        let list = found
+        while list.next_elem()? is .Some(k) { keys.push(k.as_str() ?? "") }
     }
-    if v.get_view("files") is .Some(files) {
-        for i in 0..files.len() {
-            let .Some(f) = files.at_view(i) else { continue }
-            let key = if f.get_view("key") is .Some(x) { (x.as_str() ?? "").clone() } else { "" }
-            let size = if f.get_view("size") is .Some(x) { x.as_u64() ?? 0 } else { 0 }
-            let mtime_ms = if f.get_view("mtime_ms") is .Some(x) { x.as_u64() ?? 0 } else { 0 }
-            let etag = if f.get_view("etag") is .Some(x) { (x.as_str() ?? "").replace("\"", "") } else { "" }
-            items.push(Item { key, dir: false, size, mtime_ms, etag })
-        }
-    }
-    let next = if flag_of(v, "more") { str_of(v, "next") } else { "" }
-    Page { items, next }
+    Changes { cursor: num_of(root, "cursor")?, reset: flag_of(root, "reset")?, keys }
 }
 
 pub fn Backend.changes(b: Backend, since: u64) -> Changes needs { base.Outbound, std.sys.Clock } fails { FsErr } {
-    let v = json_of(b.send("GET", "/bs3/fs/v1/changes", [("bucket", b.bucket.clone()), ("since", "$since"), ("max", "1000")], [], [])?)?
-    let keys: Vec<str> = []
-    if v.get_view("keys") is .Some(list) {
-        for i in 0..list.len() { if list.at_view(i) is .Some(k) { keys.push((k.as_str() ?? "").clone()) } }
-    }
-    Changes { cursor: num_of(v, "cursor"), reset: flag_of(v, "reset"), keys }
+    let r = b.send("GET", "/bs3/fs/v1/changes", [("bucket", b.bucket.clone()), ("since", "$since"), ("max", "1000")], [], [])?
+    expect_ok(r)?
+    try { changes_of(r.body)? } catch { std.json.Bad { .. } => fail FsErr { errno: EIO } }
 }
 
 @derive(Copy)
@@ -95,7 +127,7 @@ pub struct Move { pub prefix: bool, pub overwrite: bool }
 
 /// False when the server won't move it at once: too many keys, or a bucket with versions or replication.
 pub fn Backend.rename_native(b: Backend, from: str, to: str, how: Move) -> bool needs { base.Outbound, std.sys.Clock } fails { FsErr } {
-    let body = begin(b)
+    let body = begin(b, 128 + from.len() + to.len())
     body.push_str(",\"from\":")
     std.json.push_str(mut body, from)
     body.push_str(",\"to\":")

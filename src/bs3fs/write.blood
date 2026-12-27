@@ -6,7 +6,7 @@ const LOADED_MAX: u64 = 268_435_456
 const BUFFERED_MAX: u64 = 536_870_912
 const PARTS_MAX: u64 = 10_000
 /// The part uploads of one file that may be on their way at once.
-const IN_FLIGHT: u64 = 4
+const IN_FLIGHT: u64 = 8
 
 /// A part on its way: its job, and its place in `parts`.
 @derive(Copy)
@@ -82,17 +82,19 @@ fn Vfs.send_part(v: Vfs, mut s: Stage, n: u64) needs { base.Outbound, std.sys.Cl
     s.pending.push(Flight { ticket, index: s.parts.len() })
     s.parts.push("")
     s.tail_start += n
-    let job = Job { put: true, ticket, key: s.key.clone(), id: s.id.clone(), number: s.parts.len(), body: move body, from: 0, len: 0 }
+    let job = Job { work: .Put, ticket, key: s.key.clone(), id: s.id.clone(), number: s.parts.len(), body: move body, block: NO_BLOCK, from: 0, len: 0 }
     if v.jobs.try_send(move job) is .Err(_) { s.failed = EIO; s.pending.clear(); fail FsErr { errno: EIO } }
 }
 
-/// Writes the whole object. The ETag, and whether the buffer still holds all of the file.
-fn Vfs.commit(v: Vfs, mut s: Stage) -> (str, bool) needs { base.Outbound, std.sys.Clock } fails { FsErr } {
+/// Writes the whole object. The ETag, and whether the buffer still holds all of the file. With `last`
+/// the buffer isn't needed after this, whether it works or not, so a single PUT takes it.
+fn Vfs.commit(v: Vfs, mut s: Stage, last: bool) -> (str, bool) needs { base.Outbound, std.sys.Clock } fails { FsErr } {
     if s.failed != 0 { fail FsErr { errno: s.failed } }
     if s.id.is_empty() && s.tail.len() <= PART {
-        let etag = v.backend.put(s.key, s.tail.clone())?
+        let body = if last { std.mem.replace(mut s.tail, []) } else { s.tail.clone() }
+        let etag = v.backend.put(s.key, move body)?
         s.dirty = false
-        return (etag, true)
+        return (etag, !last)
     }
     if s.id.is_empty() { s.id = v.backend.start_upload(s.key)? }
     s.streaming = false
