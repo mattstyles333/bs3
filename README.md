@@ -8,14 +8,14 @@ BS3 is a fork of [**s0** by subplanehq](https://github.com/subplanehq/s0), under
 
 ## Benchmarks
 
-**Is BS3 faster? In our single-machine tests, mostly yes:** small, range, image and shard reads were 2.3×–11× faster than MinIO (model loads about 1.5×–1.7×), and `bs3 mount` listed directories 24×–39× faster than `s3fs`. Where it isn't, we say so below. Figures are means of 2 rounds with no errors; [test setup and caveats](#test-setup).
+**Is BS3 faster? In our single-machine tests, mostly yes:** small, range, image and shard reads were 2.3×–11× faster than MinIO (model loads and checkpoint restore about 1.5×–1.7×), and `bs3 mount` listed directories 24×–39× faster than `s3fs`. Where it isn't, we say so below. Figures are means of 2 rounds with no errors; [test setup and caveats](#test-setup).
 
 ### S3 object store: BS3 vs MinIO & Garage
 
-- **Reads:** **3.3×–11× faster than MinIO** on small, range and image reads, and 2.3× on 128 MiB shards. **3.5×–22× faster than Garage** across the same reads.
-- **Writes under load:** **1.5×–4.3× faster than MinIO** and **1.7×–8.5× faster than Garage** (4 KB at 64–256 connections against MinIO, at 256 against Garage, and 115 KB images), while syncing more: BS3 does 3 `fdatasync` per 4 KiB PUT, MinIO 1, Garage by default 0.
+- **Reads:** **3×–11× faster than MinIO** on small, range and image reads, and 2.3× on 128 MiB shards. **3.5×–22× faster than Garage** across the same reads.
+- **Writes under load:** **1.5×–4.3× faster than MinIO** and **1.7×–8.5× faster than Garage** (many concurrent 4 KB writes, images and large objects), while syncing more: BS3 does 3 `fdatasync` per 4 KiB PUT, MinIO 1, Garage by default 0.
 - **Listing and tail latency:** **12× faster than MinIO** at listing 20,000 keys (0.57 s vs 6.7 s), and **47× lower read p99 while a checkpoint is being written** (164 ms vs 7.7 s; Garage 83 s).
-- **Footprint:** **5× less peak memory and a 12× smaller binary** than MinIO (161 MB vs 816 MB RAM; 8.7 MB vs 106 MB).
+- **Footprint:** **5× less peak memory and a 12× smaller binary** than MinIO (161 MiB vs 816 MiB peak RAM under the large-object load; 8.7 MiB vs 106 MiB binary).
 
 "vs" columns say how many times better BS3 is: more throughput, or less time, latency or memory.
 
@@ -33,7 +33,7 @@ BS3 is a fork of [**s0** by subplanehq](https://github.com/subplanehq/s0), under
 | Save checkpoint, 8 writers (MB/s) | **376** | 152 | 121 | 2.5× | 3.1× |
 | Load 2 GiB model, 8 readers (MB/s) | **790** | 491 | 185 | 1.6× | 4.3× |
 | Read p99 during checkpoint (ms) | **164** | 7,715 | 83,416 | 47× | 509× |
-| Peak server RAM (MB) | **161** | 816 | 314 | 5.1× | 2.0× |
+| Peak server RAM (MiB) | **161** | 816 | 314 | 5.1× | 2.0× |
 
 **Trade-off:** with few connections, 4 KB writes are no big win. On one connection BS3 is about even with MinIO (69 vs 73 op/s; at 16 connections 488 vs 426), while Garage's default reaches 280 op/s on one connection because it writes only to the page cache, with no `fsync`.
 
@@ -43,7 +43,7 @@ BS3 is a fork of [**s0** by subplanehq](https://github.com/subplanehq/s0), under
 
 With BS3 behind it, against `s3fs` on MinIO or Garage:
 
-- **24×–39× faster `ls -la`** (19 ms vs 443 ms and 720 ms) and **20×–41× faster renames** (29 ms for a 64 MiB file, 67 ms for a 100-file folder: an atomic rename on the server, not copy and delete).
+- **24×–39× faster `ls -la`** (19 ms vs 443 ms and 720 ms) and **20×–41× faster renames** (29 ms for a 64 MiB file, 67 ms for a 100-file folder: an atomic rename on the server, not copy and delete). A smaller 16 MiB file renames 13× faster than on MinIO and 3.1× faster than on Garage (21 ms vs 283 ms and 66 ms).
 - **11×–38× faster small reads**, about **4× faster concurrent small writes**, **2.2×–9.3× faster random 16 KB reads** and **1.7×–2.8× faster 64 MiB writes**, using **2.4×–3.4× less CPU**.
 
 With the same MinIO server behind both, `bs3 mount` still beats `s3fs` by **5.7×** on cold small reads, **4.0×** on concurrent small writes, **2.4×** on `ls`, **1.9×** on 64 MiB writes and **1.3×** on 64 MiB reads.
@@ -60,17 +60,17 @@ With the same MinIO server behind both, `bs3 mount` still beats `s3fs` by **5.7�
 | Rename 100-file folder (ms) | **67** | 2,095 | 2,762 | 1,364 | 41× |
 | Delete 100 files (op/s) | 40 | **317** | 189 | 105 | 0.21× |
 | Mount CPU total (s) | 1.6 | **1.3** | 3.9 | 5.5 | 2.4× |
-| Mount peak RAM (MB) | 83 | 74 | 18 | **18** | 0.21× |
+| Mount peak RAM (MiB) | 83 | 74 | 18 | **18** | 0.21× |
 
-**Trade-off:** `bs3 mount` uses more memory than `s3fs` (74–83 MB with `--cache-mb 64`; the default is 32) for its read cache. Deleting single files is slower on BS3 (40 op/s), which syncs every delete to disk; on MinIO, `bs3 mount` deletes 1.7× faster than `s3fs`, but its random reads there are slower (461 vs 714 op/s).
+**Trade-off:** `bs3 mount` uses more memory than `s3fs` (74–83 MiB with `--cache-mb 64`; the default is 32) for its read cache. Deleting single files is slower on BS3 (40 op/s), which syncs every delete to disk; on MinIO, `bs3 mount` deletes 1.7× faster than `s3fs`, but its random reads there are slower (461 vs 714 op/s).
 
 <a id="test-setup"></a>
 <details>
 <summary>Test setup, durability and caveats</summary>
 
-- **Run:** 2026-12-27, one Linux x86_64 host, ext4, loopback HTTP (no TLS or encryption), one copy of the data. Pinned to 6 idle CPU cores: 2 server and 4 client (S3); 2 server, 2 FUSE and 2 client (mount).
+- **Run:** 2026-12-27, one Linux x86_64 host, ext4, loopback HTTP (no TLS or encryption), one copy of the data. Pinned to 6 quiet CPU cores: 2 server and 4 client (S3); 2 server, 2 FUSE and 2 client (mount). `bs3 mount` ran with `--cache-mb 64 --attr-ttl 10 --workers 8`, `s3fs` with `stat_cache_expire=10`.
 - **Method:** 2 interleaved rounds, BS3, MinIO, Garage and then reversed. The page cache was dropped with `posix_fadvise` between phases of the large-object and mount tests. No errors in any run.
-- **Versions and binary sizes:** BS3 (Blood 0.0.25, `--release --opt 3 --lto thin`, 8.7 MB); MinIO `RELEASE.2026-12-21T00-09-29Z` (106 MB); Garage 2.6.0 (LMDB, `replication_factor = 1`, 68 MB); `s3fs-fuse` 1.93.
+- **Versions and binary sizes:** BS3 (Blood 0.0.25, `--release --opt 3 --lto thin`, 8.7 MiB); MinIO `RELEASE.2026-12-21T00-09-29Z` (106 MiB); Garage 2.6.0 (LMDB, `replication_factor = 1`, 68 MiB); `s3fs-fuse` 1.93.
 - **Durability** (checked with `strace`): BS3 does 3 `fdatasync` per 4 KiB PUT, more for some larger objects; MinIO on one drive does 1; Garage by default (`metadata_fsync = false`, `data_fsync = false`) does 0, and about 22 with both on.
 - **Caveats:** one shared machine; no TLS, encryption, real network, multi-node cluster or long runs. The two rounds sometimes differed by more than 4×, so treat small gaps as noise.
 
