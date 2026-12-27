@@ -91,7 +91,7 @@ const RULES = {
     <MaxAgeSeconds>3600</MaxAgeSeconds>
   </CORSRule>
 </CORSConfiguration>`],
-  website: ["Static website", "Serve this bucket as a website. Visitors can read only what a policy lets everyone read.", `<WebsiteConfiguration>
+  website: ["Static website", "Anyone who can reach the website can read every object, whatever the policy or public access block says. Needs a web domain or a custom domain.", `<WebsiteConfiguration>
   <IndexDocument>
     <Suffix>index.html</Suffix>
   </IndexDocument>
