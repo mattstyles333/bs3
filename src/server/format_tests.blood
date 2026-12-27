@@ -1,6 +1,8 @@
 /// What is stored, or sent between machines, must stay readable for the release before. So new variants only go at the end of
 /// an enum, old types never get a new field, and nothing new is used before `Cluster.level` says that all machines know it.
 /// When a number here changes, first make sure of that, and raise `control.LEVEL` and `RELEASE`.
+/// The numbers also depend on how `std.Draw` draws values (0.0.24 draws `str` differently). Before taking new ones after a
+/// toolchain change, decode bytes written by the old toolchain with the new one and encode them again: they must be equal.
 namespace server
 
 priv fn shape<T: std.Draw + bind.Pack>() -> u32 {
@@ -16,17 +18,17 @@ priv fn shape<T: std.Draw + bind.Pack>() -> u32 {
 
 /// `BlobReq.Blocks` came later, but never leaves its machine.
 test "machines send each other what level 3 has" {
-    assert [shape<base.MetaReq>(), shape<base.MetaRsp>(), shape<base.BlobReq>(), shape<base.BlobRsp>()] == [1061451592u32, 3582575742, 3249899365, 3428716966]
-    assert [shape<base.DiskReq>(), shape<base.DiskRsp>(), shape<base.RaftMsg>(), shape<base.ControlMsg>()] == [3969704203u32, 2269825028, 2576771296, 2263570023]
-    assert [shape<base.RepairMsg>(), shape<base.AdminReq>(), shape<base.AdminRsp>(), shape<base.Addr>()] == [3767016443u32, 272522150, 2534597986, 3890878899]
-    assert [shape<base.Class>(), shape<wire.Card>(), shape<wire.Mode>()] == [3812642912u32, 572906698, 3812642912]
+    assert [shape<base.MetaReq>(), shape<base.MetaRsp>(), shape<base.BlobReq>(), shape<base.BlobRsp>()] == [171353359u32, 990543377, 2799599290, 213732105]
+    assert [shape<base.DiskReq>(), shape<base.DiskRsp>(), shape<base.RaftMsg>(), shape<base.ControlMsg>()] == [2664492494u32, 23859647, 4282149234, 576862954]
+    assert [shape<base.RepairMsg>(), shape<base.AdminReq>(), shape<base.AdminRsp>(), shape<base.Addr>()] == [2355084663u32, 274909462, 380409657, 3890878899]
+    assert [shape<base.Class>(), shape<wire.Card>(), shape<wire.Mode>()] == [3812642912u32, 601673687, 3812642912]
 }
 
 test "disks hold what level 3 has" {
-    assert [shape<base.Entry>(), shape<base.Cluster>(), shape<base.Object>(), shape<base.Part>()] == [493141468u32, 4281000240, 3074829536, 513617329]
-    assert [shape<base.Bucket>(), shape<base.Doc>(), shape<base.Fault>(), shape<meta.Effect>()] == [3449295322u32, 1913701105, 3631822643, 4151084436]
-    assert [shape<meta.Fate>(), shape<meta.Rest>(), shape<wal.Head>(), shape<wal.Rec>()] == [902305781u32, 2912441737, 4219310652, 4194809256]
-    assert [shape<wal.Slip>(), shape<restore.Seal>(), shape<Label>(), shape<Saved>()] == [4111786325u32, 1484269601, 3811341153, 1117889600]
-    assert [shape<auth.User>(), shape<auth.Key>(), shape<auth.Group>(), shape<auth.Policy>()] == [3722109659u32, 1358587680, 2335189545, 1245949254]
-    assert [shape<auth.Session>()] == [2272822362u32]
+    assert [shape<base.Entry>(), shape<base.Cluster>(), shape<base.Object>(), shape<base.Part>()] == [1949809801u32, 2498360893, 858979341, 783555385]
+    assert [shape<base.Bucket>(), shape<base.Doc>(), shape<base.Fault>(), shape<meta.Effect>()] == [2328570693u32, 3388904577, 3923801557, 3832230589]
+    assert [shape<meta.Fate>(), shape<meta.Rest>(), shape<wal.Head>(), shape<wal.Rec>()] == [902305781u32, 376072137, 4219310652, 4261697740]
+    assert [shape<wal.Slip>(), shape<restore.Seal>(), shape<Label>(), shape<Saved>()] == [4111786325u32, 1484269601, 746307836, 1865677160]
+    assert [shape<auth.User>(), shape<auth.Key>(), shape<auth.Group>(), shape<auth.Policy>()] == [2757089385u32, 698541871, 729762546, 3475557030]
+    assert [shape<auth.Session>()] == [3888382073u32]
 }

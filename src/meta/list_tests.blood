@@ -7,7 +7,8 @@ priv fn serve(mut w: Shop, move first: Vec<(base.Addr, u64, base.Msg)>) {
     let todo = move first
     while !todo.is_empty() {
         let out = base.Out.new(ME)
-        for (from, id, msg) in std.mem.take(mut todo) { base.Actor.on_mail(mut w.a, w.now, base.Mail { from, to: ME, id, class: .Read, msg: move msg }, mut out) }
+        let now_mail = std.mem.take(mut todo)
+        for (from, id, msg) in move now_mail { base.Actor.on_mail(mut w.a, w.now, base.Mail { from, to: ME, id, class: .Read, msg: move msg }, mut out) }
         todo = answers(mut w, move out)
     }
 }

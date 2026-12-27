@@ -5,7 +5,7 @@
 set -eu
 cd "$(dirname "$0")"
 PATH="$HOME/.blood/bin:$PATH"
-want="blood 0.0.22"
+want="blood 0.0.24"
 case "$(blood --version)" in "$want "*) ;; *) echo "need $want, from https://github.com/anomalyco/blood" >&2; exit 1 ;; esac
 if [ "${1:-}" = --main ]; then
     git diff --quiet HEAD || { echo "commit your changes first" >&2; exit 1; }
@@ -30,12 +30,14 @@ optimized() { # GROUP PART...
     db=.blood/store-$1; shift
     blood --db "$db" test $(printf 'src/%s ' "$@") --release
 }
+# Keep the main store in .blood, where `seed` copies it from. 0.0.24 would put it under ~/.cache.
 blood pkg fetch
-blood check
+main=.blood/store-main
+blood --db $main check
 if [ $# -gt 0 ]; then
     for part in "$@"; do
         find_store "$part"
-        if [ -n "$store" ]; then seed "$store"; optimized "$store" "$part"; else blood test "src/$part"; fi
+        if [ -n "$store" ]; then seed "$store"; optimized "$store" "$part"; else blood --db $main test "src/$part"; fi
     done
     exit
 fi
@@ -48,7 +50,7 @@ rest() {
         part=$(basename "$dir"); find_store "$part"
         [ -n "$store" ] || parts="$parts src/$part"
     done
-    blood test $parts && blood build server.main -o .blood/bs3 && ln -sf bs3 .blood/s0
+    blood --db $main test $parts && blood --db $main build server.main -o .blood/bs3 && ln -sf bs3 .blood/s0
 }
 start() { log=$logs/$1; shift; { "$@" > "$log" 2>&1 && touch "$log.ok"; } & }
 for name in $(seq "$(echo "$groups" | tr '|' '\n' | wc -l)"); do seed "$name"; done

@@ -284,7 +284,8 @@ impl<M: base.Actor> Crew for DiskStore<M> {
     fn errands(mut c: DiskStore<M>) -> Vec<Errand> {
         let all: Vec<Errand> = []
         for j in move migrate.jobs(mut c.mover) { let n = j.id; all.push(Errand { role: .Migrate, n, ask: .Copy { job: move j } }) }
-        for j in notify.jobs(mut c.teller) { all.push(Errand { role: .Notify, n: j.n, ask: .Call { call: move j.call } }) }
+        let jobs = notify.jobs(mut c.teller)
+        for j in move jobs { all.push(Errand { role: .Notify, n: j.n, ask: .Call { call: move j.call } }) }
         for j in move replicate.jobs(mut c.copier) { let n = j.id; all.push(Errand { role: .Replicate, n, ask: .Copy { job: move j } }) }
         all
     }

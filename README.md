@@ -8,7 +8,7 @@ BS3 is a fork of [**s0** by subplanehq](https://github.com/subplanehq/s0), under
 
 ## One machine
 
-Needs Linux (x86-64-v3) and Blood 0.0.22.
+Needs Linux (x86-64-v3) and Blood 0.0.24.
 
 ```sh
 blood pkg fetch && blood build server.main -o bs3
