@@ -177,7 +177,7 @@ priv fn fs_start(mut a: S3, mut o: Op, now: base.Now, mut out: base.Out) fails {
     if a.level < 3 { fail base.s3("NotImplemented") }
     let parsed: Result<FsCall, base.Fault> = try { fs_call(o)? }
     let call = match move parsed { .Ok(c) => c, .Err(f) => return fs_fail(mut a, mut o, f, mut out) }
-    let (name, second): (str, base.MetaReq) = match move call {
+    let (name, second): (str, base.MetaReq) = match call {
         .Info => return json_reply(mut a, mut o, 200, fsapi.info_json(), mut out),
         .Stat { q } => (q.bucket.clone(), .LookupMany { bucket: q.bucket.clone(), keys: q.keys.clone(), docs: o.docs }),
         .Readdir { q } => (q.bucket.clone(), .List { q: base.ListReq { kind: .Keys, bucket: q.bucket.clone(), prefix: q.prefix.clone(), delimiter: std.bytes.of_str("/"), after: q.after.clone(), after_id: "", max: q.max }, docs: o.docs }),
@@ -186,6 +186,7 @@ priv fn fs_start(mut a: S3, mut o: Op, now: base.Now, mut out: base.Out) fails {
         .Rename { q } => (q.bucket.clone(), .GetBucket { name: q.bucket.clone() }),
     }
     o.r.bucket = name.clone()
+    o.fs = .Some(move call)
     ask(mut a, mut o, .Fs, [base.MetaReq.GetBucket { name }, move second], now, mut out)
 }
 
@@ -202,7 +203,7 @@ priv fn fs_resume(mut a: S3, mut o: Op, move all: Vec<base.MetaRsp>, now: base.N
     let name = o.r.bucket.clone()
     let denied = refuse("AccessDenied", "Access Denied")
     if auth.seen(o.r.head, "x-amz-expected-bucket-owner") is .Some(owner) && owner != b.owner { return fs_fail(mut a, mut o, denied, mut out) }
-    let call = fs_call(o)?
+    let .Some(call) = std.mem.replace(mut o.fs, .None) else { fail base.s3("InternalError") }
     o.judged = true
     match move call {
         .Info => fail base.s3("InternalError"),
@@ -210,26 +211,33 @@ priv fn fs_resume(mut a: S3, mut o: Op, move all: Vec<base.MetaRsp>, now: base.N
             for k in q.keys {
                 if !fs_may(mut a, o, .GetObject, name, k, settings) && !fs_may(mut a, o, .ListObjects, name, k, settings) { return fs_fail(mut a, mut o, denied, mut out) }
             }
-            let .FoundMany { at, rows } = all[1] else { return fs_fail(mut a, mut o, fault_of(all[1]), mut out) }
+            let (at, rows) = match std.mem.replace(mut all[1], .Ok) {
+                .FoundMany { at, rows } => (at, move rows),
+                other => return fs_fail(mut a, mut o, fault_of(other), mut out),
+            }
             let entries: Vec<meta.StatEntry> = []
-            for r in rows { entries.push(meta.StatEntry { key: r.key.clone(), kind: r.kind.clone(), size: r.size, mtime_ms: r.mtime_ms, etag: r.etag.clone() }) }
+            for r in move rows { entries.push(meta.StatEntry { key: move r.key, kind: move r.kind, size: r.size, mtime_ms: r.mtime_ms, etag: move r.etag }) }
             json_reply(mut a, mut o, 200, fsapi.stat_json(at, entries), mut out)
         }
         .Readdir { q } => {
             if !fs_may(mut a, o, .ListObjects, name, q.prefix, settings) { return fs_fail(mut a, mut o, denied, mut out) }
-            let .Page { page: p } = all[1] else { return fs_fail(mut a, mut o, fault_of(all[1]), mut out) }
-            let dirs: Vec<Vec<u8>> = []
-            for d in p.prefixes { dirs.push(d.clone()) }
+            let p = match std.mem.replace(mut all[1], .Ok) {
+                .Page { page } => move page,
+                other => return fs_fail(mut a, mut o, fault_of(other), mut out),
+            }
             let files: Vec<fsapi.File> = []
-            for r in p.rows { files.push(fsapi.File { key: r.key.clone(), size: r.obj.size, mtime_ms: r.obj.modified_ms, etag: r.obj.etag.clone() }) }
+            for r in move p.rows { files.push(fsapi.File { key: move r.key, size: r.obj.size, mtime_ms: r.obj.modified_ms, etag: move r.obj.etag }) }
             // `cursor` is where the change feed stands before anything this listing may miss.
-            json_reply(mut a, mut o, 200, fsapi.readdir_json(fsapi.Listing { cursor: 0, more: p.more, next: p.next.clone(), dirs: move dirs, files: move files }), mut out)
+            json_reply(mut a, mut o, 200, fsapi.readdir_json(fsapi.Listing { cursor: 0, more: p.more, next: move p.next, dirs: move p.prefixes, files: move files }), mut out)
         }
         .Changes { q } => {
             let _ = q.since
             if !fs_may(mut a, o, .ListObjects, name, [], settings) { return fs_fail(mut a, mut o, denied, mut out) }
-            let .Changes { at, reset, keys } = all[1] else { return fs_fail(mut a, mut o, fault_of(all[1]), mut out) }
-            json_reply(mut a, mut o, 200, fsapi.changes_json(meta.ChangeFeed { cursor: at, reset, keys: keys.clone() }), mut out)
+            let feed = match std.mem.replace(mut all[1], .Ok) {
+                .Changes { at, reset, keys } => meta.ChangeFeed { cursor: at, reset, keys: move keys },
+                other => return fs_fail(mut a, mut o, fault_of(other), mut out),
+            }
+            json_reply(mut a, mut o, 200, fsapi.changes_json(feed), mut out)
         }
         .Rename { q } => {
             // A rule that names single keys can't be checked against a whole directory, so only those who may do

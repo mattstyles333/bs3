@@ -30,16 +30,28 @@ priv const LAST_MS: u64 = 253402300799000
 pub fn http_date(ms: u64) -> str {
     let s = (if ms > LAST_MS { LAST_MS } else { ms }) / 1000
     let (y, m, d) = civil(s / 86400)
-    let out = "${DAYS[(s / 86400 + 3) % 7]}, "
-    push2(mut out, d)
-    out.push(" ${MONTHS[m - 1]} $y ")
-    push2(mut out, s / 3600 % 24)
-    out.push(":")
-    push2(mut out, s / 60 % 60)
-    out.push(":")
-    push2(mut out, s % 60)
-    out.push(" GMT")
-    out
+    let out = std.bytes.Bytes.with_capacity(29)
+    out.push_str(DAYS[(s / 86400 + 3) % 7])
+    out.push_str(", ")
+    two(mut out, d)
+    out.push_byte(' ')
+    out.push_str(MONTHS[m - 1])
+    out.push_byte(' ')
+    out.push_u64(y)
+    out.push_byte(' ')
+    two(mut out, s / 3600 % 24)
+    out.push_byte(':')
+    two(mut out, s / 60 % 60)
+    out.push_byte(':')
+    two(mut out, s % 60)
+    out.push_str(" GMT")
+    (move out).into_str_lossy()
+}
+
+/// Two digits of a number below 100.
+priv fn two(mut o: std.bytes.Bytes, n: u64) {
+    o.push_byte('0' + (n / 10).to_u8())
+    o.push_byte('0' + (n % 10).to_u8())
 }
 
 priv fn number(s: str) -> Option<u64> {

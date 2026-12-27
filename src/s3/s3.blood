@@ -64,6 +64,8 @@ priv struct Op {
     moved: u64
     started: bool = false
     site: Option<Site> = .None
+    /// The parsed request of `/bs3/fs/v1/*`, between asking and answering.
+    fs: Option<FsCall> = .None
     done: bool = false
 }
 
@@ -85,6 +87,9 @@ pub struct S3 {
     ring: crypt.Ring
     pool: std.crypto.HmacSha256
     drawn: u64
+    /// Seeds of `next_token`, from `pool`.
+    tok_a: u64
+    tok_b: u64
     leader: u32
     voters: Vec<u32>
     pub level: u32
@@ -114,9 +119,11 @@ pub struct S3 {
 }
 
 pub fn S3.new(me: base.Addr, move dir: auth.Directory, move ring: crypt.Ring, seed: u64) -> S3 {
-    S3 { me, latency: Map.new(), domain: "", web_domain: "", domains: [], dir: move dir, memo: auth.Memo.new(), ring: move ring, pool: std.crypto.HmacSha256.new(std.bytes.of_str("s0 s3 $seed ${me.node} ${me.lane}")), drawn: 0,
+    let a = S3 { me, latency: Map.new(), domain: "", web_domain: "", domains: [], dir: move dir, memo: auth.Memo.new(), ring: move ring, pool: std.crypto.HmacSha256.new(std.bytes.of_str("s0 s3 $seed ${me.node} ${me.lane}")), drawn: 0, tok_a: 0, tok_b: 0,
         leader: me.node, voters: [], level: 1, session: 0, opening: false, opened_at: 0, loading: .None, want_docs: 1, last_id: 0, ops: Map.new(), uploads: Map.new(), asks: Map.new(), blobs: Map.new(), calls: Map.new(), md5: coding.Md5Many.new(), hashers: [], patient: false, checked_at: 0,
         stats_at: 0, requests: 0, errors: 0, bytes_in: 0, bytes_out: 0 }
+    seed_tokens(mut a)
+    a
 }
 
 /// Adds real randomness. A server must call this with 32 fresh random bytes before the first request:
@@ -126,6 +133,7 @@ pub fn S3.mix(mut a: S3, random: [u8]) {
     b.push_bytes(random)
     a.pool = std.crypto.HmacSha256.new(b)
     a.last_id = base.first_id(std.bytes.load_u64_le(draw(mut a), 0))
+    seed_tokens(mut a)
 }
 
 priv fn draw(mut a: S3) -> [u8; 32] {
@@ -134,6 +142,27 @@ priv fn draw(mut a: S3) -> [u8; 32] {
     k.update("${a.drawn}")
     k.finish()
 }
+
+priv fn seed_tokens(mut a: S3) {
+    let k = a.pool.fork()
+    k.update("request ids")
+    let d = k.finish()
+    a.tok_a = std.bytes.load_u64_le(d, 0)
+    a.tok_b = std.bytes.load_u64_le(d, 8)
+}
+
+/// A request ID: unique for this gateway, but not a secret. Where something is made from it, use `draw`.
+priv fn next_token(mut a: S3) -> str {
+    a.drawn += 1
+    let out = std.bytes.Bytes.with_capacity(32)
+    // The other seed hides the result of `mix64`, which anyone can turn back.
+    out.push_hex(std.hash.mix64(a.tok_a ^ a.drawn) ^ a.tok_b, 16, .Lower)
+    out.push_hex(std.hash.mix64(a.tok_b ^ golden(a.drawn)) ^ a.tok_a, 16, .Lower)
+    (move out).into_str_lossy()
+}
+
+@overflow(wrap)
+priv fn golden(n: u64) -> u64 { n * 0x9e3779b97f4a7c15 }
 
 priv fn next_id(mut a: S3) -> u64 {
     a.last_id += 1
@@ -433,7 +462,8 @@ priv fn accept(mut a: S3, id: u64, http: base.Addr, move h: base.Head, now: base
             if changed is .Some(better) { r.head = move better; came = .Some(move h) } else { r.head = move h }
         }
     } }
-    r.token = std.enc.hex_str(draw(mut a)[..16])
+    // IAM makes keys from it, and it becomes the upload ID.
+    r.token = if is_api(r.op) || r.op is .CreateMultipartUpload { std.enc.hex_str(draw(mut a)[..16]) } else { next_token(mut a) }
     // `[...]` would make room for four, 5 KB each.
     let b = Vec.with_capacity<Op>(1)
     b.push(Op { id, http, came: move came, r: move r, at: now, stage: .Start, session: 0, moved: now.mono, ended, site: move site })
@@ -459,7 +489,7 @@ priv fn begin(mut a: S3, mut o: Op, now: base.Now, mut out: base.Out) {
 
 priv fn authenticate(mut a: S3, mut o: Op) fails { base.Fault } {
     o.docs = docs_ver(a)
-    let who = if is_api(o.r.op) { auth.authenticate_body(a.dir, raw(o), o.body, o.at) }
+    let who = if is_api(o.r.op) { a.memo.authenticate_body(a.dir, raw(o), o.body, o.at) }
         else if o.form is .Some(f) {
             let again = f.clone()
             again.sign_in(a.dir, o.r.bucket, o.at)

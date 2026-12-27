@@ -216,7 +216,8 @@ pub fn Web.adopt(mut w: Web, mut poll: std.sys.Poller, fd: i32, now: base.Now, m
     } }
     let id = next_id(w.conns[i].flow.id)
     let born = id & 0xff_ffff_ffff_ffff
-    w.conns[i].flow = Flow.new(id, Origin { ip, proxied: trusts(w.trusted, ip) })
+    let proxied = trusts(w.trusted, ip)
+    w.conns[i].flow = Flow.new(id, Origin { ip, proxied, peer_text: if proxied { "" } else { ip.text() } })
     w.conns[i].flow.tick(now.mono)
     w.conns[i].fd = fd
     w.conns[i].born = born

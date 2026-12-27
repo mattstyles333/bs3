@@ -16,9 +16,15 @@ pub fn authenticate(dir: Directory, h: base.Head, now: base.Now) -> Result<base.
 pub fn Memo.authenticate(mut m: Memo, dir: Directory, h: base.Head, now: base.Now) -> Result<base.Identity, base.Fault> { try judge_head(mut m, dir, h, "", now) }
 
 pub fn authenticate_body(dir: Directory, h: base.Head, body: [u8], now: base.Now) -> Result<base.Identity, base.Fault> {
+    let m = Memo.new()
+    m.authenticate_body(dir, h, body, now)
+}
+
+pub fn Memo.authenticate_body(mut m: Memo, dir: Directory, h: base.Head, body: [u8], now: base.Now) -> Result<base.Identity, base.Fault> {
     try {
-        let m = Memo.new()
-        let who = judge_head(mut m, dir, h, std.enc.hex_str(std.crypto.sha256(body)), now)?
+        // A hash sent in the header is what was signed, and `finish_body` compares the body with it.
+        let payload = if (seen(h, "x-amz-content-sha256") ?? "").is_empty() { std.enc.hex_str(std.crypto.sha256(body)) } else { "" }
+        let who = judge_head(mut m, dir, h, payload, now)?
         let out: Vec<u8> = []
         let b = open_body(dir, h, who)?
         feed_body(mut b, body, mut out)?
