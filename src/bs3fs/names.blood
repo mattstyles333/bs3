@@ -97,9 +97,10 @@ pub fn Vfs.rename(v: Vfs, parent: u64, name: str, newparent: u64, newname: str, 
         v.meta.with { mut m =>
             for id in w.keys_view() { if m.nodes.lookup(id) is .Some(c) && (id == ino || c.key.starts_with(below) || c.key == to) { pending.push(id) } }
         }
+        let replaced: Vec<u64> = []
         for id in pending {
-            let .Some(s) = w.remove(id) else { continue }
-            if v.node(id)?.key == to { v.discard(id, s) } else { v.commit_into(mut w, id, s.clone())? }
+            if v.node(id)?.key == to { replaced.push(id); continue }
+            if w.remove(id) is .Some(s) { v.commit_into(mut w, id, s.clone())? }
         }
         let from = if n.dir { v.dir_prefix(n.key) } else { v.full(n.key) }
         let dest = if n.dir { v.dir_prefix(to) } else { v.full(to) }
@@ -110,6 +111,7 @@ pub fn Vfs.rename(v: Vfs, parent: u64, name: str, newparent: u64, newname: str, 
                 v.backend.delete(from)?
             }
         }
+        for id in replaced { if w.remove(id) is .Some(s) { v.discard(id, s) } }
         v.meta.with { mut m =>
             m.moved(n.key, to)
             m.expire(ino)

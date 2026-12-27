@@ -77,6 +77,13 @@ pub fn Backend.start_upload(b: Backend, key: str) -> str needs { base.Outbound, 
     doc.get_text("UploadId") ?? (fail FsErr { errno: EIO })
 }
 
+/// Bytes `from..from + len` of the object itself as a part of its new upload. The part's ETag, quoted.
+pub fn Backend.copy_part(b: Backend, key: str, id: str, number: u64, from: u64, len: u64) -> str needs { base.Outbound, std.sys.Clock } fails { FsErr } {
+    let r = b.send("PUT", b.object_path(key), [("partNumber", "$number"), ("uploadId", id.clone())], [("x-amz-copy-source", b.object_path(key)), ("x-amz-copy-source-range", "bytes=$from-${from + len - 1}")], [])?
+    let doc = expect_result(r, "CopyPartResult")?
+    doc.get_text("ETag") ?? (fail FsErr { errno: EIO })
+}
+
 /// The part's ETag, with its quotes, as the completion wants it back.
 pub fn Backend.upload_part(b: Backend, key: str, id: str, number: u64, move body: Vec<u8>) -> str needs { base.Outbound, std.sys.Clock } fails { FsErr } {
     let r = b.send("PUT", b.object_path(key), [("partNumber", "$number"), ("uploadId", id.clone())], [], move body)?

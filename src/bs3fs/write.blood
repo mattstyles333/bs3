@@ -46,6 +46,30 @@ fn Backend.commit(b: Backend, mut s: Stage) -> (str, bool) needs { base.Outbound
     (etag, false)
 }
 
+const COPY_MAX: u64 = 1_073_741_824
+
+/// An upload that starts with the object as it is, so that appending needs none of it in memory.
+/// No piece is shorter than `PART`, as S3 wants of every part but the last.
+fn Backend.resume(b: Backend, key: str, size: u64) -> Stage needs { base.Outbound, std.sys.Clock } fails { FsErr } {
+    let s = Stage.empty(true)
+    s.key = key.clone()
+    s.id = b.start_upload(key)?
+    while s.tail_start < size {
+        let rest = size - s.tail_start
+        let len = if rest < COPY_MAX + PART { rest } else { COPY_MAX }
+        let etag = try b.copy_part(key, s.id, s.parts.len() + 1, s.tail_start, len)
+        match etag {
+            .Ok(e) => s.parts.push(e.clone()),
+            .Err(e) => {
+                let _ = b.abort_upload(key, s.id)
+                fail e
+            }
+        }
+        s.tail_start += len
+    }
+    s
+}
+
 fn resize(mut v: Vec<u8>, n: u64) {
     if n < v.len() { v = base.copy_of(v[0..n]); return }
     let zeros: Vec<u8> = Vec.filled(std.num.min(n - v.len(), 65_536), 0)

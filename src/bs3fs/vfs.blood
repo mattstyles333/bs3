@@ -378,9 +378,11 @@ fn Vfs.read_remote(v: Vfs, ino: u64, fh: u64, n: Node, offset: u64, size: u64) -
 }
 
 /// The buffer of a file, filled from the server when its content is needed to change it.
-fn Vfs.take_stage(v: Vfs, mut w: Map<u64, Stage>, ino: u64) -> Stage needs { base.Outbound, std.sys.Clock } fails { FsErr } {
+/// A write at `offset` behind the end of a large file only continues it.
+fn Vfs.take_stage(v: Vfs, mut w: Map<u64, Stage>, ino: u64, offset: u64) -> Stage needs { base.Outbound, std.sys.Clock } fails { FsErr } {
     if w.remove(ino) is .Some(s) { return s.clone() }
     let n = v.node(ino)?
+    if n.size >= PART && offset >= n.size { return v.backend.resume(v.full(n.key), n.size)? }
     let s = Stage.empty(false)
     if n.size > 0 {
         if n.size > LOADED_MAX { fail FsErr { errno: EFBIG } }
@@ -392,7 +394,7 @@ fn Vfs.take_stage(v: Vfs, mut w: Map<u64, Stage>, ino: u64) -> Stage needs { bas
             s.tail.push_bytes(got)
         }
         if s.tail.len() != n.size { fail FsErr { errno: EIO } }
-        s.streaming = false
+        s.streaming = n.size < PART
     }
     s
 }
@@ -456,10 +458,10 @@ fn Vfs.truncate(v: Vfs, ino: u64, size: u64, now_too: bool) needs { base.Outboun
             if w.remove(ino) is .Some(old) { v.discard(ino, old) }
             Stage.empty(true)
         } else {
-            let s = v.take_stage(mut w, ino)?
+            let s = v.take_stage(mut w, ino, 0)?
             if size < s.tail_start {
                 v.commit_into(mut w, ino, move s)?
-                v.take_stage(mut w, ino)?
+                v.take_stage(mut w, ino, 0)?
             } else { s }
         }
         if size > LOADED_MAX { w.insert(ino, move s); fail FsErr { errno: EFBIG } }
@@ -481,10 +483,10 @@ pub fn Vfs.write(v: Vfs, ino: u64, fh: u64, offset: u64, data: [u8]) -> u32 need
     if !open { fail FsErr { errno: EBADF } }
     let end = offset + data.len()
     v.writes.with { mut w =>
-        let s = v.take_stage(mut w, ino)?
+        let s = v.take_stage(mut w, ino, offset)?
         if offset < s.tail_start {
             v.commit_into(mut w, ino, move s)?
-            s = v.take_stage(mut w, ino)?
+            s = v.take_stage(mut w, ino, offset)?
         }
         let held: u64 = 0
         for k in w.keys_view() { if w.get_view(k) is .Some(o) { held += o.tail.len() } }
