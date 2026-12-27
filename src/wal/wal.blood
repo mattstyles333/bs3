@@ -278,6 +278,122 @@ priv fn Wal.write(mut w: Wal, reqs: Vec<base.WalReq>) -> Vec<base.WalRsp> needs 
     p.answers.clone()
 }
 
+/// The files that are written again and again, the newest segment and the note, stay open. `put` still asks to open and
+/// close them each time.
+priv struct Held { path: str, file: std.sys.FileId }
+priv linear struct Idle { path: str, fd: std.os.Fd }
+priv linear struct Kept { held: Map<i32, Held>, idle: Vec<Idle> }
+priv const KEPT: u64 = 2
+
+priv fn no_files() -> Shared<Mutex<Kept>> { Shared.new_mutex<Kept>(Kept { held: Map.new(), idle: Vec.new_linear<Idle>() }) }
+fn Kept.done(move s: Shared<Mutex<Kept>>) needs { std.sys.Fs } {
+    Shared.release_mutex_with(move s) { move x =>
+        let Kept { held: _, idle } = move x
+        idle.drain_with { move i => Idle.close(move i) }
+    }
+}
+fn Idle.of(path: str, move fd: std.os.Fd) -> Idle { Idle { path: path.clone(), fd: move fd } }
+fn Idle.into_fd(move i: Idle) -> std.os.Fd {
+    let Idle { path: _, fd } = move i
+    move fd
+}
+fn Idle.close(move i: Idle) needs { std.sys.Fs } { std.sys.Fs.close_quiet(Idle.into_fd(move i)) }
+
+priv fn take_at(s: Shared<Mutex<Kept>>, path: str) -> Option<Idle> {
+    Shared.with_mutex(s) { mut x => pick_kept(mut x.idle, path) }
+}
+/// Takes the one for `path` out. `Vec` can only pop a linear item, so those above it are set aside and put back.
+priv fn pick_kept(mut idle: Vec<Idle>, path: str) -> Option<Idle> {
+    if idle.is_empty() { return Option.None }
+    let .Ok(i) = try idle.pop_linear() else { return Option.None }
+    if i.path == path { return Option.Some(move i) }
+    let found: Option<Idle> = pick_kept(mut idle, path)
+    idle.push_linear(move i)
+    move found
+}
+/// Takes out the one closed longest ago.
+priv fn eldest(mut idle: Vec<Idle>) -> Option<Idle> {
+    if idle.is_empty() { return Option.None }
+    let .Ok(i) = try idle.pop_linear() else { return Option.None }
+    if idle.is_empty() { return Option.Some(move i) }
+    let found: Option<Idle> = eldest(mut idle)
+    idle.push_linear(move i)
+    move found
+}
+priv fn unhold(s: Shared<Mutex<Kept>>, raw: i32) { Shared.with_mutex(s) { mut x => let _ = x.held.remove(raw) } }
+/// Before a file is renamed, removed or written anew.
+priv fn let_go(s: Shared<Mutex<Kept>>, path: str) needs { std.sys.Fs } {
+    let had: Option<Idle> = take_at(s, path)
+    if move had is .Some(i) {
+        let fd = Idle.into_fd(move i)
+        unhold(s, fd.borrow().raw_fd())
+        std.sys.Fs.close_quiet(move fd)
+    }
+}
+/// A file that was deleted or replaced is opened anew, so that writes fail at once if somebody deleted the folder.
+priv fn still_there(s: Shared<Mutex<Kept>>, path: str, raw: i32) -> bool needs { std.sys.Fs } {
+    let now: Option<std.sys.FileId> = if (try std.sys.Fs.stat(path)) is .Ok(st) { st.file_id() } else { .None }
+    now.is_some() && Shared.with_mutex(s, { mut x => if x.held.lookup(raw) is .Some(h) { now == .Some(h.file) } else { false } })
+}
+
+priv layer std.sys.Fs.KeptOpen(move kept: Shared<Mutex<Kept>>): std.sys.Fs needs { std.sys.Fs } {
+    let s: Shared<Mutex<Kept>> = move kept
+    defer Kept.done(move s)
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        let again = how is .ReadWrite
+        if again {
+            let had: Option<Idle> = take_at(s, path)
+            if move had is .Some(i) {
+                let fd = Idle.into_fd(move i)
+                let raw = fd.borrow().raw_fd()
+                if still_there(s, path, raw) { return move fd }
+                unhold(s, raw)
+                std.sys.Fs.close_quiet(move fd)
+            }
+        } else if how is .ReadWriteCreateTrunc { let_go(s, path) }
+        let fd = std.sys.Fs.open(path, how)?
+        // Numbers are used again after a close.
+        let raw = fd.borrow().raw_fd()
+        unhold(s, raw)
+        if again && (try std.sys.Fs.stat_fd(fd)) is .Ok(st) && st.file_id() is .Some(file) {
+            Shared.with_mutex(s) { mut x => x.held.insert(raw, Held { path: path.clone(), file }) }
+        }
+        fd
+    }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        let raw = fd.borrow().raw_fd()
+        if Shared.with_mutex(s, { mut x => x.held.lookup(raw) }) is .Some(h) {
+            let i = Idle.of(h.path, move fd)
+            let old: Option<Idle> = Shared.with_mutex(s) { mut x =>
+                let old: Option<Idle> = if x.idle.len() >= KEPT { eldest(mut x.idle) } else { .None }
+                x.idle.push_linear(move i)
+                move old
+            }
+            if move old is .Some(i) {
+                let last = Idle.into_fd(move i)
+                unhold(s, last.borrow().raw_fd())
+                std.sys.Fs.close(move last)?
+            }
+        } else { std.sys.Fs.close(move fd)? }
+    }
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        try { std.sys.Fs.write_at(fd, at, bytes)? } catch { e => { unhold(s, fd.borrow().raw_fd()); fail e } }
+    }
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
+        try { std.sys.Fs.sync(fd, how)? } catch { e => { unhold(s, fd.borrow().raw_fd()); fail e } }
+    }
+    fn rename(from: str, to: str) fails { std.sys.IoError } {
+        let_go(s, from)
+        let_go(s, to)
+        std.sys.Fs.rename(from, to)?
+    }
+    fn remove(path: str) fails { std.sys.IoError } {
+        let_go(s, path)
+        std.sys.Fs.remove(path)?
+    }
+    ..
+}
+
 priv fn shared(move w: Wal) -> Shared<Mutex<Wal>> { Shared.new_mutex<Wal>(move w) }
 priv fn save_shared(s: Shared<Mutex<Wal>>, reqs: Vec<base.WalReq>) -> Vec<base.WalRsp> needs { std.sys.Fs } {
     Shared.with_mutex(s) { mut w => w.save(reqs) }
@@ -285,5 +401,9 @@ priv fn save_shared(s: Shared<Mutex<Wal>>, reqs: Vec<base.WalReq>) -> Vec<base.W
 
 pub layer LogStore.Live(move w: Wal): base.LogStore needs { std.sys.Fs } {
     let s: Shared<Mutex<Wal>> = shared(move w)
-    fn save(reqs: Vec<base.WalReq>) -> Vec<base.WalRsp> { save_shared(s, reqs) }
+    let files: Shared<Mutex<Kept>> = no_files()
+    defer Kept.done(move files)
+    fn save(reqs: Vec<base.WalReq>) -> Vec<base.WalRsp> {
+        provide { std.sys.Fs.KeptOpen(files.share()) } { save_shared(s, reqs) }
+    }
 }

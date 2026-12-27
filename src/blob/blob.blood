@@ -375,6 +375,8 @@ impl base.Actor for Blob {
             let .Some(k) = a.asks.get_view(id) else { continue }
             let (job, shard, disk, what) = (k.job, k.shard, k.disk, k.what)
             let first = k.first
+            // A piece behind another one waits its turn: only the oldest can be late.
+            if (what is .Append { .. }) && a.writes.get_view(job) is .Some(w) && queued(w, shard, id) { continue }
             let age = now.mono - first
             if a.writes.contains(job) && age > LAG {
                 doubt_late(mut a, disk, first, now)

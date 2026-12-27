@@ -93,11 +93,17 @@ priv fn write_piece(c: Cell, at: u64, mut tail: std.bytes.Bytes, data: [u8]) -> 
         tail.push_bytes(data[whole..])
         return coding.block_sums(data[0..whole], base.BLOCK)
     }
-    tail.push_bytes(data)
-    let whole = tail.len() / base.BLOCK * base.BLOCK
-    put_at(big, at, tail.view_of()[0..whole])?
-    let sums = coding.block_sums(tail.view_of()[0..whole], base.BLOCK)
-    tail.consume(whole)
+    // Only the block that the tail began is put together. The rest is written from where it is.
+    let need = base.BLOCK - tail.len()
+    if data.len() < need { tail.push_bytes(data); return [] }
+    tail.push_bytes(data[0..need])
+    put_at(big, at, tail.view_of())?
+    let sums = coding.block_sums(tail.view_of(), base.BLOCK)
+    let whole = (data.len() - need) / base.BLOCK * base.BLOCK
+    put_at(big, at + base.BLOCK, data[need..need + whole])?
+    sums.append_move(coding.block_sums(data[need..need + whole], base.BLOCK))
+    tail.clear()
+    tail.push_bytes(data[need + whole..])
     sums
 }
 

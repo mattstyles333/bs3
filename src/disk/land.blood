@@ -6,7 +6,7 @@ priv const LAND_MAX: u64 = 2097152
 priv fn land_max(p: Place) -> u64 { std.num.min(LAND_MAX, Shared.with_mutex(p.fast[0].w) { mut w => w.cfg.capacity / 64 }) }
 priv const MOVE: u64 = 4194304
 
-linear struct Place { main: Cell, fast: Vec<Cell>, moving: Shared<Mutex<Move1>>, spare: Shared<Mutex<Vec<std.bytes.Bytes>>>, past: Shared<Mutex<Past>> }
+linear struct Place { main: Cell, fast: Vec<Cell>, moving: Shared<Mutex<Move1>>, spare: Shared<Mutex<Spare>>, past: Shared<Mutex<Past>> }
 struct Move1 { past: u64, count: u64 }
 
 fn Place.of(move d: Disk) -> Place {
@@ -14,14 +14,14 @@ fn Place.of(move d: Disk) -> Place {
     let cells: Vec<Cell> = Vec.new_linear<Cell>()
     for f in move fast { cells.push_linear(Cell.of(move f)) }
     let main = Cell.of(Disk { writer: move writer, view: move view, fast: [] })
-    Place { main: move main, fast: move cells, moving: Shared.new_mutex<Move1>(Move1 { past: 0, count: 0 }), spare: Shared.new_mutex<Vec<std.bytes.Bytes>>([]), past: Shared.new_mutex<Past>(Past { asked: [], pace: 0, turn: 0 }) }
+    Place { main: move main, fast: move cells, moving: Shared.new_mutex<Move1>(Move1 { past: 0, count: 0 }), spare: Spare.shared(), past: Shared.new_mutex<Past>(Past { asked: [], pace: 0, turn: 0 }) }
 }
 fn Place.done(move p: Place) needs { std.sys.Fs } {
     let Place { main, fast, moving, spare, past } = move p
     Cell.done(move main)
     fast.drain_with { move c => Cell.done(move c) }
     Shared.release_mutex(move moving)
-    Shared.release_mutex(move spare)
+    Spare.done(move spare)
     Shared.release_mutex(move past)
 }
 fn Place.again(p: Place) -> Place {

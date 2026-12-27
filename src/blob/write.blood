@@ -9,8 +9,36 @@ priv struct Lane {
     node: u32
     step: Step
     upto: u64
-    ask: u64
+    /// What the disk was asked and hasn't answered, oldest first. Only pieces are sent before the one before is
+    /// answered; `end` is where the last of them ends.
+    asks: [u64; 4]
+    n: u8
+    end: u64
+    /// After a piece was refused, one at a time.
+    slow: bool
     touched: bool
+}
+
+priv const PIPE: u64 = 4
+
+priv fn place_in(l: Lane, id: u64) -> Option<u64> {
+    for k in 0..l.n.to_u64() { if l.asks[k] == id { return .Some(k) } }
+    .None
+}
+priv fn queued(w: Write, shard: u8, id: u64) -> bool {
+    let i = shard.to_u64()
+    i < w.lanes.len() && (if place_in(w.lanes[i], id) is .Some(k) { k > 0 } else { false })
+}
+/// The first `k` asks are done with.
+priv fn drop_first(mut a: Blob, mut l: Lane, k: u64) {
+    for j in 0..k { let _ = a.asks.remove(l.asks[j]) }
+    for j in k..l.n.to_u64() { l.asks[j - k] = l.asks[j] }
+    l.n -= k.to_u8()
+}
+/// Forgets all asks from the `k`th on.
+priv fn forget_asks(mut a: Blob, mut l: Lane, k: u64) {
+    for j in k..l.n.to_u64() { let _ = a.asks.remove(l.asks[j]) }
+    l.n = std.num.min(l.n, k.to_u8())
 }
 
 priv struct Write {
@@ -119,7 +147,7 @@ priv fn place_write(mut a: Blob, mut w: Write, now: base.Now) -> bool {
     w.stripes = []
     w.cut = 0
     w.lanes = []
-    for d in g.disks { w.lanes.push(Lane { disk: d, node: node_of(a, d), step: .New, upto: 0, ask: 0, touched: false }) }
+    for d in g.disks { w.lanes.push(Lane { disk: d, node: node_of(a, d), step: .New, upto: 0, asks: [0; 4], n: 0, end: 0, slow: false, touched: false }) }
     true
 }
 
@@ -140,7 +168,7 @@ priv fn with_write(mut a: Blob, t: u64, now: base.Now, mut out: base.Out, move p
         }
         .Close => { w.closed = true; true }
         .Cancel => if w.told { true } else { undo(mut a, mut w, mut out); false },
-        .Freed => { for l in w.lanes { let _ = a.asks.remove(l.ask) }; false }
+        .Freed => { for i in 0..w.lanes.len() { forget_asks(mut a, mut w.lanes[i], 0) }; false }
         .Moved => { on_moved(mut a, mut w, mut out); true }
         .Answer { id, k, r } => { on_answer(mut a, mut w, id, k.shard, k.what, r, now, mut out); true }
         .Late { id, shard, given_up } => { on_late(mut a, mut w, id, shard, given_up, now, mut out); true }
@@ -168,16 +196,22 @@ priv fn go_on(mut a: Blob, mut w: Write, t: u64, now: base.Now, mut out: base.Ou
     if w.behind is .Some(since) && now.mono - since > READ_LIMIT { return refuse(mut a, mut w, .Unprotected, mut out) }
     if w.behind is .None {
         for i in 0..w.lanes.len() {
-            let .Some(what) = next_step(w, i) else { continue }
-            let l = w.lanes[i]
-            if l.ask != 0 { continue }
-            let (disk, class) = (l.disk, w.class)
-            let r0 = if (what is .Append { off }) && w.lanes.len() == 1 && off > 0 && l.node == a.me.node { Option.Some(last_use(mut w, off)) } else { request(w, i.to_u8(), what) }
-            let .Some(r) = move r0 else { continue }
-            let id = new_ask(mut a, t, i.to_u8(), disk, what, class, now)
-            w.lanes[i].ask = id
-            w.lanes[i].touched = true
-            tell_disk(a, disk, id, class, move r, mut out)
+            while next_step(w, i) is .Some(what) {
+                let l = w.lanes[i]
+                if l.n > 0 && (!(what is .Append { .. }) || l.slow || l.n.to_u64() >= PIPE) { break }
+                let (disk, class) = (l.disk, w.class)
+                let end: u64 = 0
+                if what is .Append { off } { for s in w.stripes { if s.off == off { end = off + s.size } } }
+                // Only once the first piece is confirmed, and so dropped, may a later one go without a copy.
+                let r0 = if (what is .Append { off }) && w.lanes.len() == 1 && off > 0 && l.upto > 0 && l.node == a.me.node { Option.Some(last_use(mut w, off)) } else { request(w, i.to_u8(), what) }
+                let .Some(r) = move r0 else { break }
+                let id = new_ask(mut a, t, i.to_u8(), disk, what, class, now)
+                w.lanes[i].asks[l.n.to_u64()] = id
+                w.lanes[i].n = l.n + 1
+                w.lanes[i].end = end
+                w.lanes[i].touched = true
+                tell_disk(a, disk, id, class, move r, mut out)
+            }
         }
         drop_stripes(mut w)
         if w.stripes.len() < 4 && next_cut(w, share(a)) > 0 { return go_on(mut a, mut w, t, now, mut out) }
@@ -302,8 +336,9 @@ priv fn next_step(w: Write, i: u64) -> Option<What> {
         .Synced | .Lost => .None,
         .New => if w.stream { .Some(.Open) } else if over(w) { .Some(.Put) } else { .None },
         .Opened => {
-            if l.upto < w.cut { .Some(.Append { off: l.upto }) }
-            else if over(w) { .Some(.Seal) }
+            let next = if l.n == 0 { l.upto } else { l.end }
+            if next < w.cut { .Some(.Append { off: next }) }
+            else if over(w) && l.n == 0 { .Some(.Seal) }
             else { .None }
         }
     }
@@ -335,25 +370,40 @@ priv fn last_use(mut w: Write, off: u64) -> base.DiskReq {
 }
 
 priv fn lose(mut a: Blob, mut w: Write, i: u64, mut out: base.Out) {
-    let _ = a.asks.remove(w.lanes[i].ask)
-    w.lanes[i].ask = 0
+    forget_asks(mut a, mut w.lanes[i], 0)
     w.lanes[i].step = .Lost
     if w.stream && w.lanes[i].touched { let id = next(mut a); tell_disk(a, w.lanes[i].disk, id, .Background, .Drop { id: w.id, shard: i.to_u8() }, mut out) }
 }
 
 priv fn on_answer(mut a: Blob, mut w: Write, id: u64, shard: u8, what: What, r: base.DiskRsp, now: base.Now, mut out: base.Out) {
     let i = shard.to_u64()
-    if i >= w.lanes.len() || w.lanes[i].ask != id { return }
-    w.lanes[i].ask = 0
+    if i >= w.lanes.len() { return }
+    let .Some(k) = place_in(w.lanes[i], id) else { return }
+    if !((what is .Append { .. }) && (r is .Got { .. })) { forget_asks(mut a, mut w.lanes[i], 0) }
     match (what, r) {
         (.Open, .Got { .. }) => { w.lanes[i].step = .Opened; w.lanes[i].upto = 0 }
         (.Append { off }, .Got { upto }) => {
             let end = off
             let gone = false
             for s in w.stripes { if s.off == off { end = off + s.size; gone = s.flat.is_empty() } }
-            if upto >= end { w.lanes[i].upto = end }
-            // It restarted and lost them.
-            else if upto < off || gone { lose(mut a, mut w, i, mut out) }
+            if upto >= end {
+                // The disk takes a piece only after all before it, so those are there too.
+                w.lanes[i].upto = end
+                drop_first(mut a, mut w.lanes[i], k + 1)
+                // The next one has waited its turn until now.
+                if w.lanes[i].n > 0 && a.asks.remove(w.lanes[i].asks[0]) is .Some(q) {
+                    q.first = now.mono
+                    q.sent = now.mono
+                    a.asks.insert(w.lanes[i].asks[0], move q)
+                }
+            }
+            // It restarted and lost them. For a later piece this may only say that one before it got lost on the way.
+            else if (k == 0 && upto < off) || gone { lose(mut a, mut w, i, mut out) }
+            else {
+                forget_asks(mut a, mut w.lanes[i], k)
+                w.lanes[i].end = off
+                w.lanes[i].slow = true
+            }
         }
         (.Seal | .Put, .Stored) => { w.lanes[i].step = .Synced }
         (_, .OldMap { ver }) => {
@@ -368,7 +418,7 @@ priv fn on_answer(mut a: Blob, mut w: Write, id: u64, shard: u8, what: What, r: 
 
 priv fn on_late(mut a: Blob, mut w: Write, id: u64, shard: u8, given_up: bool, now: base.Now, mut out: base.Out) {
     let i = shard.to_u64()
-    if i >= w.lanes.len() || w.lanes[i].ask != id { return }
+    if i >= w.lanes.len() || w.lanes[i].n == 0 || w.lanes[i].asks[0] != id { return }
     let drop = given_up
     if !drop && !w.told {
         // Without all that doesn't answer: a silent machine may hold several shards, and each alone could be spared.
@@ -409,8 +459,7 @@ priv fn again_under(mut a: Blob, mut w: Write, mut out: base.Out) {
     let disks: Vec<u32> = []
     if a.state.group_at(w.group) is .Some(g) && a.state.groups[g].code == w.code { disks = a.state.groups[g].disks.clone() }
     for i in 0..w.lanes.len() {
-        let _ = a.asks.remove(w.lanes[i].ask)
-        w.lanes[i].ask = 0
+        forget_asks(mut a, mut w.lanes[i], 0)
         if w.lanes[i].step is .Lost { continue }
         let .Some(d) = disks.get_cloned(i) else { lose(mut a, mut w, i, mut out); continue }
         let kept = d == w.lanes[i].disk
@@ -429,8 +478,7 @@ priv fn again_under(mut a: Blob, mut w: Write, mut out: base.Out) {
 /// Only for unconfirmed writes: nobody was told the ID, so nothing can refer to it.
 priv fn clean(mut a: Blob, mut w: Write, mut out: base.Out) {
     for i in 0..w.lanes.len() {
-        let _ = a.asks.remove(w.lanes[i].ask)
-        w.lanes[i].ask = 0
+        forget_asks(mut a, mut w.lanes[i], 0)
         if !w.lanes[i].touched { continue }
         let disk = w.lanes[i].disk
         if w.stream && !(w.lanes[i].step is .Synced) { let id = next(mut a); tell_disk(a, disk, id, .Background, .Drop { id: w.id, shard: i.to_u8() }, mut out) }
