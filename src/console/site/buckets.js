@@ -91,6 +91,14 @@ const RULES = {
     <MaxAgeSeconds>3600</MaxAgeSeconds>
   </CORSRule>
 </CORSConfiguration>`],
+  website: ["Static website", "Anyone who can reach the website can read every object, whatever the policy or public access block says. Needs a web domain or a custom domain.", `<WebsiteConfiguration>
+  <IndexDocument>
+    <Suffix>index.html</Suffix>
+  </IndexDocument>
+  <ErrorDocument>
+    <Key>404.html</Key>
+  </ErrorDocument>
+</WebsiteConfiguration>`],
   encryption: ["Encryption", "Encrypt new objects, even if the client doesn't ask for it. The server needs a key file for this.", `<ServerSideEncryptionConfiguration>
   <Rule>
     <ApplyServerSideEncryptionByDefault><SSEAlgorithm>AES256</SSEAlgorithm></ApplyServerSideEncryptionByDefault>
