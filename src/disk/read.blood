@@ -103,13 +103,27 @@ priv fn get(c: Cell, id: base.BlobId, shard: u8, off: u64, len: u64) -> (u64, Ve
 }
 
 struct Known { id: base.BlobId, shard: u8, at: Found1, len: u64, ext: u64, own: Vec<u32> }
-pub struct Heads { slots: Vec<Option<Known>> }
+/// `bytes`: what the block sums in the slots take. `sweep`: the next slot to empty when they take too much.
+pub struct Heads { slots: Vec<Option<Known>>, bytes: u64 = 0, sweep: u64 = 0 }
 priv const SLOTS: u64 = 16384
+priv const MAX_BYTES: u64 = 33554432
 fn Heads.new() -> Heads { Heads { slots: [] } }
 priv fn slot_of(id: base.BlobId, shard: u8) -> u64 { (hash_of(id) ^ shard.to_u64()) % SLOTS }
+priv fn Heads.free(mut h: Heads, i: u64) {
+    if h.slots[i] is .Some(k) { h.bytes -= k.own.len() * 4 }
+    h.slots[i] = .None
+}
 fn Heads.keep(mut h: Heads, move k: Known) {
     while h.slots.len() < SLOTS { h.slots.push(.None) }
     let i = slot_of(k.id, k.shard)
+    h.free(i)
+    let add = k.own.len() * 4
+    if add > MAX_BYTES { return }
+    while h.bytes + add > MAX_BYTES {
+        h.free(h.sweep)
+        h.sweep = (h.sweep + 1) % SLOTS
+    }
+    h.bytes += add
     h.slots[i] = .Some(move k)
 }
 
