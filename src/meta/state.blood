@@ -319,20 +319,16 @@ priv fn put_row(mut s: State, move key: Vec<u8>, move val: Vec<u8>, dead: bool, 
     let gone: Option<Worth> = .None
     let size = key.len() + 64
     s.mem.bytes += size + val.len()
-    // Mostly the key is new, and then this is the only search.
-    let again = key.clone()
-    if move s.mem.rows.replace(move key, Cell { pos, dead, old: old.clone(), val: move val }) is .Some(c) {
+    // Looking first costs a second search, but no copy of the key or of `old`.
+    let first: Option<Fate> = .None
+    if s.mem.rows.get_view(key) is .Some(c) {
         if !c.dead { gone = .Some(lost(kind, c.val, old)) }
         s.mem.bytes -= size + c.val.len()
         // What the row in a table becomes was decided by the first row that covered it.
-        if c.old != old {
-            let first = c.old.clone()
-            if move s.mem.rows.replace(again.clone(), move c) is .Some(n) {
-                n.old = move first
-                s.mem.rows.insert(move again, move n)
-            }
-        }
+        if c.old != old { first = .Some(c.old.clone()) }
     }
+    if move first is .Some(x) { old = move x }
+    s.mem.rows.insert(move key, Cell { pos, dead, old: move old, val: move val })
     if gone is .Some(w) {
         for e in w.extents { bury(mut s, e, index, pos) }
         fewer(mut s, bucket, w.objects, w.bytes)

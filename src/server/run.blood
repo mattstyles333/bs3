@@ -200,8 +200,11 @@ fn save_state(p: Post, dirs: [str], x: Saved, mut broken: Vec<(u32, str)>, mut f
     let waits: Vec<(u64, bool)> = []
     for i in 0..dirs.len() { if !broken.any({ b => b.0 == p.seats.disks[i] }) { waits.push((i, p.give_state(i, dirs[i], x))) } }
     let since = read_clock().mono
+    // Raft and `Meta` stand still meanwhile, and a fast disk is done long before a millisecond.
+    let pause: u64 = 50_000
     while !waits.is_empty() {
-        std.sys.Clock.sleep(std.time.millis(1))
+        std.sys.Clock.sleep(std.time.nanos(pause))
+        pause = if pause < 100_000 { 100_000 } else if pause < 250_000 { 250_000 } else { 1_000_000 }
         // One copy is enough to go on, so a disk that hangs is waited for once and not again until it answers.
         if kept > 0 && (read_clock().mono > since + STATE_US || !waits.any({ w => w.1 })) { break }
         let left: Vec<(u64, bool)> = []

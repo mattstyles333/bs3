@@ -76,10 +76,12 @@ pub fn Cache.over(c: Cache) -> bool { c.size > c.limit }
 /// Makes room. Blocks in `keep` are still being waited for: dropping them could go on for ever.
 pub fn Cache.trim(mut c: Cache, keep: Set<Want>) {
     if !c.over() { return }
-    let ages: Vec<u64> = []
+    let live: u64 = 0
+    for t in c.tabs { for h in t.held { if h.block.is_some() { live += 1 } } }
+    if live == 0 { return }
+    let ages: Vec<u64> = Vec.with_capacity(live)
     for t in c.tabs { for h in t.held { if h.block.is_some() { ages.push(h.used) } } }
-    ages.sort()
-    let line = ages[ages.len() / 4]
+    let line = nth(mut ages, live / 4)
     for i in 0..c.tabs.len() {
         for k in 0..c.tabs[i].held.len() {
             let old = c.tabs[i].held[k].block.is_some() && c.tabs[i].held[k].used <= line
@@ -88,6 +90,26 @@ pub fn Cache.trim(mut c: Cache, keep: Set<Want>) {
             c.tabs[i].held[k].block = .None
         }
     }
+}
+/// What would be at `n` if `v` were sorted, found without sorting all of it.
+priv fn nth(mut v: Vec<u64>, n: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = v.len()
+    while true {
+        let pivot = v[lo + (hi - lo) / 2]
+        // Below `less` is smaller than the pivot, from `more` on is larger.
+        let less = lo
+        let more = hi
+        let i = lo
+        while i < more {
+            let x = v[i]
+            if x < pivot { v.swap(i, less); less += 1; i += 1 }
+            else if x > pivot { more -= 1; v.swap(i, more) }
+            else { i += 1 }
+        }
+        if n < less { hi = less } else if n >= more { lo = more } else { return pivot }
+    }
+    0
 }
 /// Follows a change of the table list.
 pub fn Cache.only(mut c: Cache, tables: Vec<base.TableRef>) {
@@ -198,7 +220,11 @@ pub struct Scan {
 
 pub fn Scan.new(s: State, from: Vec<u8>, to: Vec<u8>, limit: u64) -> Scan {
     let src: Vec<Source> = []
-    for w in [From.Mem, From.Frozen] { src.push(Source { what: w, tab: 0, end: 0, block: 0, next: from.clone(), passed: false, some: 4, rows: std.bytes.Bytes.new() }) }
+    // A question sees one state from its first row to its last, so without frozen rows now there will be none.
+    for w in [From.Mem, From.Frozen] {
+        if w == .Frozen && s.frozen.is_none() { continue }
+        src.push(Source { what: w, tab: 0, end: 0, block: 0, next: from.clone(), passed: false, some: 4, rows: std.bytes.Bytes.new() })
+    }
     for r in s.runs { src.push(Source { what: .Run, tab: r.0, end: r.1, block: INDEX, next: [], passed: false, some: 0, rows: std.bytes.Bytes.new() }) }
     Scan { m: table.Merge.new(src.len(), true), src: move src, from: from.clone(), to: to.clone(), here: .None, done: false, work: 0, limit, tired: false, old: false, bare: false, hope: 0, mark: [], cut: 0 }
 }
