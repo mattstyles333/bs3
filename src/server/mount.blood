@@ -26,8 +26,9 @@ priv layer Files(move w: bs3fs.Vfs): fuse.Handler needs { base.Outbound, std.sys
     fn readdir(ino: u64, fh: u64, offset: u64, plus: bool, max_entries: u64) -> Vec<fuse.DirEntry> fails { fuse.FuseErr } {
         try {
             let out: Vec<fuse.DirEntry> = []
+            let ttl = bs3fs.Vfs.attr_ttl_s(v)
             for d in bs3fs.Vfs.readdir(v, ino, fh, offset, plus, max_entries)? {
-                out.push(fuse.DirEntry { ino: d.ino, offset: d.offset, kind: d.kind, name: d.name.clone(), attr: if d.attr is .Some(a) { .Some(attr(a)) } else { .None } })
+                out.push(fuse.DirEntry { ino: d.ino, offset: d.offset, kind: d.kind, name: d.name.clone(), attr: if d.attr is .Some(a) { .Some(attr(a)) } else { .None }, ttl_s: ttl })
             }
             out
         } catch { bs3fs.FsErr { errno } => fail fuse.FuseErr { errno } }
@@ -70,8 +71,14 @@ priv layer Files(move w: bs3fs.Vfs): fuse.Handler needs { base.Outbound, std.sys
     fn forget(ino: u64, nlookup: u64) { bs3fs.Vfs.forget(v, ino, nlookup) }
 }
 
+/// The client of an `https://` mount: kept-alive, and it may reach a server on a private address.
+priv fn https_client() -> http.ClientReactorConfig {
+    let c = http.ClientReactorConfig.with_allow_private_ips(http.ClientReactorConfig.with_allow_http(http.ClientReactorConfig.default(), true), true)
+    http.ClientReactorConfig.with_read_chunk_bytes(http.ClientReactorConfig.with_max_idle_per_host(c, 32), 1_048_576)
+}
+
 priv fn run_mount(args: [str]) -> u8 needs { fuse.Scm, std.tasks.Tasks, std.sys.Host, std.os.Libc } {
-    provide { http.DnsLookup, http.ClientFetch(cli.DIRECT), bs3fs.Outbound.Http } {
+    provide { http.DnsLookup, http.Client.Reactor(https_client()), bs3fs.Outbound.Pooled } {
         try {
             let c = bs3fs.parse_mount_args(args)?
             // Before any thread, so that all of them inherit the blocked signals.
