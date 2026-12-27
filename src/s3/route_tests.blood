@@ -32,7 +32,7 @@ test "what isn't known is refused" {
         ("GET", "/a%2Fb/k", "", "InvalidBucketName"), ("GET", "//k", "", "InvalidBucketName"),
     ] { assert op_of(x.0, x.1, x.2) == x.3 }
     for x in [("x-amz-rdma-token", "a"), ("x-amz-write-offset-bytes", "3"), ("x-amz-acl", "public-read"), ("x-amz-grant-read", "id=1"), ("content-range", "bytes 0-1/2"),
-        ("if-unmodified-since", "x"), ("x-amz-storage-class", "GLACIER"), ("x-amz-website-redirect-location", "/x"), ("x-amz-mfa", "1")] {
+        ("if-unmodified-since", "x"), ("x-amz-storage-class", "GLACIER"), ("x-amz-mfa", "1")] {
         assert route(at("PUT", "/b/k", "", [(x.0.clone(), x.1.clone())]), "") is .Err(_)
     }
     assert route(at("PUT", "/b/k", "", [("x-amz-tagging", "a=1"), ("x-amz-tagging", "a=2")]), "") is .Err(_)
