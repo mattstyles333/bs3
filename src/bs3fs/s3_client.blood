@@ -26,7 +26,7 @@ pub fn Backend.list_page(b: Backend, prefix: str, delimiter: str, token: str, ma
     let items: Vec<Item> = []
     for n in doc.kids {
         if n.name == "Contents" {
-            let size = std.num.parse_u64(n.get_text("Size") ?? "0") catch { _ => 0 }
+            let size = std.num.parse_u64(n.get_text("Size") ?? "0") ?? 0
             items.push(Item { key: n.get_text("Key") ?? "", dir: false, size, mtime_ms: bucket.parse_time(n.get_text("LastModified") ?? "") ?? 0, etag: bare(n.get_text("ETag") ?? "") })
         } else if n.name == "CommonPrefixes" {
             items.push(Item { key: n.get_text("Prefix") ?? "", dir: true, size: 0, mtime_ms: 0, etag: "" })
@@ -103,6 +103,6 @@ pub fn Backend.complete_upload(b: Backend, key: str, id: str, parts: Vec<str>) -
 }
 
 /// Best effort: what is left over, the server's lifecycle rules remove.
-pub fn Backend.abort_upload(b: Backend, key: str, id: str) needs { base.Outbound, std.sys.Clock } {
-    let _ = try b.send("DELETE", b.object_path(key), [("uploadId", id.clone())], [], [])
+pub fn Backend.abort_upload(b: Backend, key: str, id: str) -> bool needs { base.Outbound, std.sys.Clock } {
+    (try b.send("DELETE", b.object_path(key), [("uploadId", id.clone())], [], [])).is_ok()
 }

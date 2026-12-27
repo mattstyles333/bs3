@@ -109,7 +109,10 @@ fn Vfs.find(v: Vfs, parent: u64, name: str) -> Option<u64> needs { base.Outbound
         else if m.listings.get_view(parent) is .Some(l) && now < l.at_ms + ttl {
             listed = true
             let full = v.full(key)
-            for x in l.items { if x.key == full || (x.dir && x.key == "$full/") { known = .Some(m.intern(key, x, l.at_ms)); break } }
+            for x in l.items { if x.key == full || (x.dir && x.key == "$full/") {
+                known = .Some(m.intern(key, x, l.at_ms))
+                if !x.dir { break }
+            } }
         }
         (known, listed)
     }
@@ -335,7 +338,8 @@ fn Vfs.read_remote(v: Vfs, ino: u64, fh: u64, n: Node, offset: u64, size: u64) -
     let limit = std.num.min(AHEAD_MAX, v.config.cache_mb * 262_144)
     let ahead = v.meta.with { mut m =>
         let ahead: u64 = 0
-        if m.handles.lookup(fh) is .Some(h) {
+        if m.handles.lookup(fh) is .Some(was) {
+            let h = was
             h.window = if offset == h.next { std.num.min(limit, std.num.max(CHUNK, h.window * 2)) } else { 0 }
             h.next = end
             ahead = h.window
@@ -380,7 +384,13 @@ fn Vfs.take_stage(v: Vfs, mut w: Map<u64, Stage>, ino: u64) -> Stage needs { bas
     let s = Stage.empty(false)
     if n.size > 0 {
         if n.size > LOADED_MAX { fail FsErr { errno: EFBIG } }
-        s.tail = v.backend.get_range(v.full(n.key), 0, n.size)?
+        let full = v.full(n.key)
+        s.tail = Vec.with_capacity(n.size)
+        while s.tail.len() < n.size {
+            let got = v.backend.get_range(full, s.tail.len(), std.num.min(PART * 4, n.size - s.tail.len()))?
+            if got.is_empty() { break }
+            s.tail.push_bytes(got)
+        }
         if s.tail.len() != n.size { fail FsErr { errno: EIO } }
         s.streaming = false
     }
@@ -429,14 +439,14 @@ fn Vfs.commit_into(v: Vfs, mut w: Map<u64, Stage>, ino: u64, move s: Stage) need
         }
         .Err(e) => {
             w.insert(ino, move s)
-            fail e.clone()
+            fail e
         }
     }
 }
 
 /// Drops the buffer of a file that has no name anymore.
 fn Vfs.discard(v: Vfs, ino: u64, s: Stage) needs { base.Outbound, std.sys.Clock } {
-    if !s.id.is_empty() { v.backend.abort_upload(s.key, s.id) }
+    if !s.id.is_empty() { let _ = v.backend.abort_upload(s.key, s.id) }
     v.meta.with { mut m => if m.nodes.lookup(ino) is .Some(n) { n.local = false; m.nodes.insert(ino, move n) } }
 }
 
@@ -456,7 +466,12 @@ fn Vfs.truncate(v: Vfs, ino: u64, size: u64, now_too: bool) needs { base.Outboun
         resize(mut s.tail, size - s.tail_start)
         s.dirty = true
         v.staged(ino, s)
-        if now_too { v.commit_into(mut w, ino, move s)? } else { w.insert(ino, move s) }
+        if !now_too { w.insert(ino, move s) }
+        else {
+            v.commit_into(mut w, ino, move s)?
+            let writing = v.meta.with { mut m => m.writing(ino) }
+            if !writing { let _ = w.remove(ino) }
+        }
     }
 }
 
@@ -484,7 +499,7 @@ pub fn Vfs.write(v: Vfs, ino: u64, fh: u64, offset: u64, data: [u8]) -> u32 need
         v.staged(ino, s)
         while s.streaming && s.tail.len() >= 2 * part_size(s.parts.len()) {
             if s.id.is_empty() { s.key = v.full(v.node(ino)?.key) }
-            if (try v.backend.push_part(mut s, part_size(s.parts.len()))) is .Err(e) { w.insert(ino, move s); fail e.clone() }
+            if (try v.backend.push_part(mut s, part_size(s.parts.len()))) is .Err(e) { w.insert(ino, move s); fail e }
         }
         w.insert(ino, move s)
     }
@@ -500,9 +515,7 @@ pub fn Vfs.release(v: Vfs, ino: u64, fh: u64) needs { base.Outbound, std.sys.Clo
     v.writes.with { mut w =>
         let others = v.meta.with { mut m =>
             let _ = m.handles.remove(fh)
-            let others = false
-            for k in m.handles.keys_view() { if m.handles.get_view(k) is .Some(h) && h.ino == ino && h.write { others = true } }
-            others
+            m.writing(ino)
         }
         if !others && w.remove(ino) is .Some(s) {
             let done = try v.commit_into(mut w, ino, s.clone())

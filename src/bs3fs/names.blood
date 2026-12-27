@@ -103,7 +103,7 @@ pub fn Vfs.rename(v: Vfs, parent: u64, name: str, newparent: u64, newname: str, 
         }
         let from = if n.dir { v.dir_prefix(n.key) } else { v.full(n.key) }
         let dest = if n.dir { v.dir_prefix(to) } else { v.full(to) }
-        let done = v.backend.native && v.backend.rename_native(from, dest, n.dir, overwrite)?
+        let done = v.backend.native && v.backend.rename_native(from, dest, Move { prefix: n.dir, overwrite })?
         if !done {
             if n.dir { v.copy_tree(from, dest)? } else {
                 v.backend.copy_object(from, dest)?

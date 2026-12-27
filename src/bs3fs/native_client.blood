@@ -90,20 +90,23 @@ pub fn Backend.changes(b: Backend, since: u64) -> Changes needs { base.Outbound,
     Changes { cursor: num_of(v, "cursor"), reset: flag_of(v, "reset"), keys }
 }
 
-/// False when the prefix holds more keys than the server moves at once.
-pub fn Backend.rename_native(b: Backend, from: str, to: str, prefix: bool, overwrite: bool) -> bool needs { base.Outbound, std.sys.Clock } fails { FsErr } {
+@derive(Copy)
+pub struct Move { pub prefix: bool, pub overwrite: bool }
+
+/// False when the server won't move it at once: too many keys, or a bucket with versions or replication.
+pub fn Backend.rename_native(b: Backend, from: str, to: str, how: Move) -> bool needs { base.Outbound, std.sys.Clock } fails { FsErr } {
     let body = begin(b)
     body.push_str(",\"from\":")
     std.json.push_str(mut body, from)
     body.push_str(",\"to\":")
     std.json.push_str(mut body, to)
     body.push_str(",\"prefix\":")
-    body.push_str(if prefix { "true" } else { "false" })
+    body.push_str(if how.prefix { "true" } else { "false" })
     body.push_str(",\"overwrite\":")
-    body.push_str(if overwrite { "true" } else { "false" })
+    body.push_str(if how.overwrite { "true" } else { "false" })
     body.push_str("}")
     let r = post_json(b, "rename", move body)?
-    if r.status == 413 { return false }
+    if r.status == 413 || r.status == 400 { return false }
     expect_ok(r)?
     true
 }

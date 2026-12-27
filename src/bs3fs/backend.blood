@@ -1,6 +1,7 @@
 namespace bs3fs
 
 /// Why a filesystem call failed, as a Linux errno.
+@derive(Copy)
 pub struct FsErr { pub errno: i32 }
 
 const ENOENT: i32 = 2

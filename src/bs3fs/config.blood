@@ -1,5 +1,6 @@
 namespace bs3fs
 
+@derive(Copy)
 pub enum MountMode { Auto, Native, S3 }
 
 pub struct MountConfig {
@@ -45,8 +46,8 @@ a session token from BS3_SESSION_TOKEN or S0_SESSION_TOKEN.
 pub fn parse_mount_args(args: [str]) -> MountConfig needs { std.sys.Env, std.sys.Fs } fails { BadMount } {
     let c = MountConfig { server: env_first(["BS3_SERVER", "S0_SERVER"]) ?? "http://127.0.0.1:9000", bucket: "", prefix: "", mountpoint: "", access: "", secret: "", session_token: env_first(["BS3_SESSION_TOKEN", "S0_SESSION_TOKEN"]) ?? "", r#region: "us-east-1", mode: .Auto, cache_mb: 64, attr_ttl_s: 1, workers: 8, read_only: false, allow_other: false, plain_http: false, uid: own_id("Uid:"), gid: own_id("Gid:") }
     for (a, s) in [("BS3_ACCESS_KEY", "BS3_SECRET_KEY"), ("S0_ACCESS_KEY", "S0_SECRET_KEY"), ("MINIO_ROOT_USER", "MINIO_ROOT_PASSWORD")] {
-        let access = std.sys.Env.var_non_empty(a.clone())
-        let secret = std.sys.Env.var_non_empty(s.clone())
+        let access = std.sys.Env.var_non_empty(a)
+        let secret = std.sys.Env.var_non_empty(s)
         if access.is_none() && secret.is_none() { continue }
         if access is .Some(x) && secret is .Some(y) { c.access = x.clone(); c.secret = y.clone(); break }
         fail BadMount { why: "set both $a and $s" }
@@ -103,8 +104,7 @@ fn own_id(field: str) -> u32 needs { std.sys.Fs } {
         let words = line.replace("\t", " ").split(" ")
         for i in 1..words.len() {
             if words[i].is_empty() { continue }
-            let n = std.num.parse_u64(words[i]) catch { _ => 0 }
-            return n.to_u32()
+            return (std.num.parse_u64(words[i]) ?? 0).to_u32()
         }
     }
     0

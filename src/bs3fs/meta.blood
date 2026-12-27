@@ -7,6 +7,7 @@ const CHANGES_EVERY_MS: u64 = 1000
 /// `key` is below the mounted prefix and has no slash at its end. `local` means that the newest content is still here.
 struct Node { key: str, dir: bool, size: u64, mtime_ms: u64, etag: str, at_ms: u64, lookups: u64, local: bool }
 
+@derive(Copy)
 struct Handle { ino: u64, write: bool, next: u64, window: u64 }
 
 struct Listing { items: Vec<Item>, at_ms: u64 }
@@ -55,6 +56,11 @@ fn Meta.intern(mut m: Meta, key: str, x: Item, now: u64) -> u64 {
     m.nodes.insert(ino, Node { key: key.clone(), dir: x.dir, size: x.size, mtime_ms: x.mtime_ms, etag: x.etag.clone(), at_ms: now, lookups: 0, local: false })
     m.names.insert(key.clone(), ino)
     ino
+}
+
+fn Meta.writing(m: Meta, ino: u64) -> bool {
+    for k in m.handles.keys_view() { if m.handles.get_view(k) is .Some(h) && h.ino == ino && h.write { return true } }
+    false
 }
 
 fn Meta.counted(mut m: Meta, ino: u64) {
