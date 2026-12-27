@@ -1,0 +1,116 @@
+namespace fuse
+
+/// The calls of `c/recv_fd.c`.
+pub shareable extern service Scm {
+    /// Writes two native ints: our end and the child's.
+    fn socketpair(@ptr mut fds: [u8], len: u64) -> i32 fails { std.os.Errno } = "bs3_socketpair"
+    fn recv_fd(sock: i32) -> i32 fails { std.os.Errno } = "bs3_recv_fd"
+}
+
+/// Why mounting didn't work.
+@derive(std.Show)
+pub struct MountFailed {
+    pub why: str
+}
+
+/// `FUSE_DEV_IOC_CLONE`, `_IOR(229, 0, uint32_t)`.
+const IOC_CLONE: u64 = 0x8004E500
+const O_RDWR: i32 = 2
+const O_NONBLOCK: i32 = 2048
+const O_CLOEXEC: i32 = 524288
+const F_GETFL: i32 = 3
+const F_SETFL: i32 = 4
+
+/// `fusermount3` splits `-o` at commas and reads `\` as an escape.
+priv fn escaped(s: str) -> str { s.replace("\\", "\\\\").replace(",", "\\,") }
+
+priv fn options(opts: MountOpts) -> str {
+    let o = "fsname=${escaped(opts.fsname)},nosuid,nodev"
+    if opts.subtype != "" { o.push(",subtype=${escaped(opts.subtype)}") }
+    if opts.read_only { o.push(",ro") }
+    // Others may only come in if the kernel checks the mode bits for us.
+    if opts.allow_other { o.push(",allow_other,default_permissions") }
+    o
+}
+
+priv fn environment(commfd: i32) -> Vec<str> needs { std.sys.Env } {
+    let env: Vec<str> = []
+    for entry in std.os.environ_bytes() {
+        let text: Option<str> = .Some(std.text.from_utf8_slice(entry.view_of()) ?? "")
+        if text is .Some(t) && t != "" && !t.starts_with("_FUSE_COMMFD=") { env.push(t.clone()) }
+    }
+    env.push("_FUSE_COMMFD=$commfd")
+    env
+}
+
+/// Mounts and returns the `/dev/fuse` descriptor of the mount.
+pub fn mount(opts: MountOpts) -> std.os.Fd needs { Scm, std.os.Libc, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { MountFailed } {
+    let pair = std.bytes.Bytes.zeroed(8)
+    let out = pair.slice_mut(0, 8)
+    try { let _ = Scm.socketpair(mut out, 8) ? } catch {
+        std.os.Errno { code } => fail MountFailed { why: "socketpair: errno $code" },
+    }
+    let ours = std.os.from_raw(std.bytes.load_u32_le(pair.view_of(), 0).to_i32())
+    let theirs = std.os.from_raw(std.bytes.load_u32_le(pair.view_of(), 4).to_i32())
+    let cmd = std.sys.command("fusermount3")
+    std.sys.arg(mut cmd, "-o")
+    std.sys.arg(mut cmd, options(opts))
+    std.sys.arg(mut cmd, "--")
+    std.sys.arg(mut cmd, opts.mountpoint)
+    cmd.env = .Some(environment(theirs.borrow().raw_fd()))
+    let ran = try std.sys.Process.run_status(cmd)
+    // `theirs` must be gone before `recv`, and `ours` is only needed for it.
+    drop_fd(move theirs)
+    let got = try Scm.recv_fd(ours.borrow().raw_fd())
+    drop_fd(move ours)
+    let said = match ran {
+        .Ok(output) => output.stderr.trim().clone(),
+        .Err(e) => "cannot run fusermount3: $e",
+    }
+    match got {
+        .Ok(fd) => std.os.from_raw(fd),
+        .Err(_) => fail MountFailed { why: if said == "" { "fusermount3 sent no descriptor" } else { said } },
+    }
+}
+
+/// Lazy: the mount point is free at once, and the workers stop when the last open file closes.
+pub fn unmount(mountpoint: str) needs { std.sys.Process, std.sys.Stdio } {
+    let cmd = std.sys.command("fusermount3")
+    std.sys.arg(mut cmd, "-u")
+    std.sys.arg(mut cmd, "-z")
+    std.sys.arg(mut cmd, "--")
+    std.sys.arg(mut cmd, mountpoint)
+    try {
+        let done = std.sys.Process.run_status(cmd)?
+        if done.stderr != "" { std.sys.Stdio.eprintln("fuse: ${done.stderr.trim()}") }
+    } catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("fuse: cannot run fusermount3 to unmount $mountpoint"),
+    }
+}
+
+/// Nothing to do when closing a descriptor fails.
+priv fn drop_fd(move fd: std.os.Fd) needs { std.os.Libc, std.sys.Stdio } {
+    try { std.os.close(move fd)? } catch { std.os.Errno { code } => std.sys.Stdio.eprintln("fuse: close: errno $code") }
+}
+
+/// Another descriptor on the same mount, with its own queue of requests in flight. Close it with `close_raw`.
+pub fn clone_device(main: i32) -> i32 needs { std.os.Libc, std.sys.Stdio } fails { std.os.Errno } {
+    let fd = std.os.Libc.open("/dev/fuse", O_RDWR | O_CLOEXEC, 0)?
+    let arg = std.os.SockValue { bytes: [0; 128] }
+    std.os.SockValue.put_u32_le(mut arg, 0, main.to_u32())
+    let done = try std.os.Libc.ioctl(fd, IOC_CLONE, mut arg)
+    if done is .Err(e) {
+        close_raw(fd)
+        fail e
+    }
+    fd
+}
+
+pub fn close_raw(fd: i32) needs { std.os.Libc, std.sys.Stdio } {
+    drop_fd(std.os.from_raw(fd))
+}
+
+pub fn set_nonblocking(fd: i32) needs { std.os.Libc } fails { std.os.Errno } {
+    let flags = std.os.Libc.fcntl(fd, F_GETFL, 0)?
+    let _ = std.os.Libc.fcntl(fd, F_SETFL, flags | O_NONBLOCK)?
+}

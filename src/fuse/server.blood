@@ -1,0 +1,337 @@
+namespace fuse
+
+const EINTR: i32 = 4
+const EAGAIN: i32 = 11
+const ENODEV: i32 = 19
+const MOST_WORKERS: u64 = 32
+
+const ON_DEVICE: u64 = 1
+const ON_SIGNAL: u64 = 2
+const ON_DONE: u64 = 3
+
+/// What a request is answered with.
+priv enum Reply {
+    Data { body: std.bytes.Bytes },
+    /// Read data, as the handler gave it.
+    Raw { data: Vec<u8> },
+    Fail { errno: i32 },
+    /// The kernel wants no answer.
+    Silent,
+    /// An answer, after which the mount is gone.
+    Last,
+}
+
+priv fn empty() -> Reply { .Data { body: std.bytes.Bytes.new() } }
+
+priv fn entry_reply(e: EntryOut) -> Reply {
+    let body = std.bytes.Bytes.new()
+    encode_entry(e, mut body)
+    .Data { body }
+}
+
+priv fn attr_reply(a: Attr, ttl_s: u64) -> Reply {
+    let body = std.bytes.Bytes.new()
+    encode_attr_out(a, ttl_s, mut body)
+    .Data { body }
+}
+
+priv fn open_reply(o: OpenOut) -> Reply {
+    let body = std.bytes.Bytes.new()
+    encode_open(o, mut body)
+    .Data { body }
+}
+
+priv fn listing(ino: u64, fh: u64, offset: u64, size: u32, plus: bool) -> Reply needs { Handler } fails { FuseErr } {
+    // The most that could fit: one-letter names.
+    let most = size.to_u64() / dirent_len(1, plus)
+    let entries = Handler.readdir(ino, fh, offset, plus, most)?
+    let body = std.bytes.Bytes.new()
+    let full = false
+    for d in entries {
+        if !full && body.len() + dirent_len(d.name.len(), plus) > size.to_u64() { full = true }
+        if !full { encode_dirent(d, plus, mut body) }
+        // The kernel takes no reference on these, so give the handler's back.
+        if plus && d.attr.is_some() && (full || d.name == "." || d.name == "..") { Handler.forget(d.ino, 1) }
+    }
+    .Data { body }
+}
+
+priv fn answer(node: u64, req: Request, body: [u8]) -> Reply needs { Handler, std.sys.Clock } fails { FuseErr } {
+    match req {
+        .Lookup { name } => entry_reply(Handler.lookup(node, name)?),
+        .Forget { nlookup } => {
+            Handler.forget(node, nlookup)
+            .Silent
+        }
+        .BatchForget { items } => {
+            for (ino, n) in items { Handler.forget(ino, n) }
+            .Silent
+        }
+        .Getattr { fh } => {
+            let (attr, ttl) = Handler.getattr(node, fh)?
+            attr_reply(attr, ttl)
+        }
+        .Setattr { set } => {
+            let mtime = if set.mtime_now { Option<u64>.Some(std.sys.Clock.now() / 1_000_000_000) } else { set.mtime_s }
+            let (attr, ttl) = Handler.setattr(node, set.size, set.mode, mtime, set.fh)?
+            attr_reply(attr, ttl)
+        }
+        .Mkdir { name, mode } => entry_reply(Handler.mkdir(node, name, mode)?),
+        .Unlink { name } => {
+            Handler.unlink(node, name)?
+            empty()
+        }
+        .Rmdir { name } => {
+            Handler.rmdir(node, name)?
+            empty()
+        }
+        .Rename { newdir, flags, name, newname } => {
+            Handler.rename(node, name, newdir, newname, flags)?
+            empty()
+        }
+        .Open { flags } => open_reply(Handler.open(node, flags)?),
+        .Opendir { flags } => open_reply(Handler.opendir(node, flags)?),
+        .Create { name, mode, flags } => {
+            let (e, o) = Handler.create(node, name, mode, flags)?
+            let out = std.bytes.Bytes.new()
+            encode_entry(e, mut out)
+            encode_open(o, mut out)
+            .Data { body: out }
+        }
+        .Read { fh, offset, size } => {
+            let data = Handler.read(node, fh, offset, size)?
+            if data.len() > size.to_u64() { .Fail { errno: EIO } } else { .Raw { data } }
+        }
+        .Readdir { fh, offset, size, plus } => listing(node, fh, offset, size, plus)?,
+        .Write { fh, offset, size } => {
+            let written = Handler.write(node, fh, offset, body[WRITE_IN_LEN..WRITE_IN_LEN + size.to_u64()])?
+            let out = std.bytes.Bytes.new()
+            encode_written(written, mut out)
+            .Data { body: out }
+        }
+        .Flush { fh } | .Fsync { fh } => {
+            Handler.flush(node, fh)?
+            empty()
+        }
+        .Release { fh } => {
+            Handler.release(node, fh)?
+            empty()
+        }
+        .Releasedir { fh } => {
+            Handler.releasedir(node, fh)?
+            empty()
+        }
+        .Fsyncdir => empty(),
+        .Statfs => {
+            let s = Handler.statfs(node)?
+            let out = std.bytes.Bytes.new()
+            encode_statfs(s, mut out)
+            .Data { body: out }
+        }
+        // `ENOSYS` makes the kernel stop asking and allow.
+        .Access { .. } | .Unknown | .Init { .. } => .Fail { errno: ENOSYS },
+        .Interrupt => .Silent,
+        .Destroy => .Last,
+    }
+}
+
+/// One `write`, which `/dev/fuse` takes as one reply. A reply the kernel no longer waits for (`ENOENT`) is
+/// dropped.
+priv fn send(fd: i32, unique: u64, errno: i32, payload: [u8]) needs { std.os.Libc, std.sys.Stdio } {
+    let message = std.bytes.Bytes.with_capacity(OUT_HEADER_LEN + payload.len())
+    let error = if errno == 0 { 0 } else if errno > 0 && errno < 4096 { 0 - errno } else { 0 - EIO }
+    let data = if error == 0 { payload } else { [] }
+    encode_header(OutHeader { len: (OUT_HEADER_LEN + data.len()).to_u32(), error, unique }, mut message)
+    message.push_bytes(data)
+    try { let _ = std.os.Libc.write(fd, message.view_of()) ? } catch {
+        std.os.Errno { code } => {
+            if code != ENOENT && code != ENODEV { std.sys.Stdio.eprintln("fuse: reply failed: errno $code") }
+        }
+    }
+}
+
+/// Answers one request. `false` when the mount is gone.
+priv fn handle(fd: i32, request: [u8]) -> bool needs { Handler, std.os.Libc, std.sys.Clock, std.sys.Stdio } {
+    let head = try parse_header(request)
+    let .Ok(h) = head else { return true }
+    let body = request[IN_HEADER_LEN..request.len()]
+    let reply = try {
+        answer(h.nodeid, parse(h.opcode, body)?, body)?
+    } catch {
+        FuseErr { errno } => Reply.Fail { errno },
+        Bad {} => Reply.Fail { errno: EINVAL },
+    }
+    match reply {
+        .Data { body } => send(fd, h.unique, 0, body.view_of()),
+        .Raw { data } => send(fd, h.unique, 0, data.view_of()),
+        .Fail { errno } => {
+            // These never get a reply, whatever went wrong.
+            if h.opcode != OP_FORGET && h.opcode != OP_BATCH_FORGET { send(fd, h.unique, errno, []) }
+        }
+        .Silent => (),
+        .Last => {
+            send(fd, h.unique, 0, [])
+            return false
+        }
+    }
+    true
+}
+
+/// Reads and answers until the mount is gone. Waits in `Poll`, which leaves the pool thread to other tasks.
+priv fn work(fd: i32, size: u64) needs { Handler, std.os.Libc, std.sys.Clock, std.sys.Poll, std.sys.Stdio } {
+    try {
+        set_nonblocking(fd)?
+        let poll = std.sys.Poll.open()?
+        defer std.sys.Poll.close(mut poll)?
+        std.sys.Poll.register(mut poll, fd, std.sys.Token { raw: ON_DEVICE }, std.sys.Interest.of(.Readable))?
+        let buf = std.bytes.Bytes.zeroed(size)
+        let events: Vec<std.sys.PollEvent> = []
+        loop () {
+            let into = buf.slice_mut(0, size)
+            let got = try std.os.Libc.read(fd, mut into)
+            match got {
+                .Ok(n) => {
+                    if n <= 0 || !handle(fd, buf.view_range(0, n.to_u64())) { break }
+                }
+                .Err(std.os.Errno { code }) => {
+                    if code == EAGAIN {
+                        let _ = std.sys.Poll.wait(mut poll, mut events, .None)?
+                    } else if code == ENODEV {
+                        break
+                    } else if code != EINTR && code != ENOENT {
+                        // `ENOENT`: the request was interrupted before we read it.
+                        std.sys.Stdio.eprintln("fuse: read failed: errno $code")
+                        break
+                    }
+                }
+            }
+            continue()
+        }
+    } catch {
+        std.os.Errno { code } => std.sys.Stdio.eprintln("fuse: worker: errno $code"),
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("fuse: worker: poll failed"),
+    }
+}
+
+/// The kernel's first request is `INIT`. `true` when it was answered and both sides agree.
+priv fn start(fd: i32, opts: MountOpts) -> Option<InitOut> needs { std.os.Libc, std.sys.Stdio } {
+    let buf = std.bytes.Bytes.zeroed(8192)
+    loop () {
+        let into = buf.slice_mut(0, 8192)
+        let got = try std.os.Libc.read(fd, mut into)
+        let .Ok(n) = got else { return .None }
+        if n <= 0 { return .None }
+        let request = buf.view_range(0, n.to_u64())
+        let parsed = try {
+            let h = parse_header(request)?
+            (h, parse(h.opcode, request[IN_HEADER_LEN..request.len()])?)
+        }
+        let .Ok((h, req)) = parsed else { return .None }
+        let .Init { init } = req else {
+            send(fd, h.unique, EIO, [])
+            return .None
+        }
+        let out = negotiate(init, opts.max_write, opts.max_readahead)
+        if init.major < KERNEL_VERSION || (init.major == KERNEL_VERSION && init.minor < MINOR_OLDEST) {
+            std.sys.Stdio.eprintln("fuse: the kernel speaks ${init.major}.${init.minor}, older than 7.31")
+            send(fd, h.unique, EIO, [])
+            return .None
+        }
+        let body = std.bytes.Bytes.new()
+        encode_init(out, mut body)
+        send(fd, h.unique, 0, body.view_of())
+        // A newer major version gets our major back and then asks again.
+        if init.major == KERNEL_VERSION { return .Some(out) }
+        continue()
+    }
+}
+
+/// Waits for the workers. The first `SIGINT` or `SIGTERM` unmounts; a second one gives up on open files and
+/// ends the process, which ends the connection.
+priv fn supervise(mut poll: std.sys.Poller, signals: std.sys.SignalWatcher, done: std.sync.Atomic<u64>, workers: u64, mountpoint: str) needs { std.sys.Poll, std.sys.Signals, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let events: Vec<std.sys.PollEvent> = []
+    let asked = false
+    loop () {
+        if done.load(.Acquire) == workers { break }
+        let _ = std.sys.Poll.wait(mut poll, mut events, .None)?
+        while std.sys.Signals.try_recv(signals)?.is_some() {
+            if asked { std.sys.Process.exit(1) }
+            asked = true
+            unmount(mountpoint)
+        }
+        continue()
+    }
+}
+
+/// Runs `n` workers on their own descriptors until the mount is gone.
+priv fn run(main: i32, opts: MountOpts, size: u64, signals: std.sys.SignalWatcher) needs { Handler, std.os.Libc, std.sys.Clock, std.sys.Poll, std.sys.Signals, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let n = std.num.min(std.num.max(opts.workers, 1), MOST_WORKERS)
+    let poll = std.sys.Poll.open()?
+    defer std.sys.Poll.close(mut poll)?
+    if std.sys.Signals.poll_fd(signals) is .Some(fd) {
+        std.sys.Poll.register(mut poll, fd.raw_fd(), std.sys.Token { raw: ON_SIGNAL }, std.sys.Interest.of(.Readable))?
+    }
+    let waker = std.sys.Poller.waker(mut poll, std.sys.Token { raw: ON_DONE })?
+    let done = std.sync.Atomic.new(0u64)
+    let fds: Vec<i32> = [main]
+    for _ in 1..n {
+        // If cloning doesn't work, the workers there are take the whole load.
+        try { fds.push(clone_device(main)?) } catch {
+            std.os.Errno { code } => std.sys.Stdio.eprintln("fuse: cannot clone /dev/fuse: errno $code"),
+        }
+    }
+    let count = fds.len()
+    scope {
+        let workers = fork {
+            std.tasks.parallel_for(count) { i =>
+                work(fds[i], size)
+                let _ = done.fetch_add(1, .AcqRel)
+                waker.wake()
+            }
+        }
+        try { supervise(mut poll, signals, done, count, opts.mountpoint)? } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("fuse: cannot wait for signals, unmounting")
+                unmount(opts.mountpoint)
+            }
+        }
+        std.tasks.Task.join_ok(move workers)
+    }
+    std.sys.Waker.release(move waker)
+    for fd in fds {
+        if fd != main { close_raw(fd) }
+    }
+}
+
+/// Mounts, answers requests with `Handler` until the file system is unmounted, and returns the exit status.
+///
+/// `SIGINT` and `SIGTERM` unmount. They are blocked in this thread and those started after it, so a program
+/// that has threads already should open `std.sys.Signals` for both before it starts them.
+pub fn serve(opts: MountOpts) -> u8 needs { Handler, Scm, std.sys.Host, std.os.Libc, std.tasks.Tasks } {
+    try {
+        let signals = std.sys.Signals.open([.Int, .Term])?
+        defer std.sys.Signals.close(move signals)?
+        let fd = std.os.into_raw(mount(opts)?)
+        defer close_raw(fd)
+        let init = start(fd, opts)
+        if init is .Some(out) {
+            let size = out.max_write.to_u64() + PAGE.to_u64()
+            run(fd, opts, size, signals)?
+            0
+        } else {
+            std.sys.Stdio.eprintln("fuse: no INIT from the kernel")
+            unmount(opts.mountpoint)
+            1
+        }
+    } catch {
+        MountFailed { why } => {
+            std.sys.Stdio.eprintln("fuse: cannot mount ${opts.mountpoint}: $why")
+            1
+        }
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("fuse: cannot watch for signals")
+            unmount(opts.mountpoint)
+            1
+        }
+    }
+}

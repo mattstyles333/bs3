@@ -1,0 +1,406 @@
+namespace fuse
+
+// The wire format of `/usr/include/linux/fuse.h` on 64-bit Linux, little-endian. Nothing here does I/O.
+
+pub const KERNEL_VERSION: u32 = 7
+pub const MINOR_OLDEST: u32 = 31
+pub const MINOR_NEWEST: u32 = 39
+
+pub const IN_HEADER_LEN: u64 = 40
+pub const OUT_HEADER_LEN: u64 = 16
+pub const WRITE_IN_LEN: u64 = 40
+pub const DIRENT_HEADER_LEN: u64 = 24
+pub const ENTRY_OUT_LEN: u64 = 128
+
+pub const OP_LOOKUP: u32 = 1
+pub const OP_FORGET: u32 = 2
+pub const OP_GETATTR: u32 = 3
+pub const OP_SETATTR: u32 = 4
+pub const OP_MKDIR: u32 = 9
+pub const OP_UNLINK: u32 = 10
+pub const OP_RMDIR: u32 = 11
+pub const OP_RENAME: u32 = 12
+pub const OP_OPEN: u32 = 14
+pub const OP_READ: u32 = 15
+pub const OP_WRITE: u32 = 16
+pub const OP_STATFS: u32 = 17
+pub const OP_RELEASE: u32 = 18
+pub const OP_FSYNC: u32 = 20
+pub const OP_FLUSH: u32 = 25
+pub const OP_INIT: u32 = 26
+pub const OP_OPENDIR: u32 = 27
+pub const OP_READDIR: u32 = 28
+pub const OP_RELEASEDIR: u32 = 29
+pub const OP_FSYNCDIR: u32 = 30
+pub const OP_ACCESS: u32 = 34
+pub const OP_CREATE: u32 = 35
+pub const OP_INTERRUPT: u32 = 36
+pub const OP_DESTROY: u32 = 38
+pub const OP_BATCH_FORGET: u32 = 42
+pub const OP_READDIRPLUS: u32 = 44
+pub const OP_RENAME2: u32 = 45
+
+pub const ASYNC_READ: u32 = 1
+pub const BIG_WRITES: u32 = 32
+pub const DONT_MASK: u32 = 64
+pub const DO_READDIRPLUS: u32 = 8192
+pub const READDIRPLUS_AUTO: u32 = 16384
+pub const PARALLEL_DIROPS: u32 = 262144
+pub const MAX_PAGES: u32 = 4194304
+pub const WANTED_FLAGS: u32 = ASYNC_READ | BIG_WRITES | DONT_MASK | DO_READDIRPLUS | READDIRPLUS_AUTO | PARALLEL_DIROPS | MAX_PAGES
+
+const FATTR_MODE: u32 = 1
+const FATTR_SIZE: u32 = 8
+const FATTR_MTIME: u32 = 32
+const FATTR_FH: u32 = 64
+const FATTR_MTIME_NOW: u32 = 256
+const GETATTR_FH: u32 = 1
+
+pub const PAGE: u32 = 4096
+pub const LARGEST_WRITE: u32 = 1048576
+
+/// A request too short for its opcode, or a name that isn't a NUL-ended UTF-8 string.
+@derive(Copy, std.Show)
+pub struct Bad {}
+
+@derive(Copy)
+pub struct InHeader {
+    pub len: u32
+    pub opcode: u32
+    pub unique: u64
+    pub nodeid: u64
+    pub uid: u32
+    pub gid: u32
+    pub pid: u32
+}
+
+@derive(Copy)
+pub struct OutHeader {
+    pub len: u32
+    /// 0 or a negated `errno`.
+    pub error: i32
+    pub unique: u64
+}
+
+@derive(Copy)
+pub struct InitIn {
+    pub major: u32
+    pub minor: u32
+    pub max_readahead: u32
+    pub flags: u32
+}
+
+@derive(Copy)
+pub struct InitOut {
+    pub major: u32
+    pub minor: u32
+    pub max_readahead: u32
+    pub flags: u32
+    pub max_write: u32
+    pub max_pages: u16
+}
+
+@derive(Copy)
+pub struct SetattrIn {
+    pub size: Option<u64>
+    pub mode: Option<u32>
+    pub mtime_s: Option<u64>
+    /// Set the time to now instead of `mtime_s`.
+    pub mtime_now: bool
+    pub fh: Option<u64>
+}
+
+pub enum Request {
+    Lookup { name: str },
+    Forget { nlookup: u64 },
+    BatchForget { items: Vec<(u64, u64)> },
+    Getattr { fh: Option<u64> },
+    Setattr { set: SetattrIn },
+    Mkdir { name: str, mode: u32 },
+    Unlink { name: str },
+    Rmdir { name: str },
+    Rename { newdir: u64, flags: u32, name: str, newname: str },
+    Open { flags: u32 },
+    Opendir { flags: u32 },
+    Create { name: str, mode: u32, flags: u32 },
+    Read { fh: u64, offset: u64, size: u32 },
+    Readdir { fh: u64, offset: u64, size: u32, plus: bool },
+    /// The data is the `size` bytes of the body from `WRITE_IN_LEN` on.
+    Write { fh: u64, offset: u64, size: u32 },
+    Flush { fh: u64 },
+    Release { fh: u64 },
+    Releasedir { fh: u64 },
+    Fsync { fh: u64 },
+    Fsyncdir,
+    Statfs,
+    Access { mask: u32 },
+    Init { init: InitIn },
+    Interrupt,
+    Destroy,
+    Unknown,
+}
+
+priv fn need(b: [u8], n: u64) fails { Bad } {
+    if b.len() < n { fail Bad {} }
+}
+
+priv fn u32_at(b: [u8], at: u64) -> u32 { std.bytes.load_u32_le(b, at) }
+priv fn u64_at(b: [u8], at: u64) -> u64 { std.bytes.load_u64_le(b, at) }
+
+/// The NUL-ended name that starts at `from`, and where the next one would start.
+priv fn name_at(b: [u8], from: u64) -> (str, u64) fails { Bad } {
+    loop (i: u64 = from) {
+        if i >= b.len() { fail Bad {} }
+        if b[i] == 0 {
+            let name = try { std.text.from_utf8_slice(b[from..i]) ? } catch { std.Malformed { .. } => fail Bad {} }
+            return (name, i + 1)
+        }
+        continue(i + 1)
+    }
+}
+
+pub fn parse_header(b: [u8]) -> InHeader fails { Bad } {
+    need(b, IN_HEADER_LEN)?
+    InHeader {
+        len: u32_at(b, 0),
+        opcode: u32_at(b, 4),
+        unique: u64_at(b, 8),
+        nodeid: u64_at(b, 16),
+        uid: u32_at(b, 24),
+        gid: u32_at(b, 28),
+        pid: u32_at(b, 32),
+    }
+}
+
+/// `b` is what follows the header.
+pub fn parse(opcode: u32, b: [u8]) -> Request fails { Bad } {
+    if opcode == OP_LOOKUP {
+        let (name, _) = name_at(b, 0)?
+        .Lookup { name }
+    } else if opcode == OP_FORGET {
+        need(b, 8)?
+        .Forget { nlookup: u64_at(b, 0) }
+    } else if opcode == OP_BATCH_FORGET {
+        need(b, 8)?
+        let count = u32_at(b, 0).to_u64()
+        need(b, 8 + count * 16)?
+        let items: Vec<(u64, u64)> = []
+        for i in 0..count { items.push((u64_at(b, 8 + i * 16), u64_at(b, 16 + i * 16))) }
+        .BatchForget { items }
+    } else if opcode == OP_GETATTR {
+        need(b, 16)?
+        .Getattr { fh: if u32_at(b, 0) & GETATTR_FH != 0 { .Some(u64_at(b, 8)) } else { .None } }
+    } else if opcode == OP_SETATTR {
+        need(b, 88)?
+        let valid = u32_at(b, 0)
+        .Setattr {
+            set: SetattrIn {
+                size: if valid & FATTR_SIZE != 0 { .Some(u64_at(b, 16)) } else { .None },
+                mode: if valid & FATTR_MODE != 0 { .Some(u32_at(b, 68)) } else { .None },
+                mtime_s: if valid & FATTR_MTIME != 0 { .Some(u64_at(b, 40)) } else { .None },
+                mtime_now: valid & FATTR_MTIME_NOW != 0,
+                fh: if valid & FATTR_FH != 0 { .Some(u64_at(b, 8)) } else { .None },
+            },
+        }
+    } else if opcode == OP_MKDIR {
+        need(b, 8)?
+        let (name, _) = name_at(b, 8)?
+        .Mkdir { name, mode: masked(u32_at(b, 0), u32_at(b, 4)) }
+    } else if opcode == OP_UNLINK {
+        let (name, _) = name_at(b, 0)?
+        .Unlink { name }
+    } else if opcode == OP_RMDIR {
+        let (name, _) = name_at(b, 0)?
+        .Rmdir { name }
+    } else if opcode == OP_RENAME {
+        need(b, 8)?
+        let (name, next) = name_at(b, 8)?
+        let (newname, _) = name_at(b, next)?
+        .Rename { newdir: u64_at(b, 0), flags: 0, name, newname }
+    } else if opcode == OP_RENAME2 {
+        need(b, 16)?
+        let (name, next) = name_at(b, 16)?
+        let (newname, _) = name_at(b, next)?
+        .Rename { newdir: u64_at(b, 0), flags: u32_at(b, 8), name, newname }
+    } else if opcode == OP_OPEN {
+        need(b, 8)?
+        .Open { flags: u32_at(b, 0) }
+    } else if opcode == OP_OPENDIR {
+        need(b, 8)?
+        .Opendir { flags: u32_at(b, 0) }
+    } else if opcode == OP_CREATE {
+        need(b, 16)?
+        let (name, _) = name_at(b, 16)?
+        .Create { name, mode: masked(u32_at(b, 4), u32_at(b, 8)), flags: u32_at(b, 0) }
+    } else if opcode == OP_READ {
+        need(b, 40)?
+        .Read { fh: u64_at(b, 0), offset: u64_at(b, 8), size: u32_at(b, 16) }
+    } else if opcode == OP_READDIR || opcode == OP_READDIRPLUS {
+        need(b, 40)?
+        .Readdir { fh: u64_at(b, 0), offset: u64_at(b, 8), size: u32_at(b, 16), plus: opcode == OP_READDIRPLUS }
+    } else if opcode == OP_WRITE {
+        need(b, WRITE_IN_LEN)?
+        let size = u32_at(b, 16)
+        need(b, WRITE_IN_LEN + size.to_u64())?
+        .Write { fh: u64_at(b, 0), offset: u64_at(b, 8), size }
+    } else if opcode == OP_FLUSH {
+        need(b, 24)?
+        .Flush { fh: u64_at(b, 0) }
+    } else if opcode == OP_RELEASE {
+        need(b, 24)?
+        .Release { fh: u64_at(b, 0) }
+    } else if opcode == OP_RELEASEDIR {
+        need(b, 24)?
+        .Releasedir { fh: u64_at(b, 0) }
+    } else if opcode == OP_FSYNC {
+        need(b, 16)?
+        .Fsync { fh: u64_at(b, 0) }
+    } else if opcode == OP_FSYNCDIR {
+        .Fsyncdir
+    } else if opcode == OP_STATFS {
+        .Statfs
+    } else if opcode == OP_ACCESS {
+        need(b, 8)?
+        .Access { mask: u32_at(b, 0) }
+    } else if opcode == OP_INIT {
+        need(b, 16)?
+        .Init { init: InitIn { major: u32_at(b, 0), minor: u32_at(b, 4), max_readahead: u32_at(b, 8), flags: u32_at(b, 12) } }
+    } else if opcode == OP_INTERRUPT {
+        .Interrupt
+    } else if opcode == OP_DESTROY {
+        .Destroy
+    } else {
+        .Unknown
+    }
+}
+
+/// With `DONT_MASK` the kernel leaves the umask to us.
+priv fn masked(mode: u32, umask: u32) -> u32 { mode & (0xffffffff ^ (umask & 0o777)) }
+
+/// What to answer `INIT` with. `max_write` and `max_readahead` are the mount's wishes, 0 for no wish.
+pub fn negotiate(init: InitIn, max_write: u32, max_readahead: u32) -> InitOut {
+    let write = if max_write == 0 { LARGEST_WRITE } else { std.num.clamp(max_write, PAGE, LARGEST_WRITE) }
+    let flags = init.flags & WANTED_FLAGS
+    InitOut {
+        major: KERNEL_VERSION,
+        minor: std.num.min(init.minor, MINOR_NEWEST),
+        max_readahead: if max_readahead == 0 { init.max_readahead } else { std.num.min(max_readahead, init.max_readahead) },
+        flags,
+        max_write: write,
+        max_pages: if flags & MAX_PAGES != 0 { ((write + PAGE - 1) / PAGE).to_u16() } else { 0 },
+    }
+}
+
+pub fn encode_header(h: OutHeader, mut out: std.bytes.Bytes) {
+    out.push_u32_le(h.len)
+    // Two's complement.
+    out.push_u32_le(if h.error < 0 { 0xffffffff - (0 - (h.error + 1)).to_u32() } else { h.error.to_u32() })
+    out.push_u64_le(h.unique)
+}
+
+/// `struct fuse_init_out`, 64 bytes.
+pub fn encode_init(o: InitOut, mut out: std.bytes.Bytes) {
+    out.push_u32_le(o.major)
+    out.push_u32_le(o.minor)
+    out.push_u32_le(o.max_readahead)
+    out.push_u32_le(o.flags)
+    out.push_u16_le(64) // max_background
+    out.push_u16_le(48) // congestion_threshold
+    out.push_u32_le(o.max_write)
+    out.push_u32_le(1) // time_gran
+    out.push_u16_le(o.max_pages)
+    out.push_u16_le(0) // map_alignment
+    pad(mut out, 32) // flags2 and unused
+}
+
+priv fn pad(mut out: std.bytes.Bytes, n: u64) {
+    out.resize(out.len() + n, 0)
+}
+
+/// `struct fuse_attr`, 88 bytes.
+pub fn encode_attr(a: Attr, mut out: std.bytes.Bytes) {
+    out.push_u64_le(a.ino)
+    out.push_u64_le(a.size)
+    out.push_u64_le(a.blocks)
+    out.push_u64_le(a.atime_s)
+    out.push_u64_le(a.mtime_s)
+    out.push_u64_le(a.ctime_s)
+    pad(mut out, 12) // nanoseconds
+    out.push_u32_le(a.mode)
+    out.push_u32_le(a.nlink)
+    out.push_u32_le(a.uid)
+    out.push_u32_le(a.gid)
+    out.push_u32_le(0) // rdev
+    out.push_u32_le(a.blksize)
+    out.push_u32_le(0) // flags
+}
+
+/// `struct fuse_entry_out`, 128 bytes.
+pub fn encode_entry(e: EntryOut, mut out: std.bytes.Bytes) {
+    out.push_u64_le(e.ino)
+    out.push_u64_le(e.generation)
+    out.push_u64_le(e.entry_ttl_s)
+    out.push_u64_le(e.attr_ttl_s)
+    pad(mut out, 8) // nanoseconds
+    encode_attr(e.attr, mut out)
+}
+
+/// `struct fuse_attr_out`, 104 bytes.
+pub fn encode_attr_out(a: Attr, ttl_s: u64, mut out: std.bytes.Bytes) {
+    out.push_u64_le(ttl_s)
+    pad(mut out, 8) // nanoseconds and padding
+    encode_attr(a, mut out)
+}
+
+/// `struct fuse_open_out`, 16 bytes.
+pub fn encode_open(o: OpenOut, mut out: std.bytes.Bytes) {
+    out.push_u64_le(o.fh)
+    out.push_u32_le(o.flags)
+    out.push_u32_le(0)
+}
+
+/// `struct fuse_write_out`, 8 bytes.
+pub fn encode_written(size: u32, mut out: std.bytes.Bytes) {
+    out.push_u32_le(size)
+    out.push_u32_le(0)
+}
+
+/// `struct fuse_statfs_out`, 80 bytes.
+pub fn encode_statfs(s: StatfsOut, mut out: std.bytes.Bytes) {
+    out.push_u64_le(s.blocks)
+    out.push_u64_le(s.bfree)
+    out.push_u64_le(s.bavail)
+    out.push_u64_le(s.files)
+    out.push_u64_le(s.ffree)
+    out.push_u32_le(s.bsize)
+    out.push_u32_le(s.namelen)
+    out.push_u32_le(s.frsize)
+    pad(mut out, 28) // padding and spare
+}
+
+/// Bytes one directory record takes, padded to 8.
+pub fn dirent_len(name_len: u64, plus: bool) -> u64 {
+    let base = DIRENT_HEADER_LEN + name_len + 7
+    base - base % 8 + if plus { ENTRY_OUT_LEN } else { 0 }
+}
+
+/// `struct fuse_dirent`, or `struct fuse_direntplus` when `plus`. An entry without `attr` gets node 0, which
+/// the kernel lists but doesn't look up.
+pub fn encode_dirent(d: DirEntry, plus: bool, mut out: std.bytes.Bytes) {
+    let kind = if d.kind > 15 { d.kind >> 12 } else { d.kind }
+    if plus {
+        if d.attr is .Some(a) {
+            encode_entry(EntryOut { ino: d.ino, generation: 0, entry_ttl_s: 1, attr_ttl_s: 1, attr: a }, mut out)
+        } else {
+            pad(mut out, ENTRY_OUT_LEN)
+        }
+    }
+    // Programs skip an entry whose inode is 0.
+    out.push_u64_le(if d.ino == 0 { 0xffffffff } else { d.ino })
+    out.push_u64_le(d.offset)
+    out.push_u32_le(d.name.len().to_u32())
+    out.push_u32_le(kind)
+    out.push_str(d.name)
+    let rest = d.name.len() % 8
+    if rest != 0 { pad(mut out, 8 - rest) }
+}
