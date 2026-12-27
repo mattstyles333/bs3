@@ -1,76 +1,87 @@
 <h1><img src="logo/logo.svg" alt="BS3" height="120"></h1>
 
-**BS3** is a fast, lightweight S3-compatible object store in one binary, written in [Blood](https://github.com/anomalyco/blood), with a built-in FUSE mount. It aims to be a drop-in replacement for Garage and MinIO.
+**Fast S3 storage in one 8.7 MiB Apache 2.0 binary.** Swap it in for MinIO or Garage and your S3 clients keep working. Written in [Blood](https://github.com/anomalyco/blood).
 
-BS3 is a fork of [**s0** by subplanehq](https://github.com/subplanehq/s0), under the Apache License 2.0. The object store is their work; BS3 adds to it. Names from s0 (`S0_*`, `/s0/*`, the `s0` command, disk formats) keep working.
+- **Faster and leaner than MinIO:** up to **11× faster reads**, **12× faster listing**, **47× lower read p99 under write load** and **5× less peak RAM**, while durably syncing every write to disk. [See the numbers](#benchmarks).
+- **Easy to move to:** S3 API, `MINIO_ROOT_*`, a built-in web console, and `bs3 migrate` to copy buckets from another S3 server (set up users and keys again).
+- **A Linux filesystem included:** `bs3 mount` turns a bucket into a folder, on BS3 or any S3 server. On BS3 it is up to **41× faster than `s3fs-fuse`** on MinIO, with atomic server-side renames and a 19 ms `ls -la` of 500 files.
+- **Static websites and CDN origin:** custom domains, CORS preflight, `Range`, `ETag`/`304`, and ready for Cloudflare Tunnel or proxied DNS.
+- **Scales with no external database or coordinator:** one server, 3-node Raft HA, a stretched WAN cluster with zones, or active-active replication between sites.
 
-> **Pre-alpha. Don't keep your only copy of anything here.** Blood's cryptography and TLS are **unaudited**: put Caddy (included) or your own proxy in front, and treat encryption at rest as a preview. Cluster tests have run as several processes on one computer, not on separate machines.
+BS3 builds on [**s0** by subplanehq](https://github.com/subplanehq/s0) (Apache 2.0): the object store is their work, BS3 adds to it, and s0's names (`S0_*`, `/s0/*`, the `s0` command, disk formats) keep working.
+
+> **Pre-alpha: don't keep your only copy here.** Blood's crypto and TLS are **unaudited**: put Caddy (included) or your own proxy in front, and treat encryption at rest as a preview.
+> Cluster tests have run only as several processes on one computer.
 
 ## Benchmarks
 
-**Is BS3 faster? In our single-machine tests, mostly yes:** small, range, image and shard reads were 2.3×–11× faster than MinIO (model loads and checkpoint restore about 1.5×–1.7×), and `bs3 mount` listed directories 24×–39× faster than `s3fs`. Where it isn't, we say so below. Figures are means of 2 rounds with no errors; [test setup and caveats](#test-setup).
+**Head to head with MinIO, Garage and `s3fs-fuse`:** same machine, 6 pinned cores, means of 2 interleaved rounds, zero errors. BS3 makes 3 `fdatasync` calls per 4 KiB PUT; MinIO makes 1, Garage by default 0. "×" is how many times better BS3 is.
 
-### S3 object store: BS3 vs MinIO & Garage
-
-- **Reads:** **3×–11× faster than MinIO** on small, range and image reads, and 2.3× on 128 MiB shards. **3.5×–22× faster than Garage** across the same reads.
-- **Writes under load:** **1.5×–4.3× faster than MinIO** and **1.7×–8.5× faster than Garage** (many concurrent 4 KB writes, images and large objects), while syncing more: BS3 does 3 `fdatasync` per 4 KiB PUT, MinIO 1, Garage by default 0.
-- **Listing and tail latency:** **12× faster than MinIO** at listing 20,000 keys (0.57 s vs 6.7 s), and **47× lower read p99 while a checkpoint is being written** (164 ms vs 7.7 s; Garage 83 s).
-- **Footprint:** **5× less peak memory and a 12× smaller binary** than MinIO (161 MiB vs 816 MiB peak RAM under the large-object load; 8.7 MiB vs 106 MiB binary).
-
-"vs" columns say how many times better BS3 is: more throughput, or less time, latency or memory.
+### S3 store: BS3 vs MinIO & Garage
 
 | Workload | BS3 | MinIO | Garage (no sync) | vs MinIO | vs Garage |
 |---|---:|---:|---:|---:|---:|
-| 4 KB GET, 64 connections (op/s) | **9,982** | 2,715 | 1,347 | 3.7× | 7.4× |
-| 4 KB PUT, 256 connections (op/s) | **2,219** | 516 | 261 | 4.3× | 8.5× |
-| Read 4 KB records (op/s) | **11,971** | 1,599 | 1,503 | 7.5× | 8.0× |
-| Random range reads (op/s) | **6,907** | 621 | 313 | 11× | 22× |
-| Read 115 KB images (op/s) | **3,305** | 996 | 928 | 3.3× | 3.6× |
-| Write 115 KB images (op/s) | **416** | 272 | 244 | 1.5× | 1.7× |
-| List 20,000 keys (s) | **0.57** | 6.72 | 0.94 | 12× | 1.7× |
-| Read 128 MiB shards (MB/s) | **736** | 324 | 213 | 2.3× | 3.5× |
-| Write 128 MiB shards (MB/s) | **212** | 102 | 60 | 2.1× | 3.6× |
-| Save checkpoint, 8 writers (MB/s) | **376** | 152 | 121 | 2.5× | 3.1× |
-| Load 2 GiB model, 8 readers (MB/s) | **790** | 491 | 185 | 1.6× | 4.3× |
-| Read p99 during checkpoint (ms) | **164** | 7,715 | 83,416 | 47× | 509× |
-| Peak server RAM (MiB) | **161** | 816 | 314 | 5.1× | 2.0× |
-
-**Trade-off:** with few connections, 4 KB writes are no big win. On one connection BS3 is about even with MinIO (69 vs 73 op/s; at 16 connections 488 vs 426), while Garage's default reaches 280 op/s on one connection because it writes only to the page cache, with no `fsync`.
+| 4 KB GET, 64 connections (op/s) | **9,982** | 2,715 | 1,347 | **3.7×** | **7.4×** |
+| 4 KB PUT, 256 connections (op/s) | **2,219** | 516 | 261 | **4.3×** | **8.5×** |
+| Random range reads (op/s) | **6,907** | 621 | 313 | **11×** | **22×** |
+| List 20,000 keys (s) | **0.57** | 6.72 | 0.94 | **12×** | **1.7×** |
+| Read 128 MiB shards (MB/s) | **736** | 324 | 213 | **2.3×** | **3.5×** |
+| Save checkpoint, 8 writers (MB/s) | **376** | 152 | 121 | **2.5×** | **3.1×** |
+| Read p99 during checkpoint (ms) | **164** | 7,715 | 83,416 | **47×** | **509×** |
+| Peak server RAM (MiB) | **161** | 816 | 314 | **5.1×** | **2.0×** |
+| Binary size (MiB) | **8.7** | 105 | 67 | **12×** | **7.8×** |
 
 ### Built-in FUSE mount: `bs3 mount` vs `s3fs-fuse`
 
-`bs3 mount` shows a bucket as a normal Linux directory: it uses BS3's faster listing and rename endpoints automatically on BS3, and the standard S3 API on other servers such as MinIO or Garage.
+A BS3 server adds atomic renames and faster listing; other servers get the standard S3 API, where `bs3 mount` still beats `s3fs` on MinIO in every row below except random reads.
 
-With BS3 behind it, against `s3fs` on MinIO or Garage:
+| Workload | `bs3 mount` (BS3) | `bs3 mount` (MinIO) | `s3fs` (MinIO) | `s3fs` (Garage) | BS3 vs `s3fs`/MinIO |
+|---|---:|---:|---:|---:|---:|
+| Cold `ls -la`, 500 files (ms) | **19** | 181 | 443 | 720 | **24×** |
+| Rename 64 MiB file (ms) | **29** | 582 | 743 | 965 | **25×** |
+| Rename 100-file folder (ms) | **67** | 2,095 | 2,762 | 1,364 | **41×** |
+| Cold 4 KB reads (op/s) | **469** | 232 | 41 | 12 | **11×** |
+| Concurrent 4 KB writes, 8 threads (op/s) | 126 | **132** | 33 | 31 | **3.8×** |
+| Random 16 KB reads, 4 threads (op/s) | **1,571** | 461 | 714 | 170 | **2.2×** |
+| Sequential write, 64 MiB (MB/s) | 101 | **118** | 61 | 36 | **1.7×** |
 
-- **24×–39× faster `ls -la`** (19 ms vs 443 ms and 720 ms) and **20×–41× faster renames** (29 ms for a 64 MiB file, 67 ms for a 100-file folder: an atomic rename on the server, not copy and delete). A smaller 16 MiB file renames 13× faster than on MinIO and 3.1× faster than on Garage (21 ms vs 283 ms and 66 ms).
-- **11×–38× faster small reads**, about **4× faster concurrent small writes**, **2.2×–9.3× faster random 16 KB reads** and **1.7×–2.8× faster 64 MiB writes**, using **2.4×–3.4× less CPU**.
+BS3 is slower at single-file deletes and, against unsynced Garage, one-connection writes; details below.
 
-With the same MinIO server behind both, `bs3 mount` still beats `s3fs` by **5.7×** on cold small reads, **4.0×** on concurrent small writes, **2.4×** on `ls`, **1.9×** on 64 MiB writes and **1.3×** on 64 MiB reads.
+<a id="test-setup"></a>
+<details>
+<summary>Full results, trade-offs and test setup</summary>
 
-| Workload | `bs3 mount` (on BS3) | `bs3 mount` (on MinIO) | `s3fs` (on MinIO) | `s3fs` (on Garage) | BS3 vs `s3fs` on MinIO |
+**More S3 results**
+
+| Workload | BS3 | MinIO | Garage (no sync) | vs MinIO | vs Garage |
+|---|---:|---:|---:|---:|---:|
+| Read 4 KB records (op/s) | **11,971** | 1,599 | 1,503 | 7.5× | 8.0× |
+| Read 115 KB images (op/s) | **3,305** | 996 | 928 | 3.3× | 3.6× |
+| Write 115 KB images (op/s) | **416** | 272 | 244 | 1.5× | 1.7× |
+| Write 128 MiB shards (MB/s) | **212** | 102 | 60 | 2.1× | 3.6× |
+| Load 2 GiB model, 8 readers (MB/s) | **790** | 491 | 185 | 1.6× | 4.3× |
+| 4 KB PUT, 1 connection (op/s) | 69 | 73 | **280** | 0.95× | 0.25× |
+
+**More mount results**
+
+| Workload | `bs3 mount` (BS3) | `bs3 mount` (MinIO) | `s3fs` (MinIO) | `s3fs` (Garage) | BS3 vs `s3fs`/MinIO |
 |---|---:|---:|---:|---:|---:|
 | Sequential read, 64 MiB (MB/s) | 175 | **226** | 170 | 77 | 1.03× |
-| Sequential write, 64 MiB (MB/s) | 101 | **118** | 61 | 36 | 1.7× |
-| Random 16 KB reads, 4 threads (op/s) | **1,571** | 461 | 714 | 170 | 2.2× |
-| Cold 4 KB reads (op/s) | **469** | 232 | 41 | 12 | 11× |
-| Concurrent 4 KB writes, 8 threads (op/s) | 126 | **132** | 33 | 31 | 3.8× |
-| Cold `ls -la`, 500 files (ms) | **19** | 181 | 443 | 720 | 24× |
-| Rename 64 MiB file (ms) | **29** | 582 | 743 | 965 | 25× |
-| Rename 100-file folder (ms) | **67** | 2,095 | 2,762 | 1,364 | 41× |
 | Delete 100 files (op/s) | 40 | **317** | 189 | 105 | 0.21× |
 | Mount CPU total (s) | 1.6 | **1.3** | 3.9 | 5.5 | 2.4× |
 | Mount peak RAM (MiB) | 83 | 74 | 18 | **18** | 0.21× |
 
-**Trade-off:** `bs3 mount` uses more memory than `s3fs` (74–83 MiB with `--cache-mb 64`; the default is 32) for its read cache. Deleting single files is slower on BS3 (40 op/s), which syncs every delete to disk; on MinIO, `bs3 mount` deletes 1.7× faster than `s3fs`, but its random reads there are slower (461 vs 714 op/s).
+**Trade-offs**
 
-<a id="test-setup"></a>
-<details>
-<summary>Test setup, durability and caveats</summary>
+- With few connections, 4 KB writes are no big win: on one, BS3 is about even with MinIO (at 16 connections 488 vs 426 op/s). Garage's default is faster on one because it writes only to the page cache, with no `fsync`.
+- `bs3 mount` uses more memory than `s3fs` for its read cache (74–83 MiB with `--cache-mb 64`; the default is 32).
+- Deleting single files is slower on BS3, which syncs every delete to disk. On MinIO, `bs3 mount` deletes 1.7× faster than `s3fs`, but its random reads are slower (461 vs 714 op/s).
+
+**Test setup**
 
 - **Run:** 2026-12-27, one Linux x86_64 host, ext4, loopback HTTP (no TLS or encryption), one copy of the data. Pinned to 6 quiet CPU cores: 2 server and 4 client (S3); 2 server, 2 FUSE and 2 client (mount). `bs3 mount` ran with `--cache-mb 64 --attr-ttl 10 --workers 8`, `s3fs` with `stat_cache_expire=10`.
 - **Method:** 2 interleaved rounds, BS3, MinIO, Garage and then reversed. The page cache was dropped with `posix_fadvise` between phases of the large-object and mount tests. No errors in any run.
-- **Versions and binary sizes:** BS3 (Blood 0.0.25, `--release --opt 3 --lto thin`, 8.7 MiB); MinIO `RELEASE.2026-12-21T00-09-29Z` (106 MiB); Garage 2.6.0 (LMDB, `replication_factor = 1`, 68 MiB); `s3fs-fuse` 1.93.
+- **Versions and binary sizes:** BS3 (Blood 0.0.25, `--release --opt 3 --lto thin`, 8.7 MiB); MinIO `RELEASE.2026-12-21T00-09-29Z` (105 MiB); Garage 2.6.0 (LMDB, `replication_factor = 1`, 67 MiB); `s3fs-fuse` 1.93.
 - **Durability** (checked with `strace`): BS3 does 3 `fdatasync` per 4 KiB PUT, more for some larger objects; MinIO on one drive does 1; Garage by default (`metadata_fsync = false`, `data_fsync = false`) does 0, and about 22 with both on.
 - **Caveats:** one shared machine; no TLS, encryption, real network, multi-node cluster or long runs. The two rounds sometimes differed by more than 4×, so treat small gaps as noise.
 
@@ -99,7 +110,7 @@ One Raft log decides everything; any one of three machines may be lost.
 ## Several sites (WAN)
 
 - **One stretched cluster:** `server --wan` slows Raft timings to suit WAN links, and `--zone` tells which machines fail together, so data and reads stay near. Writes need a majority of sites. See [bs3-multisite.yaml](deploy/kubernetes/bs3-multisite.yaml) (`BS3_WAN=1`, `BS3_ZONE`).
-- **Independent clusters, active-active:** set up S3 bucket replication in both directions. Each site keeps writing while cut off. Conflicting writes and deletes are ordered by hybrid logical clock and site ID, so all sites pick the same winner, without loops. It is asynchronous: watch `bs3_replication_lag_ms` and `bs3_replication_pending`, as a lost site loses what it hadn't sent.
+- **Independent clusters, active-active:** set up S3 bucket replication in both directions. Give each server its site name (`--site` or `BS3_SITE`). Each site keeps writing while cut off. Conflicting writes and deletes are ordered by hybrid logical clock and site ID, so all sites pick the same winner, without loops. It is asynchronous: watch `bs3_replication_lag_ms` and `bs3_replication_pending`, as a lost site loses what it hadn't sent.
 
 ## Static websites (including Cloudflare)
 
