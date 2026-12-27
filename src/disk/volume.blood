@@ -135,30 +135,112 @@ priv fn read_whole(fd: std.os.Fd, at: u64, len: u64, align: u64) -> Option<std.b
     .Some(move b)
 }
 
+/// A `large` file that is open for writing. `direct` says whether `O_DIRECT` is set now, `plain` that it can't be.
+priv struct Held { path: str, file: std.sys.FileId, flags: i32, direct: bool, plain: bool }
+priv linear struct Idle { path: str, fd: std.os.Fd }
+
+/// What writes keep from one call to the next: a buffer for each direct write that ran at the same time as others, and
+/// the `large` files, which are closed here only when the disk is.
+linear struct Spare { bufs: Vec<std.bytes.Bytes>, held: Map<i32, Held>, idle: Vec<Idle> }
+
+fn Spare.shared() -> Shared<Mutex<Spare>> { Shared.new_mutex<Spare>(Spare { bufs: [], held: Map.new(), idle: Vec.new_linear<Idle>() }) }
+fn Spare.done(move s: Shared<Mutex<Spare>>) needs { std.sys.Fs } {
+    Shared.release_mutex_with(move s) { move x =>
+        let Spare { bufs: _, held: _, idle } = move x
+        idle.drain_with { move i => Idle.close(move i) }
+    }
+}
+fn Idle.of(path: str, move fd: std.os.Fd) -> Idle { Idle { path: path.clone(), fd: move fd } }
+fn Idle.into_fd(move i: Idle) -> std.os.Fd {
+    let Idle { path: _, fd } = move i
+    move fd
+}
+fn Idle.close(move i: Idle) needs { std.sys.Fs } { std.sys.Fs.close_quiet(Idle.into_fd(move i)) }
+
+priv fn take_idle(s: Shared<Mutex<Spare>>, path: str) -> Option<Idle> {
+    Shared.with_mutex(s) { mut x => pick_idle(mut x.idle, path) }
+}
+/// Takes the one for `path` out. `Vec` can only pop a linear item, so those above it are set aside and put back.
+priv fn pick_idle(mut idle: Vec<Idle>, path: str) -> Option<Idle> {
+    if idle.is_empty() { return Option.None }
+    let .Ok(i) = try idle.pop_linear() else { return Option.None }
+    if i.path == path { return Option.Some(move i) }
+    let found: Option<Idle> = pick_idle(mut idle, path)
+    idle.push_linear(move i)
+    move found
+}
+
+/// A file that was deleted or replaced is opened anew, so that writes fail at once if somebody deleted the folder.
+priv fn still_there(s: Shared<Mutex<Spare>>, path: str, raw: i32) -> bool needs { std.sys.Fs } {
+    let now: Option<std.sys.FileId> = if (try std.sys.Fs.stat(path)) is .Ok(st) { st.file_id() } else { .None }
+    now.is_some() && Shared.with_mutex(s, { mut x => if x.held.lookup(raw) is .Some(h) { now == .Some(h.file) } else { false } })
+}
+
+priv fn hold(s: Shared<Mutex<Spare>>, path: str, fd: std.os.Fd) needs { std.sys.Fs, Volume } {
+    let raw = fd.borrow().raw_fd()
+    let file: Option<std.sys.FileId> = if (try std.sys.Fs.stat_fd(fd)) is .Ok(st) { st.file_id() } else { .None }
+    let flags = (try Volume.fcntl(raw, GET_FLAGS, 0)).ok()
+    if file is .Some(file) && flags is .Some(flags) {
+        Shared.with_mutex(s) { mut x => x.held.insert(raw, Held { path: path.clone(), file, flags, direct: false, plain: false }) }
+    }
+}
+
+/// Sets or clears `O_DIRECT` if need be. True if the file is held and now is as asked.
+priv fn set_direct(s: Shared<Mutex<Spare>>, raw: i32, direct: bool) -> bool needs { Volume } {
+    let .Some(h) = Shared.with_mutex(s, { mut x => x.held.get_cloned(raw) }) else { return false }
+    if h.direct == direct { return !(direct && h.plain) }
+    if direct && h.plain { return false }
+    let done = (try Volume.fcntl(raw, SET_FLAGS, if direct { h.flags | direct_flag() } else { h.flags })).ok().is_some()
+    if done { h.direct = direct } else { h.plain = true }
+    Shared.with_mutex(s) { mut x => x.held.insert(raw, move h) }
+    done
+}
+
+/// After a direct write that didn't work, the file is written through the page cache for good.
+priv fn refuse_direct(s: Shared<Mutex<Spare>>, raw: i32) needs { Volume } {
+    let _ = set_direct(s, raw, false)
+    Shared.with_mutex(s) { mut x => if x.held.remove(raw) is .Some(h) { x.held.insert(raw, Held { plain: true, ..h }) } }
+}
+
 /// Through the page cache, a burst of uploads made reads wait for seconds.
-/// `spare` holds a buffer for each write that ran at the same time as others.
-pub layer std.sys.Fs.Direct(move spare: Shared<Mutex<Vec<std.bytes.Bytes>>>): std.sys.Fs needs { std.sys.Fs, Volume } {
-    let big: Shared<Mutex<Set<i32>>> = Shared.new_mutex<Set<i32>>(Set.new())
+pub layer std.sys.Fs.Direct(move spare: Shared<Mutex<Spare>>): std.sys.Fs needs { std.sys.Fs, Volume } {
+    let s: Shared<Mutex<Spare>> = move spare
+    defer Spare.done(move s)
     fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        let large = std.os.target() is .Linux && (how is .ReadWrite) && path.ends_with("/large")
+        if large {
+            let had: Option<Idle> = take_idle(s, path)
+            if move had is .Some(i) {
+                let fd = Idle.into_fd(move i)
+                let raw = fd.borrow().raw_fd()
+                if still_there(s, path, raw) { return move fd }
+                Shared.with_mutex(s) { mut x => let _ = x.held.remove(raw) }
+                std.sys.Fs.close_quiet(move fd)
+            }
+        }
         let fd = std.sys.Fs.open(path, how)?
-        let raw = fd.borrow().raw_fd()
-        let yes = std.os.target() is .Linux && (how is .ReadWrite) && path.ends_with("/large")
         // Numbers are used again after a close.
-        Shared.with_mutex(big) { mut b => if yes { let _ = b.insert(raw) } else { let _ = b.remove(raw) } }
+        let raw = fd.borrow().raw_fd()
+        Shared.with_mutex(s) { mut x => let _ = x.held.remove(raw) }
+        if large { hold(s, path, fd) }
         fd
+    }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        let raw = fd.borrow().raw_fd()
+        if Shared.with_mutex(s, { mut x => x.held.lookup(raw) }) is .Some(h) {
+            let i = Idle.of(h.path, move fd)
+            Shared.with_mutex(s) { mut x => x.idle.push_linear(move i) }
+        } else { std.sys.Fs.close(move fd)? }
     }
     fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
         let raw = fd.borrow().raw_fd()
-        if bytes.len() >= DIRECT_MIN && bytes.len() % base.BLOCK == 0 && at % base.BLOCK == 0 && Shared.with_mutex(big, { mut b => b.contains(raw) }) {
-            let flags = (try Volume.fcntl(raw, GET_FLAGS, 0)).ok() ?? 0
-            if (try Volume.fcntl(raw, SET_FLAGS, flags | direct_flag())).ok().is_some() {
-                let m = Shared.with_mutex(spare) { mut s => (try s.pop()).ok() } ?? std.bytes.Bytes.new()
-                let n = write_aligned(mut m, raw, at, bytes)
-                Shared.with_mutex(spare) { mut s => s.push(move m) }
-                let _ = (try Volume.fcntl(raw, SET_FLAGS, flags)).ok()
-                if n is .Some(n) { return n }
-            }
-            Shared.with_mutex(big) { mut b => let _ = b.remove(raw) }
+        let direct = bytes.len() >= DIRECT_MIN && bytes.len() % base.BLOCK == 0 && at % base.BLOCK == 0
+        if set_direct(s, raw, direct) && direct {
+            let m = Shared.with_mutex(s) { mut x => (try x.bufs.pop()).ok() } ?? std.bytes.Bytes.new()
+            let n = write_aligned(mut m, raw, at, bytes)
+            Shared.with_mutex(s) { mut x => x.bufs.push(move m) }
+            if n is .Some(n) { return n }
+            refuse_direct(s, raw)
         }
         std.sys.Fs.write_at(fd, at, bytes)?
     }
