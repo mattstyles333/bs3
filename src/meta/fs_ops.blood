@@ -1,0 +1,169 @@
+/// What the native filesystem API asks of the state: batched stat, the change feed and atomic rename.
+namespace meta
+
+/// The inline bodies of a rename are copied into one log entry, so their rows may not be larger than this.
+const RENAME_BYTES: u64 = 4194304
+
+pub struct StatEntry { pub key: Vec<u8>, pub kind: str, pub size: u64, pub mtime_ms: u64, pub etag: str }
+pub struct ChangeFeed { pub cursor: u64, pub reset: bool, pub keys: Vec<Vec<u8>> }
+
+priv fn entry(key: Vec<u8>, kind: str) -> StatEntry { StatEntry { key: key.clone(), kind: kind.clone(), size: 0, mtime_ms: 0, etag: "" } }
+priv fn deleted(val: [u8]) -> bool fails { Broken } { (head(val) catch { std.Malformed { .. } => fail Broken {} }).deleted }
+
+/// The stored value of the object at `key`, unless there is none or it is a delete mark.
+priv fn live(s: State, mut c: Cache, bucket: u64, key: Vec<u8>) -> Option<Vec<u8>> fails { Wait, Broken } {
+    let .Some(v) = get(s, mut c, current(bucket, key))? else { return .None }
+    if deleted(v)? { .None } else { .Some(v.clone()) }
+}
+
+/// Errs on the side of yes if there are too many delete marks to look through.
+priv fn has_under(s: State, mut c: Cache, bucket: u64, dir: Vec<u8>) -> bool fails { Wait, Broken } {
+    let all = within(CURRENT, bucket, dir)
+    let sc = Scan.new(s, all, past(all), LIST_WORK)
+    sc.bare = true
+    while sc.next(s, mut c)? { if !deleted(sc.val(c))? { return true } }
+    sc.tired
+}
+
+priv fn stat(s: State, mut c: Cache, bucket: u64, key: Vec<u8>) -> StatEntry fails { Wait, Broken } {
+    if key.is_empty() { return entry(key, "dir") }
+    if live(s, mut c, bucket, key)? is .Some(v) {
+        let o = bare_object(v) catch { std.Malformed { .. } => fail Broken {} }
+        return StatEntry { key: key.clone(), kind: "file", size: o.size, mtime_ms: o.modified_ms, etag: o.etag.clone() }
+    }
+    let dir = key.clone()
+    if !std.bytes.ends_with(dir, b"/") { dir.push(47) }
+    entry(key, if has_under(s, mut c, bucket, dir)? { "dir" } else { "missing" })
+}
+
+/// The index as of which the entries hold, and one entry for each key. The caller checks that the bucket is there.
+pub fn lookup_many(s: State, mut c: Cache, bucket: str, keys: Vec<Vec<u8>>) -> (u64, Vec<StatEntry>) fails { Wait, Broken } {
+    let out: Vec<StatEntry> = []
+    let id: Option<u64> = if s.buckets.get_view(bucket) is .Some(b) { .Some(b.id) } else { .None }
+    let waits = false
+    for k in keys {
+        let .Some(i) = id else { out.push(entry(k, "missing")); continue }
+        // Goes on after a missing block, so that everything wanted is fetched at once.
+        let x = stat(s, mut c, i, k) catch { Wait { .. } => { waits = true; continue }, _ => ? }
+        out.push(move x)
+    }
+    if waits { fail Wait {} }
+    (s.at.index, out)
+}
+
+/// Keys of `bucket` that changed after `since`. `reset` means that not all of them are known any more.
+/// More than `max` keys may not fit: then `cursor` stops behind the last index whose keys are all in.
+pub fn changes_since(s: State, bucket: str, since: u64, max: u32) -> ChangeFeed {
+    let reset = ChangeFeed { cursor: s.at.index, reset: true, keys: [] }
+    let .Some(b) = s.buckets.get_view(bucket) else { return reset }
+    if since == 0 || since < s.changes.floor || since > s.at.index { return reset }
+    let room = std.num.max(max.to_u64(), 1)
+    let seen: Set<Vec<u8>> = Set.new()
+    let keys: Vec<Vec<u8>> = []
+    let n = s.changes.entries.len()
+    let i: u64 = 0
+    let done = since
+    while i < n {
+        let .Some(first) = s.changes.entries.get(i) else { break }
+        let index = first.index
+        let group: Vec<Vec<u8>> = []
+        while i < n {
+            let .Some(e) = s.changes.entries.get(i) else { break }
+            if e.index != index { break }
+            i += 1
+            if index > since && e.bucket == b.id && !seen.contains(e.key) {
+                let _ = seen.insert(e.key.clone())
+                group.push(e.key.clone())
+            }
+        }
+        if keys.len() + group.len() > room {
+            if keys.is_empty() { return reset }
+            return ChangeFeed { cursor: done, reset: false, keys: move keys }
+        }
+        for k in group { keys.push(k.clone()) }
+        done = std.num.max(index, since)
+    }
+    ChangeFeed { cursor: s.at.index, reset: false, keys: move keys }
+}
+
+priv fn refuse(code: str) -> Result<(u64, Vec<Effect>), base.Fault> { .Err(base.s3(code)) }
+
+priv fn as_dir(k: Vec<u8>) -> Vec<u8> {
+    let out = k.clone()
+    if !std.bytes.ends_with(out, b"/") { out.push(47) }
+    out
+}
+
+priv struct Moving { key: Vec<u8>, val: Vec<u8> }
+
+priv fn row(move key: Vec<u8>, move val: Vec<u8>, dead: bool, move old: Fate) -> Effect { .Row { key: move key, val: move val, dead, born: false, old: move old } }
+
+/// The row at `from` goes, and its bodies live on at `to`: inline ones are copied, the others are shared.
+priv fn move_row(mut out: Vec<Effect>, bucket: u64, from: Vec<u8>, to: Vec<u8>, val: Vec<u8>) fails { Broken } {
+    let copied: Vec<u32> = []
+    let i: u32 = 0
+    for p in pieces(CURRENT, val) catch { std.Malformed { .. } => fail Broken {} } {
+        match p.what {
+            .Inline { .. } => copied.push(i),
+            .Whole { blob } => {
+                out.push(row(blob_ref(blob.id, bucket, to), [], false, .Dies))
+                out.push(row(blob_ref(blob.id, bucket, from), [], true, .Dies))
+            }
+            .Packed { .. } => {}
+        }
+        i += 1
+    }
+    out.push(row(current(bucket, from), [], true, .Lives { copied: move copied }))
+    out.push(row(current(bucket, to), val.clone(), false, .Dies))
+}
+
+/// Moves one object, or with `prefix` everything under the directory `from`, in one log entry. Answers how many
+/// objects move. The caller must let nothing else change either side until the effects are confirmed.
+///
+/// Refused with `InvalidRequest` where a move isn't the same as copy and delete: versions, locks, migration,
+/// notification and replication. `TooManyKeys` tells the client to do it in parts.
+pub fn judge_rename(s: State, mut c: Cache, bucket: str, from: Vec<u8>, to: Vec<u8>, prefix: bool, overwrite: bool, limit: u32) -> Result<(u64, Vec<Effect>), base.Fault> fails { Wait, Broken } {
+    let .Some(b) = s.buckets.get_view(bucket) else { return refuse("NoSuchBucket") }
+    if !(b.versioning is .Never) || b.locks || has_setting(b, "migrate") || has_setting(b, "notification") || has_setting(b, "replication") { return refuse("InvalidRequest") }
+    if from.is_empty() || to.is_empty() { return refuse("InvalidArgument") }
+    let src = if prefix { as_dir(from) } else { from.clone() }
+    let dst = if prefix { as_dir(to) } else { to.clone() }
+    if src == dst { return refuse("InvalidArgument") }
+    // Into itself, or onto a directory that holds it.
+    if prefix && (std.bytes.starts_with(dst, src) || std.bytes.starts_with(src, dst)) { return refuse("InvalidArgument") }
+
+    let found: Vec<Moving> = []
+    if prefix {
+        let all = within(CURRENT, b.id, src)
+        let sc = Scan.new(s, all, past(all), std.u64.MAX)
+        let bytes: u64 = 0
+        while sc.next(s, mut c)? {
+            if deleted(sc.val(c))? { continue }
+            bytes += sc.val(c).len()
+            if found.len() >= limit.to_u64() || bytes > RENAME_BYTES { return refuse("TooManyKeys") }
+            found.push(Moving { key: sc.key()[9..].to_vec(), val: sc.val(c).to_vec() })
+        }
+        if found.is_empty() { return refuse("NoSuchKey") }
+        // A file where the directory should go.
+        if !overwrite && live(s, mut c, b.id, to)?.is_some() { return refuse("FileExists") }
+    } else {
+        let .Some(v) = live(s, mut c, b.id, src)? else { return refuse("NoSuchKey") }
+        found.push(Moving { key: src.clone(), val: v.clone() })
+    }
+
+    let out: Vec<Effect> = []
+    let waits = false
+    for f in found {
+        let target = dst.clone()
+        target.push_bytes(f.key.view_of()[src.len()..])
+        if target.len() > base.KEY_MAX { return refuse("KeyTooLongError") }
+        if !overwrite {
+            let there = live(s, mut c, b.id, target) catch { Wait { .. } => { waits = true; continue }, _ => ? }
+            if there.is_some() { return refuse("FileExists") }
+        }
+        // What was at the target loses its row to this one, and with that its bodies.
+        move_row(mut out, b.id, f.key, target, f.val)?
+    }
+    if waits { fail Wait {} }
+    .Ok((found.len(), out))
+}

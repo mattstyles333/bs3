@@ -7,6 +7,7 @@
 /// event   = 6 queue(1) number(8)
 /// gone    = 7 log index(8) blob(16)                 a blob that nothing needs since that entry
 /// gone at = 8 blob(16)                              that index
+/// blob ref = 9 blob(16) bucket(8) key               a whole blob that a rename moved away from its owner
 /// ```
 /// Numbers are big-endian. `key'` is the key with every 0 byte written as 0 255, and 0 1 at the end. So a
 /// key sorts before every longer key that starts with it, just as the plain keys in `current` do.
@@ -20,6 +21,7 @@ pub const PART: u8 = 5
 pub const EVENT: u8 = 6
 pub const GONE: u8 = 7
 pub const GONE_AT: u8 = 8
+pub const BLOB_REF: u8 = 9
 
 pub const ID_MAX: u64 = 1024
 
@@ -97,6 +99,27 @@ pub fn gone_at(b: base.BlobId) -> Vec<u8> {
     k.push_u64_be(b.session)
     k.push_u64_be(b.seq)
     k
+}
+
+pub fn blob_ref(blob: base.BlobId, bucket_id: u64, key: [u8]) -> Vec<u8> {
+    let k: Vec<u8> = [BLOB_REF]
+    k.push_u64_be(blob.session)
+    k.push_u64_be(blob.seq)
+    k.push_u64_be(bucket_id)
+    k.push_bytes(key)
+    k
+}
+/// From and to of all refs of `blob`.
+pub fn blob_ref_prefix(blob: base.BlobId) -> (Vec<u8>, Vec<u8>) {
+    let k: Vec<u8> = [BLOB_REF]
+    k.push_u64_be(blob.session)
+    k.push_u64_be(blob.seq)
+    let end = past(k)
+    (k, end)
+}
+pub fn parse_blob_ref(row: [u8]) -> Option<(u64, Vec<u8>)> {
+    if row.len() < 25 || row[0] != BLOB_REF { return .None }
+    .Some((std.bytes.load_u64_be(row, 17), row[25..].to_vec()))
 }
 
 pub fn past(prefix: [u8]) -> Vec<u8> {

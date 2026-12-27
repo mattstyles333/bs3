@@ -1,0 +1,148 @@
+/// The JSON of `/bs3/fs/v1/*`: parses requests and writes answers. No state and no I/O. The server checks
+/// SigV4 and IAM on the parsed `bucket`.
+namespace fsapi
+
+pub const PROTOCOL: u32 = 1
+pub const MAX_BATCH: u64 = 256
+pub const MAX_RENAME_KEYS: u32 = 1000
+pub const MAX_LIST: u32 = 1000
+pub const MAX_CHANGES: u32 = 8192
+pub const RELEASE: str = "0.3.0"
+pub const CONTENT_TYPE: str = "application/json"
+
+pub struct Stat { pub bucket: str, pub keys: Vec<Vec<u8>> }
+pub struct Readdir { pub bucket: str, pub prefix: Vec<u8>, pub after: Vec<u8>, pub max: u32 }
+pub struct Changes { pub bucket: str, pub since: u64, pub max: u32 }
+pub struct Rename { pub bucket: str, pub from: Vec<u8>, pub to: Vec<u8>, pub prefix: bool, pub overwrite: bool }
+pub struct File { pub key: Vec<u8>, pub size: u64, pub mtime_ms: u64, pub etag: str }
+pub struct Listing { pub cursor: u64, pub more: bool, pub next: Vec<u8>, pub dirs: Vec<Vec<u8>>, pub files: Vec<File> }
+
+@derive(std.Json)
+priv struct Info { protocol: u32, server: str, release: str, features: Vec<str>, max_batch: u64, max_rename_keys: u32 }
+@derive(std.Json)
+priv struct EntryJson { key: str, kind: str, size: u64, mtime_ms: u64, etag: str }
+@derive(std.Json)
+priv struct StatJson { cursor: u64, entries: Vec<EntryJson> }
+@derive(std.Json)
+priv struct FileJson { key: str, size: u64, mtime_ms: u64, etag: str }
+@derive(std.Json)
+priv struct ReaddirJson { cursor: u64, more: bool, next: str, dirs: Vec<str>, files: Vec<FileJson> }
+@derive(std.Json)
+priv struct ChangesJson { cursor: u64, reset: bool, keys: Vec<str> }
+@derive(Copy, std.Json)
+priv struct RenameJson { cursor: u64, moved: u64 }
+@derive(std.Json)
+priv struct ErrorJson { error: str, message: str }
+
+priv fn bad(why: str) -> base.Fault { base.Fault.S3 { code: "InvalidArgument", detail: why.clone() } }
+
+priv fn bucket_name(name: str) -> str fails { base.Fault } {
+    if name.is_empty() || name.len() > 63 || name.contains("/") { fail bad("bad bucket name") }
+    name.clone()
+}
+priv fn key_bytes(text: str, may_be_empty: bool) -> Vec<u8> fails { base.Fault } {
+    if (text.is_empty() && !may_be_empty) || text.len() > base.KEY_MAX { fail bad("bad key length") }
+    std.bytes.of_str(text)
+}
+
+pub fn parse_stat(body: [u8]) -> Stat fails { base.Fault } {
+    try {
+        let root = std.json.Cursor.new(body)
+        let bucket = bucket_name(root.field("bucket")?.as_str()?)?
+        let list = root.field("keys")?
+        let keys: Vec<Vec<u8>> = []
+        while list.next_elem()? is .Some(e) {
+            if keys.len() >= MAX_BATCH { fail bad("too many keys") }
+            keys.push(key_bytes(e.as_str()?, true)?)
+        }
+        Stat { bucket: move bucket, keys: move keys }
+    } catch {
+        std.json.Bad { .. } => fail bad("bad JSON")
+        _ => ?
+    }
+}
+
+pub fn parse_readdir(body: [u8]) -> Readdir fails { base.Fault } {
+    try {
+        let root = std.json.Cursor.new(body)
+        let bucket = bucket_name(root.field("bucket")?.as_str()?)?
+        let prefix = key_bytes(root.str_or("prefix", "")?, true)?
+        let after = key_bytes(root.str_or("after", "")?, true)?
+        let max = root.u64_or("max", MAX_LIST.to_u64())?
+        if max == 0 || max > MAX_LIST.to_u64() { fail bad("max is out of range") }
+        Readdir { bucket: move bucket, prefix: move prefix, after: move after, max: max.to_u32() }
+    } catch {
+        std.json.Bad { .. } => fail bad("bad JSON")
+        _ => ?
+    }
+}
+
+pub fn parse_rename(body: [u8]) -> Rename fails { base.Fault } {
+    try {
+        let root = std.json.Cursor.new(body)
+        let bucket = bucket_name(root.field("bucket")?.as_str()?)?
+        let from = key_bytes(root.field("from")?.as_str()?, false)?
+        let to = key_bytes(root.field("to")?.as_str()?, false)?
+        let prefix = root.opt_bool("prefix")? ?? false
+        let overwrite = root.opt_bool("overwrite")? ?? false
+        Rename { bucket: move bucket, from: move from, to: move to, prefix, overwrite }
+    } catch {
+        std.json.Bad { .. } => fail bad("bad JSON")
+        _ => ?
+    }
+}
+
+priv fn number(text: str) -> u64 fails { base.Fault } { std.num.parse_u64(text) catch { _ => fail bad("not a number") } }
+
+/// Of the query string, already decoded.
+pub fn parse_changes(args: Vec<(str, str)>) -> Changes fails { base.Fault } {
+    let bucket = ""
+    let since: u64 = 0
+    let max = MAX_LIST.to_u64()
+    for a in args {
+        if a.0 == "bucket" { bucket = a.1.clone() }
+        if a.0 == "since" { since = number(a.1)? }
+        if a.0 == "max" { max = number(a.1)? }
+    }
+    if max == 0 || max > MAX_CHANGES.to_u64() { fail bad("max is out of range") }
+    Changes { bucket: bucket_name(bucket)?, since, max: max.to_u32() }
+}
+
+priv fn text(k: Vec<u8>) -> str { std.text.from_utf8_lossy(k) }
+
+pub fn info_json() -> str {
+    std.json.encode(Info { protocol: PROTOCOL, server: "bs3", release: RELEASE, features: ["stat", "readdir", "changes", "rename"], max_batch: MAX_BATCH, max_rename_keys: MAX_RENAME_KEYS })
+}
+pub fn stat_json(cursor: u64, entries: Vec<meta.StatEntry>) -> str {
+    let out: Vec<EntryJson> = []
+    for e in entries { out.push(EntryJson { key: text(e.key), kind: e.kind.clone(), size: e.size, mtime_ms: e.mtime_ms, etag: e.etag.clone() }) }
+    std.json.encode(StatJson { cursor, entries: move out })
+}
+pub fn readdir_json(l: Listing) -> str {
+    let dirs: Vec<str> = []
+    for d in l.dirs { dirs.push(text(d)) }
+    let files: Vec<FileJson> = []
+    for f in l.files { files.push(FileJson { key: text(f.key), size: f.size, mtime_ms: f.mtime_ms, etag: f.etag.clone() }) }
+    std.json.encode(ReaddirJson { cursor: l.cursor, more: l.more, next: text(l.next), dirs: move dirs, files: move files })
+}
+pub fn changes_json(f: meta.ChangeFeed) -> str {
+    let keys: Vec<str> = []
+    for k in f.keys { keys.push(text(k)) }
+    std.json.encode(ChangesJson { cursor: f.cursor, reset: f.reset, keys: move keys })
+}
+pub fn rename_json(cursor: u64, moved: u64) -> str { std.json.encode(RenameJson { cursor, moved }) }
+
+/// The HTTP status and body for a fault.
+pub fn error_answer(f: base.Fault) -> (u32, str) {
+    let (code, detail) = match f {
+        .S3 { code, detail } => (code.clone(), detail.clone()),
+        _ => ("ServiceUnavailable", ""),
+    }
+    let status: u32 = match code {
+        "FileExists" => 409,
+        "TooManyKeys" => 413,
+        "ServiceUnavailable" => 503,
+        _ => base.s3_status(code),
+    }
+    (status, std.json.encode(ErrorJson { error: move code, message: move detail }))
+}

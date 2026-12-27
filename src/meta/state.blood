@@ -75,6 +75,13 @@ pub const FORMAT: u32 = 2
 @derive(bind.Pack)
 priv struct Stored { rest: Rest, answers: Vec<u8> }
 
+/// Changes of current rows that are kept for `changes_since`.
+pub const CHANGES_MAX: u64 = 8192
+
+pub struct ChangeEntry { pub index: u64, pub bucket: u64, pub key: Vec<u8> }
+/// In memory only. Every change behind `floor` is here; what happened up to it may be missing.
+pub struct ChangeRing { pub entries: std.VecDeque<ChangeEntry>, pub floor: u64 }
+
 pub struct State {
     pub at: base.LogPos
     pub pos: u64
@@ -107,6 +114,7 @@ pub struct State {
     pub base: Option<(Rest, u64)>
     /// Flushed rows, freed a few at a time: all at once would hold everyone up.
     pub waste: Vec<Mem>
+    pub changes: ChangeRing
 }
 
 pub fn State.new() -> State {
@@ -116,7 +124,15 @@ pub fn State.new() -> State {
         acked: (0, 0), sessions: Map.new(), shut: [], floors: Map.new(), answers: Answers.new(),
         packs: Map.new(), cluster: base.Cluster.empty(), mem: Mem.new(), frozen: .None,
         ver: 0, flushed: zero, tables: [], runs: [], waste: [], spent: std.OrderedMap.new(), kept: [], base: .None,
+        changes: ChangeRing { entries: std.VecDeque.new(), floor: 0 },
     }
+}
+
+pub fn State.note_change(mut s: State, bucket: u64, key: Vec<u8>) {
+    if s.changes.entries.len() >= CHANGES_MAX {
+        if s.changes.entries.pop_front() is .Some(old) { s.changes.floor = old.index }
+    }
+    s.changes.entries.push_back(ChangeEntry { index: s.at.index, bucket, key: key.clone() })
 }
 
 const GENERATION: u64 = 1 << 40
@@ -299,6 +315,7 @@ priv fn put_row(mut s: State, move key: Vec<u8>, move val: Vec<u8>, dead: bool, 
     if born {
         if try { head(val)? } is .Ok(o) { let _ = s.usage.modify(bucket) { u => u.objects += 1; u.bytes += o.size } }
     }
+    if kind == CURRENT && key.len() >= 9 { s.note_change(bucket, key[9..].to_vec()) }
     let gone: Option<Worth> = .None
     let size = key.len() + 64
     s.mem.bytes += size + val.len()
@@ -438,6 +455,7 @@ pub fn State.load(c: base.Checkpoint, blob: base.BlobRef) -> State fails { std.M
     }
     r.packs = c.packs.clone()
     s.at = c.at
+    s.changes.floor = c.at.index
     s.pos = r.pos
     s.at_ms = r.at_ms
     s.docs_ver = r.docs_ver
