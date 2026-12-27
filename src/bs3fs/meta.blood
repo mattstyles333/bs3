@@ -1,0 +1,142 @@
+namespace bs3fs
+
+const ROOT: u64 = 1
+const UNKNOWN_INO: u64 = 4_294_967_295
+const CHANGES_EVERY_MS: u64 = 1000
+
+/// `key` is below the mounted prefix and has no slash at its end. `local` means that the newest content is still here.
+struct Node { key: str, dir: bool, size: u64, mtime_ms: u64, etag: str, at_ms: u64, lookups: u64, local: bool }
+
+struct Handle { ino: u64, write: bool, next: u64, window: u64 }
+
+struct Listing { items: Vec<Item>, at_ms: u64 }
+
+/// Everything the workers share, except the write buffers. Never held during a request to the server.
+struct Meta {
+    nodes: Map<u64, Node>
+    names: Map<str, u64>
+    handles: Map<u64, Handle>
+    /// Open directories: what `readdir` returns for one handle stays the same while it is read.
+    dirs: Map<u64, Vec<Item>>
+    listings: Map<u64, Listing>
+    blocks: Blocks
+    last_ino: u64
+    last_fh: u64
+    cursor: u64
+    polled_ms: u64
+}
+
+fn Meta.new(cache_mb: u64) -> Meta {
+    let m = Meta { nodes: Map.new(), names: Map.new(), handles: Map.new(), dirs: Map.new(), listings: Map.new(), blocks: Blocks.new(cache_mb), last_ino: ROOT, last_fh: 0, cursor: 0, polled_ms: 0 }
+    m.nodes.insert(ROOT, Node { key: "", dir: true, size: 0, mtime_ms: 0, etag: "", at_ms: 0, lookups: 1, local: false })
+    m.names.insert("", ROOT)
+    m
+}
+
+fn Meta.node(m: Meta, ino: u64) -> Node fails { FsErr } { m.nodes.lookup(ino) ?? (fail FsErr { errno: ENOENT }) }
+
+/// The inode of a name, made if it is new. What the server says replaces what was known, unless there is newer content here.
+fn Meta.intern(mut m: Meta, key: str, x: Item, now: u64) -> u64 {
+    if m.names.lookup(key) is .Some(ino) {
+        if m.nodes.lookup(ino) is .Some(n) {
+            if !n.local {
+                n.dir = x.dir
+                n.size = x.size
+                if x.mtime_ms > 0 { n.mtime_ms = x.mtime_ms }
+                n.etag = x.etag.clone()
+                n.at_ms = now
+                m.nodes.insert(ino, move n)
+            }
+            return ino
+        }
+    }
+    m.last_ino += 1
+    let ino = m.last_ino
+    m.nodes.insert(ino, Node { key: key.clone(), dir: x.dir, size: x.size, mtime_ms: x.mtime_ms, etag: x.etag.clone(), at_ms: now, lookups: 0, local: false })
+    m.names.insert(key.clone(), ino)
+    ino
+}
+
+fn Meta.counted(mut m: Meta, ino: u64) {
+    if m.nodes.lookup(ino) is .Some(n) { n.lookups += 1; m.nodes.insert(ino, move n) }
+}
+
+fn Meta.put_node(mut m: Meta, ino: u64, move n: Node) {
+    if m.nodes.contains(ino) { m.nodes.insert(ino, move n) }
+}
+
+/// Forgets the listings of every directory above `key`: a change can make or remove any of them.
+fn Meta.touched(mut m: Meta, key: str) {
+    let at = key.clone()
+    loop {
+        at = parent_of(at)
+        if m.names.lookup(at) is .Some(ino) { let _ = m.listings.remove(ino) }
+        if at.is_empty() { break }
+    }
+}
+
+/// The name no longer leads to its inode, which lives on until the kernel forgets it.
+fn Meta.unnamed(mut m: Meta, key: str) {
+    let _ = m.names.remove(key)
+    m.touched(key)
+}
+
+fn Meta.named(m: Meta, ino: u64, key: str) -> bool { m.names.lookup(key) == .Some(ino) }
+
+fn Meta.moved(mut m: Meta, from: str, to: str) {
+    let below = "$from/"
+    let under = "$to/"
+    let gone: Vec<str> = []
+    let moving: Vec<(str, u64)> = []
+    for k in m.names.keys_view() {
+        if k == to || k.starts_with(under) { gone.push(k.clone()) }
+        if k == from || k.starts_with(below) { if m.names.lookup(k) is .Some(ino) { moving.push((k.clone(), ino)) } }
+    }
+    for k in gone { let _ = m.names.remove(k) }
+    for x in moving {
+        let _ = m.names.remove(x.0)
+        let key = "$to${x.0[from.len()..]}"
+        if m.nodes.lookup(x.1) is .Some(n) { n.key = key.clone(); m.nodes.insert(x.1, move n) }
+        m.names.insert(move key, x.1)
+    }
+    m.listings.clear()
+}
+
+fn Meta.changed(mut m: Meta, prefix: str, c: Changes) {
+    m.cursor = c.cursor
+    if c.reset {
+        m.listings.clear()
+        let all: Vec<u64> = []
+        for k in m.nodes.keys_view() { all.push(k) }
+        for ino in all { m.expire(ino) }
+        return
+    }
+    for full in c.keys {
+        if !full.starts_with(prefix) { continue }
+        let key = full[prefix.len()..].clone()
+        if key.ends_with("/") { key = key[..key.len() - 1].clone() }
+        if key.is_empty() { continue }
+        if m.names.lookup(key) is .Some(ino) { m.expire(ino); let _ = m.listings.remove(ino) }
+        m.touched(key)
+    }
+}
+
+fn Meta.expire(mut m: Meta, ino: u64) {
+    if m.nodes.lookup(ino) is .Some(n) { n.at_ms = 0; m.nodes.insert(ino, move n) }
+}
+
+fn parent_of(key: str) -> str {
+    let i = key.len()
+    while i > 0 {
+        i -= 1
+        if key.byte(i) == '/' { return key[..i].clone() }
+    }
+    ""
+}
+
+fn child_of(dir: str, name: str) -> str fails { FsErr } {
+    if name.is_empty() || name == "." || name == ".." || name.contains("/") { fail FsErr { errno: EINVAL } }
+    let key = if dir.is_empty() { name.clone() } else { "$dir/$name" }
+    if key.len() > 1024 { fail FsErr { errno: EINVAL } }
+    key
+}

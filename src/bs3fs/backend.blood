@@ -1,0 +1,115 @@
+namespace bs3fs
+
+/// Why a filesystem call failed, as a Linux errno.
+pub struct FsErr { pub errno: i32 }
+
+const ENOENT: i32 = 2
+const EIO: i32 = 5
+const EBADF: i32 = 9
+const EACCES: i32 = 13
+const EEXIST: i32 = 17
+const ENOTDIR: i32 = 20
+const EISDIR: i32 = 21
+const EINVAL: i32 = 22
+const EFBIG: i32 = 27
+const ENOSPC: i32 = 28
+const EROFS: i32 = 30
+const ENOTEMPTY: i32 = 39
+
+const ANSWER_MAX: u64 = 67_108_864
+
+/// Where the objects are. It holds no state that changes, so every worker can use it at once.
+pub struct Backend {
+    pub url: str
+    pub host: str
+    pub tls: bool
+    pub bucket: str
+    pub keys: auth.Keys
+    pub native: bool
+}
+
+pub fn Backend.new(c: MountConfig) -> Backend {
+    let tls = c.server.starts_with("https://")
+    let host = c.server[if tls { 8 } else { 7 }..].clone()
+    Backend { url: c.server.clone(), host, tls, bucket: c.bucket.clone(), keys: auth.Keys { access: c.access.clone(), secret: c.secret.clone(), token: c.session_token.clone(), aws_region: c.r#region.clone() }, native: false }
+}
+
+/// Percent-encodes everything but the unreserved characters, and `/` when it separates a path.
+fn encode(s: str, slashes: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let hex = "0123456789ABCDEF"
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if std.text.is_ascii_alnum(c) || c == '-' || c == '.' || c == '_' || c == '~' || (slashes && c == '/') { out.push_byte(c) }
+        else {
+            out.push_byte('%')
+            out.push_byte(hex.byte((c >> 4).to_u64()))
+            out.push_byte(hex.byte((c & 15).to_u64()))
+        }
+    }
+    out.to_str() ?? ""
+}
+
+fn query_of(args: Vec<(str, str)>) -> str {
+    let out = ""
+    for a in args {
+        if !out.is_empty() { out.push("&") }
+        out.push(encode(a.0, false))
+        out.push("=")
+        out.push(encode(a.1, false))
+    }
+    out
+}
+
+/// One signed request. `path` is already encoded.
+pub fn Backend.send(b: Backend, method: str, path: str, args: Vec<(str, str)>, extra: Vec<(str, str)>, move body: Vec<u8>) -> base.HttpReply needs { base.Outbound, std.sys.Clock } fails { FsErr } {
+    let headers: Vec<(str, str)> = [("host", b.host.clone())]
+    for h in extra { headers.push(h.clone()) }
+    let head = base.Head { method: method.clone(), path: path.clone(), query: query_of(args), headers, length: .Some(body.len()), peer: "", tls: b.tls }
+    auth.sign(mut head, b.keys, std.enc.hex_str(std.crypto.sha256(body)), base.Now { mono: 0, wall: wall_ms() })
+    let url = "${b.url}${head.path}"
+    if !head.query.is_empty() { url.push("?"); url.push(head.query) }
+    try { base.Outbound.call(base.HttpCall { url, head, body, timeout_ms: 120_000 })? } catch { base.Unreachable { .. } => fail FsErr { errno: EIO } }
+}
+
+pub fn Backend.object_path(b: Backend, key: str) -> str { "/${encode(b.bucket, false)}/${encode(key, true)}" }
+pub fn Backend.bucket_path(b: Backend) -> str { "/${encode(b.bucket, false)}" }
+
+fn wall_ms() -> u64 needs { std.sys.Clock } { (std.sys.Clock.wall().ns / 1_000_000).to_u64() }
+
+fn errno_of(status: u32) -> i32 {
+    if status == 404 { ENOENT } else if status == 403 { EACCES } else if status == 409 { EEXIST } else { EIO }
+}
+
+fn expect_ok(r: base.HttpReply) fails { FsErr } {
+    if r.status < 200 || r.status >= 300 { fail FsErr { errno: errno_of(r.status) } }
+}
+
+fn header_of(r: base.HttpReply, name: str) -> str {
+    for h in r.headers { if h.0 == name { return h.1.clone() } }
+    ""
+}
+
+fn call_http(c: base.HttpCall) -> base.HttpReply needs { http.Client } fails { base.Unreachable } {
+    try {
+        let method = match c.head.method { "GET" => http.Method.Get, "HEAD" => http.Method.Head, "PUT" => http.Method.Put, "POST" => http.Method.Post, "DELETE" => http.Method.Delete, _ => fail base.Unreachable { why: "unknown method" } }
+        let r = http.ClientRequest.new(method, c.url).with_max_response_bytes(ANSWER_MAX)
+            .with_timeout(http.ClientTimeout { connect_ms: 10_000, headers_ms: c.timeout_ms, total_ms: c.timeout_ms, idle_ms: 30_000 })
+        for h in c.head.headers { if h.0 != "host" { r = (move r).with_added_header(h.0, h.1)? } }
+        if !c.body.is_empty() || method == http.Method.Put || method == http.Method.Post { r = (move r).with_bytes_body(c.body.clone()) }
+        let a = http.Client.execute(r)?
+        let headers: Vec<(str, str)> = []
+        for h in a.headers.entries() { headers.push((std.text.ascii_lower_str(h.name).clone(), std.text.from_utf8_lossy(h.value.view_of()))) }
+        base.HttpReply { status: a.status.to_u32(), headers, body: a.body.clone() }
+    } catch {
+        base.Unreachable { why } => fail base.Unreachable { why }
+        http.ClientError.Request { kind, .. } => fail base.Unreachable { why: "$kind" },
+        http.ClientError.Response { kind, .. } => fail base.Unreachable { why: "$kind" },
+        _ => fail base.Unreachable { why: "a header can't be sent" },
+    }
+}
+
+/// HTTP with keep-alive for every method the mount uses.
+pub layer Outbound.Http: base.Outbound needs { http.Client } {
+    fn call(c: base.HttpCall) -> base.HttpReply fails { base.Unreachable } { call_http(c)? }
+}

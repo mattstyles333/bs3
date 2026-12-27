@@ -1,0 +1,53 @@
+namespace bs3fs
+
+const PART: u64 = 8_388_608
+/// The largest object that is held whole in memory, to change it anywhere. Larger files can only be written from the start.
+const LOADED_MAX: u64 = 268_435_456
+const BUFFERED_MAX: u64 = 536_870_912
+const PARTS_MAX: u64 = 10_000
+
+/// The unwritten end of one file. The bytes before `tail_start` are already parts of the upload `id`.
+struct Stage {
+    tail_start: u64
+    tail: Vec<u8>
+    id: str
+    key: str
+    parts: Vec<str>
+    dirty: bool
+    streaming: bool
+}
+
+fn Stage.empty(dirty: bool) -> Stage { Stage { tail_start: 0, tail: [], id: "", key: "", parts: [], dirty, streaming: true } }
+
+fn Stage.size(s: Stage) -> u64 { s.tail_start + s.tail.len() }
+
+/// Parts grow as a file does, so that 10,000 of them are enough for any object.
+fn part_size(done: u64) -> u64 { PART * (1 + done / 1000) }
+
+fn Backend.push_part(b: Backend, mut s: Stage, n: u64) needs { base.Outbound, std.sys.Clock } fails { FsErr } {
+    if s.parts.len() >= PARTS_MAX { fail FsErr { errno: EFBIG } }
+    if s.id.is_empty() { s.id = b.start_upload(s.key)? }
+    let etag = b.upload_part(s.key, s.id, s.parts.len() + 1, base.copy_of(s.tail[0..n]))?
+    s.parts.push(etag)
+    s.tail = base.copy_of(s.tail[n..s.tail.len()])
+    s.tail_start += n
+}
+
+/// Writes the whole object. The ETag, and whether the buffer still holds all of the file.
+fn Backend.commit(b: Backend, mut s: Stage) -> (str, bool) needs { base.Outbound, std.sys.Clock } fails { FsErr } {
+    if s.id.is_empty() && s.tail.len() <= PART {
+        let etag = b.put(s.key, s.tail.clone())?
+        s.dirty = false
+        return (etag, true)
+    }
+    while !s.tail.is_empty() { b.push_part(mut s, std.num.min(part_size(s.parts.len()), s.tail.len()))? }
+    let etag = b.complete_upload(s.key, s.id, s.parts)?
+    s.dirty = false
+    (etag, false)
+}
+
+fn resize(mut v: Vec<u8>, n: u64) {
+    if n < v.len() { v = base.copy_of(v[0..n]); return }
+    let zeros: Vec<u8> = Vec.filled(std.num.min(n - v.len(), 65_536), 0)
+    while v.len() < n { v.push_bytes(zeros[0..std.num.min(zeros.len(), n - v.len())]) }
+}

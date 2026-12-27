@@ -1,0 +1,109 @@
+namespace bs3fs
+
+/// The `/bs3/fs/v1/*` fast path of a BS3 server.
+pub struct Changes { pub cursor: u64, pub reset: bool, pub keys: Vec<str> }
+
+pub fn Backend.probe_native(b: Backend) -> bool needs { base.Outbound, std.sys.Clock } fails { FsErr } {
+    let r = b.send("GET", "/bs3/fs/v1/info", [], [], [])?
+    if r.status != 200 { return false }
+    let v = try { std.json.Value.parse_bytes(r.body)? } catch { std.json.Bad { .. } => return false }
+    num_of(v, "protocol") == 1 && str_of(v, "server") == "bs3"
+}
+
+fn str_of(v: std.json.Value, name: str) -> str {
+    if v.get_view(name) is .Some(x) && x.as_str() is .Some(s) { s.clone() } else { "" }
+}
+fn num_of(v: std.json.Value, name: str) -> u64 {
+    if v.get_view(name) is .Some(x) { x.as_u64() ?? 0 } else { 0 }
+}
+fn flag_of(v: std.json.Value, name: str) -> bool {
+    if v.get_view(name) is .Some(x) { x.as_bool() ?? false } else { false }
+}
+
+fn json_of(r: base.HttpReply) -> std.json.Value fails { FsErr } {
+    expect_ok(r)?
+    try { std.json.Value.parse_bytes(r.body)? } catch { std.json.Bad { .. } => fail FsErr { errno: EIO } }
+}
+
+fn post_json(b: Backend, what: str, move body: std.bytes.Bytes) -> base.HttpReply needs { base.Outbound, std.sys.Clock } fails { FsErr } {
+    b.send("POST", "/bs3/fs/v1/$what", [], [("content-type", "application/json")], std.bytes.Bytes.into_vec(move body))?
+}
+
+fn begin(b: Backend) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"bucket\":")
+    std.json.push_str(mut out, b.bucket)
+    out
+}
+
+/// `.None` when there is neither an object nor anything below `key/`.
+pub fn Backend.stat_native(b: Backend, key: str) -> Option<Item> needs { base.Outbound, std.sys.Clock } fails { FsErr } {
+    let body = begin(b)
+    body.push_str(",\"keys\":[")
+    std.json.push_str(mut body, key)
+    body.push_str("]}")
+    let v = json_of(post_json(b, "stat", move body)?)?
+    let .Some(entries) = v.get_view("entries") else { fail FsErr { errno: EIO } }
+    let .Some(e) = entries.at_view(0) else { fail FsErr { errno: EIO } }
+    let kind = if e.get_view("kind") is .Some(k) { k.as_str() ?? "" } else { "" }
+    if kind == "missing" { return .None }
+    let size = if e.get_view("size") is .Some(x) { x.as_u64() ?? 0 } else { 0 }
+    let mtime_ms = if e.get_view("mtime_ms") is .Some(x) { x.as_u64() ?? 0 } else { 0 }
+    let etag = if e.get_view("etag") is .Some(x) { (x.as_str() ?? "").replace("\"", "") } else { "" }
+    .Some(Item { key: key.clone(), dir: kind == "dir", size, mtime_ms, etag })
+}
+
+pub fn Backend.readdir_native(b: Backend, prefix: str, after: str) -> Page needs { base.Outbound, std.sys.Clock } fails { FsErr } {
+    let body = begin(b)
+    body.push_str(",\"prefix\":")
+    std.json.push_str(mut body, prefix)
+    body.push_str(",\"after\":")
+    std.json.push_str(mut body, after)
+    body.push_str(",\"max\":1000}")
+    let v = json_of(post_json(b, "readdir", move body)?)?
+    let items: Vec<Item> = []
+    if v.get_view("dirs") is .Some(dirs) {
+        for i in 0..dirs.len() {
+            if dirs.at_view(i) is .Some(d) { items.push(Item { key: (d.as_str() ?? "").clone(), dir: true, size: 0, mtime_ms: 0, etag: "" }) }
+        }
+    }
+    if v.get_view("files") is .Some(files) {
+        for i in 0..files.len() {
+            let .Some(f) = files.at_view(i) else { continue }
+            let key = if f.get_view("key") is .Some(x) { (x.as_str() ?? "").clone() } else { "" }
+            let size = if f.get_view("size") is .Some(x) { x.as_u64() ?? 0 } else { 0 }
+            let mtime_ms = if f.get_view("mtime_ms") is .Some(x) { x.as_u64() ?? 0 } else { 0 }
+            let etag = if f.get_view("etag") is .Some(x) { (x.as_str() ?? "").replace("\"", "") } else { "" }
+            items.push(Item { key, dir: false, size, mtime_ms, etag })
+        }
+    }
+    let next = if flag_of(v, "more") { str_of(v, "next") } else { "" }
+    Page { items, next }
+}
+
+pub fn Backend.changes(b: Backend, since: u64) -> Changes needs { base.Outbound, std.sys.Clock } fails { FsErr } {
+    let v = json_of(b.send("GET", "/bs3/fs/v1/changes", [("bucket", b.bucket.clone()), ("since", "$since"), ("max", "1000")], [], [])?)?
+    let keys: Vec<str> = []
+    if v.get_view("keys") is .Some(list) {
+        for i in 0..list.len() { if list.at_view(i) is .Some(k) { keys.push((k.as_str() ?? "").clone()) } }
+    }
+    Changes { cursor: num_of(v, "cursor"), reset: flag_of(v, "reset"), keys }
+}
+
+/// False when the prefix holds more keys than the server moves at once.
+pub fn Backend.rename_native(b: Backend, from: str, to: str, prefix: bool, overwrite: bool) -> bool needs { base.Outbound, std.sys.Clock } fails { FsErr } {
+    let body = begin(b)
+    body.push_str(",\"from\":")
+    std.json.push_str(mut body, from)
+    body.push_str(",\"to\":")
+    std.json.push_str(mut body, to)
+    body.push_str(",\"prefix\":")
+    body.push_str(if prefix { "true" } else { "false" })
+    body.push_str(",\"overwrite\":")
+    body.push_str(if overwrite { "true" } else { "false" })
+    body.push_str("}")
+    let r = post_json(b, "rename", move body)?
+    if r.status == 413 { return false }
+    expect_ok(r)?
+    true
+}

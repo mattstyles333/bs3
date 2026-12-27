@@ -1,0 +1,134 @@
+namespace bs3fs
+
+pub enum MountMode { Auto, Native, S3 }
+
+pub struct MountConfig {
+    pub server: str
+    pub bucket: str
+    pub prefix: str
+    pub mountpoint: str
+    pub access: str
+    pub secret: str
+    pub session_token: str
+    pub r#region: str
+    pub mode: MountMode
+    pub cache_mb: u64
+    pub attr_ttl_s: u64
+    pub workers: u64
+    pub read_only: bool
+    pub allow_other: bool
+    pub plain_http: bool
+    pub uid: u32
+    pub gid: u32
+}
+
+pub struct BadMount { pub why: str }
+
+pub const MOUNT_USAGE: str = """
+usage: bs3 mount [options] BUCKET[/PREFIX] MOUNTPOINT
+
+  --server URL        the S3 server (default: BS3_SERVER, S0_SERVER, or http://127.0.0.1:9000)
+  --mode MODE         auto (default), native (BS3 fast path) or s3 (any S3 server)
+  --region NAME       region to sign for (default: us-east-1)
+  --cache-mb N        memory for read blocks, 0 to 4096 (default: 64)
+  --attr-ttl SECONDS  how long names and attributes are trusted (default: 1)
+  --workers N         FUSE workers, 1 to 32 (default: 8)
+  --uid N --gid N     owner shown for all files (default: this user)
+  --read-only, -r     refuse every change
+  --allow-other       let other users of this machine see the mount
+  --plain-http        allow http:// to another machine, only on a private network
+
+Keys come from BS3_ACCESS_KEY and BS3_SECRET_KEY (or S0_..., or MINIO_ROOT_USER and MINIO_ROOT_PASSWORD),
+a session token from BS3_SESSION_TOKEN or S0_SESSION_TOKEN.
+"""
+
+pub fn parse_mount_args(args: [str]) -> MountConfig needs { std.sys.Env, std.sys.Fs } fails { BadMount } {
+    let c = MountConfig { server: env_first(["BS3_SERVER", "S0_SERVER"]) ?? "http://127.0.0.1:9000", bucket: "", prefix: "", mountpoint: "", access: "", secret: "", session_token: env_first(["BS3_SESSION_TOKEN", "S0_SESSION_TOKEN"]) ?? "", r#region: "us-east-1", mode: .Auto, cache_mb: 64, attr_ttl_s: 1, workers: 8, read_only: false, allow_other: false, plain_http: false, uid: own_id("Uid:"), gid: own_id("Gid:") }
+    for (a, s) in [("BS3_ACCESS_KEY", "BS3_SECRET_KEY"), ("S0_ACCESS_KEY", "S0_SECRET_KEY"), ("MINIO_ROOT_USER", "MINIO_ROOT_PASSWORD")] {
+        let access = std.sys.Env.var_non_empty(a.clone())
+        let secret = std.sys.Env.var_non_empty(s.clone())
+        if access.is_none() && secret.is_none() { continue }
+        if access is .Some(x) && secret is .Some(y) { c.access = x.clone(); c.secret = y.clone(); break }
+        fail BadMount { why: "set both $a and $s" }
+    }
+    let rest: Vec<str> = []
+    let i: u64 = if args.len() > 0 && args[0] == "mount" { 1 } else { 0 }
+    while i < args.len() {
+        let name = args[i].clone()
+        i += 1
+        if name == "--read-only" || name == "-r" { c.read_only = true; continue }
+        if name == "--allow-other" { c.allow_other = true; continue }
+        if name == "--plain-http" { c.plain_http = true; continue }
+        if !name.starts_with("-") { rest.push(name); continue }
+        if i == args.len() { fail BadMount { why: "$name needs a value, or isn't an option" } }
+        let v = args[i].clone()
+        i += 1
+        if name == "--server" { c.server = move v }
+        else if name == "--region" { c.r#region = move v }
+        else if name == "--mode" { c.mode = match v { "auto" => .Auto, "native" => .Native, "s3" => .S3, _ => fail BadMount { why: "--mode is auto, native or s3" } } }
+        else if name == "--cache-mb" { c.cache_mb = number(name, v, 0, 4096)? }
+        else if name == "--attr-ttl" { c.attr_ttl_s = number(name, v, 0, 86_400)? }
+        else if name == "--workers" { c.workers = number(name, v, 1, 32)? }
+        else if name == "--uid" { c.uid = number(name, v, 0, 4_294_967_294)?.to_u32() }
+        else if name == "--gid" { c.gid = number(name, v, 0, 4_294_967_294)?.to_u32() }
+        else { fail BadMount { why: "unknown option $name" } }
+    }
+    if rest.len() != 2 { fail BadMount { why: "give BUCKET[/PREFIX] and MOUNTPOINT" } }
+    let slash = rest[0].find("/") ?? rest[0].len()
+    c.bucket = rest[0][..slash].clone()
+    let prefix = rest[0][slash..].clone()
+    for part in prefix.split("/") {
+        if part.is_empty() { continue }
+        if part == "." || part == ".." { fail BadMount { why: "the prefix can't contain . or .." } }
+        c.prefix.push(part)
+        c.prefix.push("/")
+    }
+    c.mountpoint = rest[1].clone()
+    if c.bucket.is_empty() || c.mountpoint.is_empty() { fail BadMount { why: "give BUCKET[/PREFIX] and MOUNTPOINT" } }
+    if c.access.is_empty() { fail BadMount { why: "no key. Set BS3_ACCESS_KEY and BS3_SECRET_KEY" } }
+    c.server = server_url(c.server, c.plain_http)?
+    c
+}
+
+fn env_first(names: [str; 2]) -> Option<str> needs { std.sys.Env } {
+    for n in names { if std.sys.Env.var_non_empty(n) is .Some(v) { return .Some(v.clone()) } }
+    .None
+}
+
+/// The real user or group of this process, as Linux tells it.
+fn own_id(field: str) -> u32 needs { std.sys.Fs } {
+    let text = try { std.sys.Fs.read_text("/proc/self/status")? } catch { std.sys.IoError { .. } => return 0, std.Malformed { .. } => return 0 }
+    for line in text.lines() {
+        if !line.starts_with(field) { continue }
+        let words = line.replace("\t", " ").split(" ")
+        for i in 1..words.len() {
+            if words[i].is_empty() { continue }
+            let n = std.num.parse_u64(words[i]) catch { _ => 0 }
+            return n.to_u32()
+        }
+    }
+    0
+}
+
+fn number(name: str, v: str, low: u64, high: u64) -> u64 fails { BadMount } {
+    let n = std.num.parse_u64(v) catch { _ => fail BadMount { why: "$name needs a number" } }
+    if n < low || n > high { fail BadMount { why: "$name needs a number from $low to $high" } }
+    n
+}
+
+/// `scheme://host[:port]`, written the way the HTTP client sends the Host header, because that is signed.
+fn server_url(url: str, plain: bool) -> str fails { BadMount } {
+    let bad = BadMount { why: "the server has to look like http://127.0.0.1:9000 or https://bs3.example.com" }
+    let scheme = if url.starts_with("http://") { "http" } else if url.starts_with("https://") { "https" } else { fail bad.clone() }
+    let host = url[scheme.len() + 3..].clone()
+    if host.ends_with("/") { host = host[..host.len() - 1].clone() }
+    if host.is_empty() { fail bad.clone() }
+    for i in 0..host.len() { if host.byte(i) is '/' | '?' | '#' | '@' | ' ' { fail bad.clone() } }
+    let usual = if scheme == "http" { ":80" } else { ":443" }
+    if host.ends_with(usual) { host = host[..host.len() - usual.len()].clone() }
+    host = std.text.ascii_lower_str(host).clone()
+    let name = host[..if host.starts_with("[") { (host.find("]") ?? 0) + 1 } else { host.find(":") ?? host.len() }].clone()
+    let here = name == "localhost" || name == "[::1]" || (name.starts_with("127.") && name.split(".").len() == 4 && name.split(".").all({ p => (std.num.parse_u64(p) ?? 256) <= 255 }))
+    if scheme == "http" && !plain && !here { fail BadMount { why: "$host is another machine. Use https, or add --plain-http on a private network" } }
+    "$scheme://$host"
+}
