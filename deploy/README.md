@@ -48,8 +48,9 @@ Make a proxied (orange cloud) DNS record to the machine, set SSL/TLS to **Full (
 
 ```sh
 S0_PUBLISH=0.0.0.0:443
+S0_NAME=s3.example.com                               # the S3 name
 BS3_WEB_DOMAIN=web.example.com
-S0_TLS="/certs/origin.pem /certs/origin.key"       # the S3 name
+S0_TLS="/certs/origin.pem /certs/origin.key"       # certificate for S0_NAME
 BS3_WEB_TLS="/certs/origin.pem /certs/origin.key"  # websites and custom domains
 ```
 
@@ -66,7 +67,7 @@ services:
 
 [Caddyfile.cloudflare](Caddyfile.cloudflare) takes the client's address from `Cf-Connecting-Ip`, from Cloudflare's addresses only. It serves custom domains with the same certificate, so `BS3_CUSTOM_DOMAINS` is not used; the certificate must name them. Bypass Cloudflare's cache for the S3 name: Cloudflare can change headers that a signature covers, so use a DNS-only record with a public certificate for S3 clients that run into that or the upload limit.
 
-Allow port 443 only from [Cloudflare's addresses](https://www.cloudflare.com/ips/): an Origin CA certificate is not trusted by browsers that go around Cloudflare. To use public certificates instead, leave `BS3_CADDYFILE` unset: `Caddyfile.website` then gets them for custom domains over ACME.
+Allow port 443 only from [Cloudflare's addresses](https://www.cloudflare.com/ips/): an Origin CA certificate is not trusted by browsers that go around Cloudflare.
 
 Cloudflare caches by file name extension and follows `Cache-Control`. Set it on upload (`aws s3 cp --cache-control "public, max-age=3600"`), and purge Cloudflare's cache after you replace a file with a long lifetime.
 

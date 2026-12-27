@@ -53,7 +53,7 @@ To serve files on the S3 paths (`/bucket/key`) instead, give the bucket a policy
 **Behind Cloudflare**, either of these (examples in [deploy/README.md](deploy/README.md#serving-static-files-via-cloudflare)):
 
 - **Cloudflare Tunnel (`cloudflared`)**, with no open inbound port: run `bs3 server --proxy 127.0.0.1 --web-domain web.example.com` and point `cloudflared` at `http://127.0.0.1:9000`. BS3 stays on loopback and believes `X-Forwarded-Proto` or `CF-Visitor` from there, so its redirects say `https://`.
-- **Proxied DNS with Full (strict) TLS, to Caddy:** set `BS3_CADDYFILE=/etc/s0/Caddyfile.cloudflare` and a Cloudflare Origin CA certificate (`S0_TLS` for the S3 name, `BS3_WEB_TLS` for websites, each `"/certs/origin.pem /certs/origin.key"`), or keep `Caddyfile.website` with its on-demand ACME certificates.
+- **Proxied DNS with Full (strict) TLS, to Caddy:** set `BS3_CADDYFILE=/etc/s0/Caddyfile.cloudflare` and a Cloudflare Origin CA certificate (`S0_TLS` for the S3 name, `BS3_WEB_TLS` for websites, each `"/certs/origin.pem /certs/origin.key"`).
 
 ## Mount a bucket
 
@@ -72,12 +72,12 @@ Linux only; needs `/dev/fuse` and `fusermount3`, not libfuse. `--mode s3` works 
 
 ## Benchmarks
 
-Measured on 2026-12-27 on one shared Linux x86_64 host (ext4, loopback HTTP, no TLS or encryption, one copy of the data). Servers and clients were pinned to the same CPU cores for every system: 2 for the server and 4 for the client (S3); 2 server, 2 FUSE and 2 client (mount). The page cache was dropped with `posix_fadvise` between phases. Results moved a lot between rounds and sessions, so read small gaps as noise. Several machines, TLS, real network and long runs were not measured.
+Measured on 2026-12-27 on one shared Linux x86_64 host (ext4, loopback HTTP, no TLS or encryption, one copy of the data). Servers and clients were pinned to the same CPU cores for every system: 2 for the server and 4 for the client (S3); 2 server, 2 FUSE and 2 client (mount). The page cache was dropped with `posix_fadvise` between phases of the large-object and mount tests, not of the 4 KB one. Results moved a lot between rounds and sessions, so read small gaps as noise. Several machines, TLS, real network and long runs were not measured.
 
 - **BS3 main:** `45d8e71`, Blood 0.0.25, `--release --opt 3 --lto thin`. **v0.3.0:** `4591b7e`, Blood 0.0.24, `--lto thin`, so the compiler differs too.
 - **Others:** MinIO `RELEASE.2026-12-21T00-09-29Z`, Garage 2.6.0 (LMDB, `replication_factor = 1`), s3fs-fuse 1.93.
 
-**They do not sync alike** (`strace`): BS3 syncs its log and data before it confirms a write (3 `fdatasync` per 4 KiB PUT, 4 per 115 KiB PUT). MinIO on one drive does 1 per PUT. Garage by default (`metadata_fsync = false`, `data_fsync = false`) does **none**; with both on it does about 22.
+**They do not sync alike** (`strace`): BS3 syncs its log and data before it confirms a write (3 `fdatasync` per 4 KiB PUT, more for some larger objects). MinIO on one drive does 1 per PUT. Garage by default (`metadata_fsync = false`, `data_fsync = false`) does **none**; with both on it does about 22.
 
 ### S3 server: BS3 main against v0.3.0
 
@@ -126,7 +126,7 @@ Same run as above:
 
 ### S3 server: BS3 v0.3.0 against MinIO and Garage
 
-An earlier run of the same day, with **v0.3.0, not main**: main was not measured alongside the others in one run. Medians of 3 rounds. Mind the sync counts above: Garage here syncs nothing.
+An earlier run of the same day, with **v0.3.0, not main**: main was not measured alongside the others in one run. Medians of 3 rounds. Mind the sync counts above: Garage here syncs nothing. Don't compare numbers across the two S3 tables: they are different sessions.
 
 | | BS3 v0.3.0 | MinIO | Garage (no sync) |
 |---|---:|---:|---:|
@@ -149,21 +149,21 @@ An earlier run of the same day, with **v0.3.0, not main**: main was not measured
 
 `bs3 mount` with `--cache-mb 64` (the default is now 32) against s3fs-fuse. Means of 2 interleaved rounds, no errors. The builds are from just before `45d8e71`. "native" and "S3" are `bs3 mount --mode`, on a BS3 server of the same version.
 
-| | main, native | main, S3 | v0.3.0, native | s3fs on MinIO | s3fs on Garage |
-|---|---:|---:|---:|---:|---:|
-| Read 64 MiB in order, MB/s | 83.0 | 67.2 | 26.6 | 49.2 | 39.8 |
-| Write 64 MiB in order, MB/s | 59.6 | 78.7 | 19.8 | 34.0 | 28.4 |
-| Random 16 KiB reads, 4 threads, op/s | 760 | 1,230 | 286 | 313 | 176 |
-| Write 4 KiB files, 8 threads, op/s | 114 | 125 | 38 | 26 | 35 |
-| Cold read of 4 KiB files, op/s | 408 | 275 | 187 | 24 | 12 |
-| Cold `ls -la` of 500 files, ms | 29 | 79 | 26 | 837 | 1,000 |
-| Rename a 64 MiB file, ms | 29 | 721 | 20 | 1,025 | 1,438 |
-| Rename a folder of 100 files, ms | 52 | 3,919 | 47 | 3,655 | 1,705 |
-| Delete 100 files, op/s | 49 | 51 | 34 | 70 | 76 |
-| Mount process CPU, s | 2.9 | 3.0 | 8.1 | 8.3 | 9.2 |
-| Mount process peak memory, MB | 74 | 77 | 264 | 18 | 17 |
+| | main, native | main, S3 | v0.3.0, native | s3fs on BS3 | s3fs on MinIO | s3fs on Garage |
+|---|---:|---:|---:|---:|---:|---:|
+| Read 64 MiB in order, MB/s | 83.0 | 67.2 | 26.6 | 97.8 | 49.2 | 39.8 |
+| Write 64 MiB in order, MB/s | 59.6 | 78.7 | 19.8 | 37.6 | 34.0 | 28.4 |
+| Random 16 KiB reads, 4 threads, op/s | 760 | 1,230 | 286 | 323 | 313 | 176 |
+| Write 4 KiB files, 8 threads, op/s | 114 | 125 | 38 | 35 | 26 | 35 |
+| Cold read of 4 KiB files, op/s | 408 | 275 | 187 | 39 | 24 | 12 |
+| Cold `ls -la` of 500 files, ms | 29 | 79 | 26 | 701 | 837 | 1,000 |
+| Rename a 64 MiB file, ms | 29 | 721 | 20 | 636 | 1,025 | 1,438 |
+| Rename a folder of 100 files, ms | 52 | 3,919 | 47 | 3,692 | 3,655 | 1,705 |
+| Delete 100 files, op/s | 49 | 51 | 34 | 52 | 70 | 76 |
+| Mount process CPU, s | 2.9 | 3.0 | 8.1 | 6.1 | 8.3 | 9.2 |
+| Mount process peak memory, MB | 74 | 77 | 264 | 18 | 18 | 17 |
 
-s3fs uses much less memory, and deletes faster on servers that sync less. Sequential read and write speeds changed up to about 2 times between sessions.
+s3fs uses much less memory, and deletes faster on servers that sync less. Sequential speeds changed by more than 3 times between sessions, so compare them with care.
 
 ## License
 
