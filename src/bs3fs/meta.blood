@@ -7,8 +7,9 @@ const CHANGES_EVERY_MS: u64 = 1000
 /// `key` is below the mounted prefix and has no slash at its end. `local` means that the newest content is still here.
 struct Node { key: str, dir: bool, size: u64, mtime_ms: u64, etag: str, at_ms: u64, lookups: u64, local: bool }
 
+/// `next` is where a read in order would go on, `streak` how many came so.
 @derive(Copy)
-struct Handle { ino: u64, write: bool, next: u64, window: u64 }
+struct Handle { ino: u64, write: bool, next: u64, streak: u64 }
 
 struct Listing { items: Vec<Item>, at_ms: u64 }
 
@@ -21,6 +22,8 @@ struct Meta {
     dirs: Map<u64, Vec<Item>>
     listings: Map<u64, Listing>
     blocks: Blocks
+    /// The windows on their way, by cache key, with the inode.
+    loading: Map<str, u64>
     last_ino: u64
     last_fh: u64
     cursor: u64
@@ -28,7 +31,7 @@ struct Meta {
 }
 
 fn Meta.new(cache_mb: u64) -> Meta {
-    let m = Meta { nodes: Map.new(), names: Map.new(), handles: Map.new(), dirs: Map.new(), listings: Map.new(), blocks: Blocks.new(cache_mb), last_ino: ROOT, last_fh: 0, cursor: 0, polled_ms: 0 }
+    let m = Meta { nodes: Map.new(), names: Map.new(), handles: Map.new(), dirs: Map.new(), listings: Map.new(), blocks: Blocks.new(cache_mb), loading: Map.new(), last_ino: ROOT, last_fh: 0, cursor: 0, polled_ms: 0 }
     m.nodes.insert(ROOT, Node { key: "", dir: true, size: 0, mtime_ms: 0, etag: "", at_ms: 0, lookups: 1, local: false })
     m.names.insert("", ROOT)
     m

@@ -31,7 +31,7 @@ usage: bs3 mount [options] BUCKET[/PREFIX] MOUNTPOINT
   --server URL        the S3 server (default: BS3_SERVER, S0_SERVER, or http://127.0.0.1:9000)
   --mode MODE         auto (default), native (BS3 fast path) or s3 (any S3 server)
   --region NAME       region to sign for (default: us-east-1)
-  --cache-mb N        memory for read blocks, 0 to 4096 (default: 64)
+  --cache-mb N        memory for read blocks, 0 to 4096 (default: 32)
   --attr-ttl SECONDS  how long names and attributes are trusted (default: 1)
   --workers N         FUSE workers, 1 to 32 (default: 8)
   --uid N --gid N     owner shown for all files (default: this user)
@@ -44,7 +44,7 @@ a session token from BS3_SESSION_TOKEN or S0_SESSION_TOKEN.
 """
 
 pub fn parse_mount_args(args: [str]) -> MountConfig needs { std.sys.Env, std.sys.Fs } fails { BadMount } {
-    let c = MountConfig { server: env_first(["BS3_SERVER", "S0_SERVER"]) ?? "http://127.0.0.1:9000", bucket: "", prefix: "", mountpoint: "", access: "", secret: "", session_token: env_first(["BS3_SESSION_TOKEN", "S0_SESSION_TOKEN"]) ?? "", r#region: "us-east-1", mode: .Auto, cache_mb: 64, attr_ttl_s: 1, workers: 8, read_only: false, allow_other: false, plain_http: false, uid: own_id("Uid:"), gid: own_id("Gid:") }
+    let c = MountConfig { server: env_first(["BS3_SERVER", "S0_SERVER"]) ?? "http://127.0.0.1:9000", bucket: "", prefix: "", mountpoint: "", access: "", secret: "", session_token: env_first(["BS3_SESSION_TOKEN", "S0_SESSION_TOKEN"]) ?? "", r#region: "us-east-1", mode: .Auto, cache_mb: 32, attr_ttl_s: 1, workers: 8, read_only: false, allow_other: false, plain_http: false, uid: own_id("Uid:"), gid: own_id("Gid:") }
     for (a, s) in [("BS3_ACCESS_KEY", "BS3_SECRET_KEY"), ("S0_ACCESS_KEY", "S0_SECRET_KEY"), ("MINIO_ROOT_USER", "MINIO_ROOT_PASSWORD")] {
         let access = std.sys.Env.var_non_empty(a)
         let secret = std.sys.Env.var_non_empty(s)

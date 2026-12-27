@@ -1,0 +1,66 @@
+namespace bs3fs
+
+/// How many threads run `Vfs.work`.
+pub const BACKGROUND: u64 = 10
+/// How many of them read ahead.
+const READERS: u64 = 2
+
+/// How long a waiter sleeps between looks, at most.
+const TICK_NS: u64 = 1_000_000
+
+/// Work done beside the FUSE workers: a part to upload, or a window to read ahead.
+struct Job { put: bool, ticket: u64, key: str, id: str, number: u64, body: Vec<u8>, from: u64, len: u64 }
+
+/// How a part upload ended: its ETag, or an errno.
+struct Done { etag: str, errno: i32 }
+
+/// Runs background work until `Vfs.stop`. `seat` is `0..BACKGROUND`.
+pub fn Vfs.work(v: Vfs, seat: u64) needs { base.Outbound, std.sys.Clock } {
+    loop {
+        let next = if seat < READERS { try v.reads.recv() } else { try v.jobs.recv() }
+        let .Ok(job) = next else { return }
+        v.run_job(move job)
+    }
+}
+
+/// Ends the workers, once nothing more will be queued.
+pub fn Vfs.stop(v: Vfs) {
+    std.sync.Channel.close(v.jobs)
+    std.sync.Channel.close(v.reads)
+}
+
+fn Vfs.run_job(v: Vfs, move job: Job) needs { base.Outbound, std.sys.Clock } {
+    let Job { put, ticket, key, id, number, body, from, len } = job
+    if put {
+        let n = body.len()
+        let done = try v.backend.upload_part(key, id, number, move body)
+        let done = match done { .Ok(etag) => Done { etag: etag.clone(), errno: 0 }, .Err(e) => Done { etag: "", errno: e.errno } }
+        let _ = v.buffered.fetch_sub(n, .AcqRel)
+        let _ = v.uploading.fetch_sub(n, .AcqRel)
+        v.done.with { mut d => d.insert(ticket, move done) }
+        let _ = v.ticks.try_send(ticket)
+    } else {
+        // Read ahead: `id` is the cache key. A failure is left for the read itself to meet.
+        let got = try v.backend.get_range(key, from, len)
+        v.meta.with { mut m =>
+            match got {
+                // A short answer isn't the window, so it isn't kept.
+                .Ok(data) => if data.len() == len { m.blocks.put(id, move data) },
+                .Err(_) => {}
+            }
+            let _ = m.loading.remove(id)
+        }
+        let _ = v.ticks.try_send(ticket)
+    }
+}
+
+/// Sleeps until some job ends, or a moment.
+fn Vfs.tick(v: Vfs) { let _ = v.ticks.recv_timeout(TICK_NS) }
+
+fn Vfs.wait_part(v: Vfs, ticket: u64) -> Done {
+    loop {
+        let found = v.done.with { mut d => d.remove(ticket) }
+        if found is .Some(x) { return x }
+        v.tick()
+    }
+}
