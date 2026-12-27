@@ -39,7 +39,7 @@ Put a website configuration on a bucket (S3 `?website`: index and error document
 aws --endpoint-url https://s3.example.com s3 website s3://site --index-document index.html --error-document 404.html
 ```
 
-Set `BS3_WEB_DOMAIN=web.example.com` (the server's `--web-domain`) and point `*.web.example.com` at BS3: bucket `site` is at `https://site.web.example.com`. For a custom domain, map it to the bucket (`bs3 domain set docs.example.com site`) and list it in `BS3_CUSTOM_DOMAINS`; Caddy then gets its certificate on first use. See the comments in [Caddyfile.website](deploy/Caddyfile.website). A website is public to whoever can reach it.
+Set `BS3_WEB_DOMAIN=web.example.com` (the server's `--web-domain`) and point `*.web.example.com` at BS3: bucket `site` is at `https://site.web.example.com`. For a custom domain, map it to the bucket (`bs3 domain set docs.example.com site`) and list it in `BS3_CUSTOM_DOMAINS`; Caddy then gets its certificate on first use. See the comments in [Caddyfile.website](deploy/Caddyfile.website). A website is public to whoever can reach it, also if a bucket policy or public access block denies reads.
 
 ## Mount a bucket
 

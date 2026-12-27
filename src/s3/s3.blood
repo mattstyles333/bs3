@@ -218,7 +218,8 @@ priv fn wake(mut a: S3, now: base.Now, mut out: base.Out) {
         let .Some(b) = a.ops.remove(k.op) else { continue }
         let again: Result<(), base.Fault> = try {
             authenticate(mut a, mut b[0])?
-            if b[0].judged { judge(mut a, b[0])? }
+            // The file system API judged by rules of its own, which `judge` doesn't know.
+            if b[0].judged && !(b[0].r.op is .Fs) { judge(mut a, b[0])? }
         }
         match again {
             .Ok(_) => send_ask(mut a, k.op, k.slot, with_docs(move k.q, b[0].docs), now, mut out),
@@ -583,7 +584,7 @@ priv fn allowed(mut a: S3, mut o: Op, now: base.Now, mut out: base.Out) fails { 
             let cond = write_cond(o.r.head)?
             let marks: Vec<(str, str)> = []
             for name in [replicate_mark(0), replicate_mark(1)] { if auth.seen(o.r.head, name) is .Some(v) { marks.push((name.clone(), std.text.from_utf8_lossy(std.bytes.of_str(v)))) } }
-            let c = if !marks.is_empty() && o.r.vid.is_none() {
+            let c = if a.level >= 3 && !marks.is_empty() && o.r.vid.is_none() {
                 base.Change.DeleteMarked { bucket: o.r.bucket.clone(), key: o.r.key.clone(), cond: move cond, headers: move marks }
             } else {
                 base.Change.Delete { bucket: o.r.bucket.clone(), key: o.r.key.clone(), vid: o.r.vid.clone(), cond: move cond, bypass: is_true(o.r.head, "x-amz-bypass-governance-retention") }

@@ -216,6 +216,8 @@ pub fn judge(s: State, mut c: Cache, k: Case, change: base.Change) -> Verdict fa
         }
         .Delete { key, vid, cond, bypass, .. } => return delete(s, mut c, k, b, key, vid, cond, bypass, [])?
         .DeleteMarked { key, cond, headers, .. } => return delete(s, mut c, k, b, key, .None, cond, false, headers)?
+        // Level 2 doesn't know the reference a renamed object leaves, and would collect its data.
+        .Rename { .. } if s.cluster.level < 3 => return no("InvalidRequest"),
         .Rename { from, to, prefix, overwrite, limit, .. } => match move judge_rename(s, mut c, b.name, from, to, prefix, overwrite, limit)? {
             .Ok((moved, effects)) => {
                 v.effects = move effects

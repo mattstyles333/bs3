@@ -173,6 +173,8 @@ priv fn fs_call(o: Op) -> FsCall fails { base.Fault } {
 
 priv fn fs_start(mut a: S3, mut o: Op, now: base.Now, mut out: base.Out) fails { base.Fault } {
     if o.r.who.access.is_empty() { fail refuse("AccessDenied", "Access Denied") }
+    // Until every machine knows the new requests, mounts fall back to plain S3.
+    if a.level < 3 { fail base.s3("NotImplemented") }
     let parsed: Result<FsCall, base.Fault> = try { fs_call(o)? }
     let call = match move parsed { .Ok(c) => c, .Err(f) => return fs_fail(mut a, mut o, f, mut out) }
     let (name, second): (str, base.MetaReq) = match move call {
