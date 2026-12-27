@@ -200,7 +200,8 @@ priv fn go_on(mut a: Blob, mut w: Write, t: u64, now: base.Now, mut out: base.Ou
                 let l = w.lanes[i]
                 if l.n > 0 && (!(what is .Append { .. }) || l.slow || l.n.to_u64() >= PIPE) { break }
                 let (disk, class) = (l.disk, w.class)
-                let end: u64 = 0
+                // `Open` and `Seal` have no data: nothing may be sent behind them.
+                let end: u64 = w.cut
                 if what is .Append { off } { for s in w.stripes { if s.off == off { end = off + s.size } } }
                 // Only once the first piece is confirmed, and so dropped, may a later one go without a copy.
                 let r0 = if (what is .Append { off }) && w.lanes.len() == 1 && off > 0 && l.upto > 0 && l.node == a.me.node { Option.Some(last_use(mut w, off)) } else { request(w, i.to_u8(), what) }
