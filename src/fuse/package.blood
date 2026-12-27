@@ -1,9 +1,9 @@
 Package {
     name: "fuse"
     version: "0.1.0"
-    /// The `/dev/fuse` calls go through `std.os.Libc`; `recv_fd.c` does `SCM_RIGHTS`.
+    /// The `/dev/fuse` calls go through `std.os.Libc`; `recv_fd.c` does `SCM_RIGHTS` and replies.
     ffi: Ffi {
-        symbols: ["bs3_socketpair", "bs3_recv_fd"]
+        symbols: ["bs3_socketpair", "bs3_recv_fd", "bs3_fuse_reply"]
         linux: Link { c_sources: ["c/recv_fd.c"] }
     }
 }

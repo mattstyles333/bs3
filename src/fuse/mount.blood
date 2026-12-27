@@ -5,6 +5,8 @@ pub shareable extern service Scm {
     /// Writes two native ints: our end and the child's.
     fn socketpair(@ptr mut fds: [u8], len: u64) -> i32 fails { std.os.Errno } = "bs3_socketpair"
     fn recv_fd(sock: i32) -> i32 fails { std.os.Errno } = "bs3_recv_fd"
+    /// One reply to `/dev/fuse`: the header and the payload in a single `writev`.
+    fn reply(fd: i32, @ptr header: [u8], header_len: u64, @ptr payload: [u8], payload_len: u64) -> i64 fails { std.os.Errno } = "bs3_fuse_reply"
 }
 
 /// Why mounting didn't work.

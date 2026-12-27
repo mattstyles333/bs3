@@ -48,6 +48,8 @@ pub struct DirEntry {
     pub kind: u32
     pub name: str
     pub attr: Option<Attr>
+    /// With `plus`, for how many seconds the kernel may cache the entry and `attr`.
+    pub ttl_s: u64 = 1
 }
 
 @derive(Copy)
