@@ -44,7 +44,7 @@ priv fn environment(commfd: i32) -> Vec<str> needs { std.sys.Env } {
 }
 
 /// Mounts and returns the `/dev/fuse` descriptor of the mount.
-pub fn mount(opts: MountOpts) -> std.os.Fd needs { Scm, std.os.Libc, std.sys.Env, std.sys.Process } fails { MountFailed } {
+pub fn mount(opts: MountOpts) -> std.os.Fd needs { Scm, std.os.Libc, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { MountFailed } {
     let pair = std.bytes.Bytes.zeroed(8)
     let out = pair.slice_mut(0, 8)
     try { let _ = Scm.socketpair(mut out, 8) ? } catch {
@@ -89,12 +89,12 @@ pub fn unmount(mountpoint: str) needs { std.sys.Process, std.sys.Stdio } {
 }
 
 /// Nothing to do when closing a descriptor fails.
-priv fn drop_fd(move fd: std.os.Fd) needs { std.os.Libc } {
-    try { std.os.close(move fd)? } catch { std.os.Errno { .. } => {} }
+priv fn drop_fd(move fd: std.os.Fd) needs { std.os.Libc, std.sys.Stdio } {
+    try { std.os.close(move fd)? } catch { std.os.Errno { code } => std.sys.Stdio.eprintln("fuse: close: errno $code") }
 }
 
 /// Another descriptor on the same mount, with its own queue of requests in flight. Close it with `close_raw`.
-pub fn clone_device(main: i32) -> i32 needs { std.os.Libc } fails { std.os.Errno } {
+pub fn clone_device(main: i32) -> i32 needs { std.os.Libc, std.sys.Stdio } fails { std.os.Errno } {
     let fd = std.os.Libc.open("/dev/fuse", O_RDWR | O_CLOEXEC, 0)?
     let arg = std.os.SockValue { bytes: [0; 128] }
     std.os.SockValue.put_u32_le(mut arg, 0, main.to_u32())
@@ -106,7 +106,7 @@ pub fn clone_device(main: i32) -> i32 needs { std.os.Libc } fails { std.os.Errno
     fd
 }
 
-pub fn close_raw(fd: i32) needs { std.os.Libc } {
+pub fn close_raw(fd: i32) needs { std.os.Libc, std.sys.Stdio } {
     drop_fd(std.os.from_raw(fd))
 }
 
