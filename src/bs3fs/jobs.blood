@@ -126,6 +126,7 @@ fn Vfs.run_commit(v: Vfs, move cj: CommitJob) needs { base.Outbound, std.sys.Clo
                     x.size = size
                     x.etag = etag.clone()
                     x.local = false
+                    x.prefetched = false
                     x.at_ms = now
                     x.gen = m.new_gen()
                     x.write_gen = m.new_write_gen()
@@ -239,7 +240,7 @@ fn Vfs.finish_deleted_batch(v: Vfs, keys: Vec<str>, dirs: Map<str, bool>) needs 
         let has_live = v.meta.with { mut m =>
             let below = "$d/"
             for k in m.names.keys_view() {
-                if k.starts_with(below) { break true }
+                if k.starts_with(below) && m.names.lookup(k) is .Some(id) && m.nodes.lookup(id) is .Some(c) && !c.prefetched { break true }
             } else { false }
         }
         if !has_live {
