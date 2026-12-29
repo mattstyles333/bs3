@@ -57,6 +57,10 @@ fn Vfs.delete_async_held(v: Vfs, parent: u64, ino: u64, n: Node) -> (str, bool) 
             at = l.at_ms
             for x in l.items { if x.key != gone { left.push(Item { key: x.key.clone(), dir: x.dir, size: x.size, mtime_ms: x.mtime_ms, etag: x.etag.clone() }) } }
         }
+        let pref: Option<PrefetchDir> = match m.prefetched.remove(parent) {
+            .Some(pd) => if now < pd.at_ms + ttl { .Some(move pd) } else { .None },
+            .None => .None,
+        }
         m.unnamed(n.key)
         m.mark_deleted(gone)
         let c = m.tombstones.lookup(gone) ?? 0
@@ -68,6 +72,10 @@ fn Vfs.delete_async_held(v: Vfs, parent: u64, ino: u64, n: Node) -> (str, bool) 
         }
         let others = !left.is_empty()
         if others { m.listings.insert(parent, Listing { items: move left, at_ms: at }) }
+        if pref is .Some(pd) {
+            let _ = pd.items.remove(gone)
+            if !pd.items.is_empty() { m.prefetched.insert(parent, move pd) }
+        }
         others || m.sibling(n.key, now, ttl)
     }
     v.async_state.with { mut a =>
@@ -92,11 +100,19 @@ fn Vfs.delete_held(v: Vfs, parent: u64, ino: u64, n: Node) -> bool needs { base.
             at = l.at_ms
             for x in l.items { if x.key != gone { left.push(Item { key: x.key.clone(), dir: x.dir, size: x.size, mtime_ms: x.mtime_ms, etag: x.etag.clone() }) } }
         }
+        let pref: Option<PrefetchDir> = match m.prefetched.remove(parent) {
+            .Some(pd) => if now < pd.at_ms + ttl { .Some(move pd) } else { .None },
+            .None => .None,
+        }
         m.unnamed(n.key)
         m.mark_deleted(gone)
         let others = !left.is_empty()
         // The listing stays as old as it was, less the name that went.
         if others { m.listings.insert(parent, Listing { items: move left, at_ms: at }) }
+        if pref is .Some(pd) {
+            let _ = pd.items.remove(gone)
+            if !pd.items.is_empty() { m.prefetched.insert(parent, move pd) }
+        }
         others || m.sibling(n.key, now, ttl)
     }
     v.async_state.with { mut a =>

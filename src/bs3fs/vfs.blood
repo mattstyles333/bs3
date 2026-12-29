@@ -212,8 +212,8 @@ fn Vfs.find(v: Vfs, parent: u64, name: str) -> Option<u64> needs { base.Outbound
     let ttl = v.config.attr_ttl_s * 1000
     let attempt: u64 = 0
     loop {
-        let (tomb, known, listed, del_epoch, reset_epoch) = v.meta.with { mut m =>
-            if v.config.async_writes && m.tombstones.contains(full) { return (true, Option<u64>.None, true, m.delete_epoch, m.delete_reset_epoch) }
+        let (tomb, known, listed, batch, list_epoch, del_epoch, reset_epoch) = v.meta.with { mut m =>
+            if v.config.async_writes && m.tombstones.contains(full) { return (true, Option<u64>.None, true, false, m.list_epoch, m.delete_epoch, m.delete_reset_epoch) }
             let known: Option<u64> = .None
             let listed = false
             if m.names.lookup(key) is .Some(ino) && m.nodes.lookup(ino) is .Some(n) && (n.local || now < n.at_ms + ttl) { known = .Some(ino) }
@@ -224,10 +224,73 @@ fn Vfs.find(v: Vfs, parent: u64, name: str) -> Option<u64> needs { base.Outbound
                     if !x.dir { break }
                 } }
             }
-            (false, known, listed, m.delete_epoch, m.delete_reset_epoch)
+            if known.is_none() && !listed && m.prefetched.get_view(parent) is .Some(pd) {
+                if now < pd.at_ms + ttl {
+                    let found_item = match pd.items.lookup(full) {
+                        .Some(x) => Option<Item>.Some(x),
+                        .None => pd.items.lookup("$full/"),
+                    }
+                    if found_item is .Some(x) && !(v.config.async_writes && (m.tombstones.contains(x.key) || (m.deleted_at.lookup(x.key) ?? 0) > pd.del_epoch)) {
+                        known = .Some(m.intern(key, x, pd.at_ms))
+                    }
+                }
+            }
+            let batch = false
+            if known.is_none() && !listed && v.backend.native && !m.no_list {
+                if m.last_miss_parent != parent {
+                    m.last_miss_parent = parent
+                } else {
+                    let batched = if m.batched_dirs.lookup(parent) is .Some(at) { now < at + ttl } else { false }
+                    if !batched { batch = true }
+                }
+            }
+            (false, known, listed, batch, m.list_epoch, m.delete_epoch, m.delete_reset_epoch)
         }
         if tomb { return .None }
         if known.is_some() || listed { return known }
+        if batch {
+            let prefix = v.dir_prefix(p.key)
+            let res = try v.backend.readdir_native(prefix, "")
+            match res {
+                .Err(e) => {
+                    if e.errno == EACCES { v.meta.with { mut m => m.no_list = true } }
+                }
+                .Ok(page) => {
+                    let hit: Option<u64> = v.meta.with { mut m =>
+                        if m.batched_dirs.len() >= 1024 { m.batched_dirs.clear() }
+                        m.batched_dirs.insert(parent, now)
+                        if m.list_epoch != list_epoch || m.delete_reset_epoch != reset_epoch { return .None }
+                        let items: Map<str, Item> = Map.new()
+                        for x in page.items {
+                            if x.key == prefix || !x.key.starts_with(prefix) { continue }
+                            let rel_name = x.key[prefix.len()..].clone()
+                            if x.dir && rel_name.ends_with("/") { rel_name = rel_name[..rel_name.len() - 1].clone() }
+                            if rel_name.is_empty() || rel_name == "." || rel_name == ".." || rel_name.contains("/") { continue }
+                            if v.config.async_writes && m.was_deleted_since(x.key, del_epoch, reset_epoch) { continue }
+                            if x.dir && x.key.ends_with("/") {
+                                let file_key = x.key[..x.key.len() - 1].clone()
+                                if items.contains(file_key) { continue }
+                            } else if !x.dir {
+                                let _ = items.remove("${x.key}/")
+                            }
+                            items.insert(x.key.clone(), Item { key: x.key.clone(), dir: x.dir, size: x.size, mtime_ms: x.mtime_ms, etag: x.etag.clone() })
+                        }
+                        if m.prefetched.len() >= 16 { m.prefetched.clear() }
+                        let hit: Option<u64> = .None
+                        let found_item = match items.lookup(full) {
+                            .Some(x) => Option<Item>.Some(x),
+                            .None => items.lookup("$full/"),
+                        }
+                        if found_item is .Some(x) && !(v.config.async_writes && (m.tombstones.contains(x.key) || (m.deleted_at.lookup(x.key) ?? 0) > del_epoch)) {
+                            hit = .Some(m.intern(key, x, now))
+                        }
+                        if !items.is_empty() { m.prefetched.insert(parent, PrefetchDir { items: move items, at_ms: now, del_epoch }) }
+                        hit
+                    }
+                    if hit is .Some(ino) { return .Some(ino) }
+                }
+            }
+        }
         let found = v.stat(key)?
         let retry = false
         let out: Option<u64> = v.meta.with { mut m =>
@@ -263,6 +326,8 @@ pub fn Vfs.forget(v: Vfs, ino: u64, nlookup: u64) {
                 if m.named(ino, n.key) { let _ = m.names.remove(n.key) }
                 let _ = m.nodes.remove(ino)
                 let _ = m.listings.remove(ino)
+                let _ = m.batched_dirs.remove(ino)
+                let _ = m.prefetched.remove(ino)
                 true
             }
         } else { false }
