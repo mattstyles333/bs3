@@ -1,0 +1,245 @@
+namespace crash_suite
+
+pub struct PartsArgs {
+    pub binary: str,
+    pub rounds: u64,
+    pub seed: u64,
+    pub only: str,
+    pub out: str,
+    pub baddisk: str,
+    pub help: bool,
+}
+
+pub fn PartsArgs.default() -> PartsArgs {
+    PartsArgs {
+        binary: "",
+        rounds: 20,
+        seed: 1,
+        only: "",
+        out: "/dev/shm/s0-parts",
+        baddisk: "",
+        help: false,
+    }
+}
+
+pub fn parse_parts_args(args: [str]) -> Result<PartsArgs, CrashErr> {
+    let a = PartsArgs.default()
+    let i: u64 = 0
+    while i < args.len() {
+        let cur = args[i]
+        if cur == "--help" || cur == "-h" {
+            a.help = true
+            return .Ok(a)
+        } else if cur == "--rounds" {
+            i += 1
+            if i >= args.len() { return .Err(err("--rounds requires a value")) }
+            a.rounds = parse_u64(args[i], "--rounds")?
+        } else if cur == "--seed" {
+            i += 1
+            if i >= args.len() { return .Err(err("--seed requires a value")) }
+            a.seed = parse_u64(args[i], "--seed")?
+        } else if cur == "--only" {
+            i += 1
+            if i >= args.len() { return .Err(err("--only requires a value")) }
+            a.only = args[i].clone()
+        } else if cur == "--out" {
+            i += 1
+            if i >= args.len() { return .Err(err("--out requires a value")) }
+            a.out = args[i].clone()
+        } else if cur == "--baddisk" {
+            i += 1
+            if i >= args.len() { return .Err(err("--baddisk requires a value")) }
+            a.baddisk = args[i].clone()
+        } else if cur.starts_with("-") {
+            return .Err(err("unknown flag for parts: $cur"))
+        } else if a.binary.is_empty() {
+            a.binary = cur.clone()
+        } else {
+            return .Err(err("unexpected argument for parts: $cur"))
+        }
+        i += 1
+    }
+    if !a.help && a.binary.is_empty() {
+        return .Err(err("parts requires BINARY"))
+    }
+    .Ok(a)
+}
+
+pub fn parts_usage() -> str {
+    "usage: crash_suite parts BINARY [--rounds 20] [--seed 1] [--only FAULT1,FAULT2] [--out /dev/shm/s0-parts] [--baddisk PATH]\nReads big objects from one bs3 process with eight disks while up to two of them hang, refuse reads or return wrong bytes. Needs root, gcc and libfuse3-dev."
+}
+
+struct PartTask {
+    key: str,
+    size: u64,
+    at: u64,
+    end: u64,
+}
+
+struct PartReadArg {
+    url: str,
+    tasks: Vec<PartTask>,
+    results: std.sync.Shared<std.sync.Mutex<Vec<(u64, str)>>>,
+}
+
+priv fn part_read_worker(move arg: PartReadArg) needs { std.sys.Net, std.sys.Clock } {
+    let c = S3.new(arg.url)
+    for t in arg.tasks {
+        let begun = wall_ms()
+        let why = match c.get_range("box", t.key, t.at, t.end) {
+            .Err(e) => e.msg,
+            .Ok(got) => {
+                let full = body(t.key, 0, t.size)
+                if bytes_eq(got.view_of(), full[t.at..t.end]) {
+                    ""
+                } else {
+                    "${got.len()} wrong bytes"
+                }
+            },
+        }
+        let elapsed = wall_ms() - begun
+        let msg = if why.is_empty() { "" } else { "${t.key} from ${t.at} to ${t.end}: $why" }
+        let _ = std.sync.Shared.with_mutex(arg.results) { mut rs => rs.push((elapsed, msg)) }
+    }
+    std.sync.Shared.release_mutex(move arg.results)
+}
+
+pub fn run_parts(args: [str]) -> u8 needs { std.sys.Host, std.sys.Threads } {
+    let a = match parse_parts_args(args) {
+        .Ok(v) => v,
+        .Err(e) => { eprint(e.msg); eprint(parts_usage()); return 2 },
+    }
+    if a.help { say(parts_usage()); return 0 }
+
+    make_dir(a.out) catch { e => { eprint(e.msg); return 1 } }
+    let baddisk = if !a.baddisk.is_empty() {
+        a.baddisk.clone()
+    } else {
+        compile_baddisk("${a.out}/baddisk") catch { e => { eprint(e.msg); return 1 } }
+    }
+
+    let ills: Vec<str> = [
+        "hang-reads",
+        "bad-reads",
+        "flip-read 3",
+        "flip-read 100000",
+        "wrong-read 100000 1048576",
+    ]
+    let sizes: Vec<u64> = [300_000, 3_000_000, 17_000_000, 40_000_001]
+    let lens: Vec<u64> = [1, 70_000, 5_000_000, 100_000_000]
+    let dice = Rng.new(a.seed)
+    let bad: u64 = 0
+
+    let rig = try { Rig.open(a.binary, baddisk, a.out, "parts", 1, 8, "ext4", 512)? } catch {
+            e => { eprint(e.msg); return 1 },
+        }
+        let c = S3.new(rig.servers[0].url.clone())
+        if !c.create_bucket("box") {
+            eprint("create bucket box failed")
+            rig.close()
+            return 1
+        }
+        let stored_keys: Vec<(str, u64)> = []
+        for i in 0..16 {
+            let key = "k$i"
+            let sz = sizes[i % sizes.len()]
+            match c.put("box", key, body(key, 0, sz)) {
+                .Ok(_) => stored_keys.push((key, sz)),
+                .Err(e) => { eprint(e.msg); rig.close(); return 1 },
+            }
+        }
+
+        let env: Vec<(str, str)> = [
+            ("S0_ACCESS_KEY", ROOT_ACCESS.clone()),
+            ("S0_SECRET_KEY", ROOT_SECRET.clone()),
+            ("S0_SERVER", rig.servers[0].url.clone()),
+        ]
+
+        for n in 0..a.rounds {
+            let ill: Vec<(u64, str)> = []
+            if !a.only.is_empty() {
+                let parts = a.only.split(",")
+                if parts.len() >= 1 { ill.push((3, parts[0].trim().clone())) }
+                if parts.len() >= 2 { ill.push((7, parts[1].trim().clone())) }
+            } else {
+                let want_cnt: u64 = 1 + (n % 2)
+                let pool: Vec<u64> = [2, 3, 4, 5, 6, 7]
+                for _ in 0..want_cnt {
+                    let pick = dice.range(pool.len())
+                    let d = pool[pick]
+                    let _ = try pool.remove(pick)
+                    ill.push((d, ills[dice.range(ills.len())].clone()))
+                }
+            }
+
+            let label = ""
+            for i in 0..ill.len() {
+                if i > 0 { label.push(", ") }
+                label.push("${ill[i].0}: ${ill[i].1}")
+                rig.tell("${ill[i].0} ${ill[i].1}")
+            }
+            drop_cache()
+
+            let tasks: Vec<PartTask> = []
+            for _ in 0..2 {
+                for sk in stored_keys {
+                    let sz = sk.1
+                    let at = if dice.chance() < 0.5 { dice.range(sz) } else { 0 }
+                    let add = lens[dice.range(lens.len())]
+                    let end = if at + add < sz { at + add } else { sz }
+                    tasks.push(PartTask { key: sk.0.clone(), size: sz, at, end })
+                }
+            }
+
+            let results = std.sync.Shared.new_mutex<Vec<(u64, str)>>([])
+            let threads: Vec<std.sys.Thread<()>> = Vec.new_linear<std.sys.Thread<()>>()
+            let workers: u64 = 8
+            for w in 0..workers {
+                let mine: Vec<PartTask> = []
+                let k = w
+                while k < tasks.len() {
+                    mine.push(tasks[k].clone())
+                    k += workers
+                }
+                let arg = PartReadArg { url: rig.servers[0].url.clone(), tasks: mine, results: results.share() }
+                match std.sys.Thread.spawn(arg, .{ stack_bytes: .Some(2 * 1024 * 1024) }, { move x => part_read_worker(move x) }) {
+                    .Ok(t) => threads.push_linear(t),
+                    .Err(e) => {
+                        let ea = e.arg
+                        std.sync.Shared.release_mutex(move ea.results)
+                    },
+                }
+            }
+            threads.drain_with { move t => { let _ = std.sys.Thread.join(move t) } }
+            let all: Vec<(u64, str)> = []
+            let _ = std.sync.Shared.with_mutex(results) { mut rs => { all = std.mem.replace(mut rs, []) } }
+            std.sync.Shared.release_mutex(move results)
+
+            for pair in ill { rig.tell("${pair.0} ok") }
+
+            let slowest_ms: u64 = 0
+            let wrong: Vec<str> = []
+            for r in all {
+                if r.0 > slowest_ms { slowest_ms = r.0 }
+                if !r.1.is_empty() { wrong.push(r.1.clone()) }
+            }
+            bad += wrong.len()
+            let slowest_s = (slowest_ms.to_f64()) / 1000.0
+            let bad_show = ""
+            if !wrong.is_empty() {
+                let lim = if wrong.len() < 3 { wrong.len() } else { 3 }
+                for i in 0..lim {
+                    if i > 0 { bad_show.push("; ") }
+                    bad_show.push(wrong[i])
+                }
+            }
+            say("{$label}: ${all.len()} reads, slowest $slowest_s s, ${wrong.len()} bad $bad_show")
+            if !wrong.is_empty() {
+                let st: Result<std.sys.Output, CrashErr> = try { .Ok(run_cmd_env([a.binary.clone(), "status"], env)?) } catch { e => .Err(e) }
+                if st is .Ok(o) { say(o.stdout) }
+            }
+            sleep_s(1)
+        }
+        rig.close()
+    if bad > 0 { 1 } else { 0 }
+}

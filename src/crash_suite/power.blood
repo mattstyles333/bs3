@@ -1,0 +1,868 @@
+namespace crash_suite
+
+pub const CLONE_NEWNS: i32 = 0x0002_0000
+pub const WRITE_REC: u32 = 1
+pub const FLUSH_REC: u32 = 2
+pub const HEAD_SIZE: u64 = 24
+
+pub struct PowerArgs {
+    pub binary: str,
+    pub fs: str,
+    pub disks: u64,
+    pub size_mb: u64,
+    pub seconds: u64,
+    pub pause: f64,
+    pub points: u64,
+    pub jobs: u64,
+    pub deaf: u64,
+    pub seed: u64,
+    pub out: str,
+    pub baddisk: str,
+    pub help: bool,
+}
+
+pub fn PowerArgs.default() -> PowerArgs {
+    PowerArgs {
+        binary: "",
+        fs: "ext4",
+        disks: 2,
+        size_mb: 1024,
+        seconds: 75,
+        pause: 0.25,
+        points: 200,
+        jobs: 3,
+        deaf: 0,
+        seed: 1,
+        out: "/dev/shm/s0-power",
+        baddisk: "",
+        help: false,
+    }
+}
+
+pub fn parse_power_args(args: [str]) -> Result<PowerArgs, CrashErr> {
+    let a = PowerArgs.default()
+    let i: u64 = 0
+    while i < args.len() {
+        let cur = args[i]
+        if cur == "--help" || cur == "-h" {
+            a.help = true
+            return .Ok(a)
+        } else if cur == "--fs" {
+            i += 1
+            if i >= args.len() { return .Err(err("--fs requires a value")) }
+            a.fs = args[i].clone()
+        } else if cur == "--disks" {
+            i += 1
+            if i >= args.len() { return .Err(err("--disks requires a value")) }
+            a.disks = parse_u64(args[i], "--disks")?
+        } else if cur == "--size" {
+            i += 1
+            if i >= args.len() { return .Err(err("--size requires a value")) }
+            a.size_mb = parse_u64(args[i], "--size")?
+        } else if cur == "--seconds" {
+            i += 1
+            if i >= args.len() { return .Err(err("--seconds requires a value")) }
+            a.seconds = parse_u64(args[i], "--seconds")?
+        } else if cur == "--pause" {
+            i += 1
+            if i >= args.len() { return .Err(err("--pause requires a value")) }
+            a.pause = parse_f64(args[i], "--pause")?
+        } else if cur == "--points" {
+            i += 1
+            if i >= args.len() { return .Err(err("--points requires a value")) }
+            a.points = parse_u64(args[i], "--points")?
+        } else if cur == "--jobs" {
+            i += 1
+            if i >= args.len() { return .Err(err("--jobs requires a value")) }
+            a.jobs = parse_u64(args[i], "--jobs")?
+        } else if cur == "--deaf" {
+            i += 1
+            if i >= args.len() { return .Err(err("--deaf requires a value")) }
+            a.deaf = parse_u64(args[i], "--deaf")?
+        } else if cur == "--seed" {
+            i += 1
+            if i >= args.len() { return .Err(err("--seed requires a value")) }
+            a.seed = parse_u64(args[i], "--seed")?
+        } else if cur == "--out" {
+            i += 1
+            if i >= args.len() { return .Err(err("--out requires a value")) }
+            a.out = args[i].clone()
+        } else if cur == "--baddisk" {
+            i += 1
+            if i >= args.len() { return .Err(err("--baddisk requires a value")) }
+            a.baddisk = args[i].clone()
+        } else if cur.starts_with("-") {
+            return .Err(err("unknown flag for power: $cur"))
+        } else if a.binary.is_empty() {
+            a.binary = cur.clone()
+        } else {
+            return .Err(err("unexpected argument for power: $cur"))
+        }
+        i += 1
+    }
+    if !a.help && a.binary.is_empty() {
+        return .Err(err("power requires BINARY"))
+    }
+    if a.disks == 0 {
+        return .Err(err("--disks must be >= 1"))
+    }
+    .Ok(a)
+}
+
+pub fn power_usage() -> str {
+    "usage: crash_suite power BINARY [--fs ext4|xfs] [--disks 2] [--size 1024] [--seconds 75] [--pause 0.25] [--points 200] [--jobs 3] [--deaf 0] [--seed 1] [--out /dev/shm/s0-power] [--baddisk PATH]\nRecords every block a running bs3 writes via baddisk, then replays power cuts and verifies all confirmed objects. Needs root, gcc and libfuse3-dev."
+}
+
+pub struct Op {
+    pub key: str,
+    pub n: u64,
+    pub size: u64,
+    pub kind: str,
+    pub from: u64,
+    pub has_to: bool,
+    pub to: u64,
+}
+
+pub struct Expect {
+    pub gone: bool,
+    pub n: u64,
+    pub size: u64,
+}
+
+pub fn Expect.gone_val() -> Expect { Expect { gone: true, n: 0, size: 0 } }
+pub fn Expect.obj_val(n: u64, size: u64) -> Expect { Expect { gone: false, n, size } }
+
+priv fn expect_label(x: Expect) -> str {
+    if x.gone { GONE.clone() } else { "(${x.n}, ${x.size})" }
+}
+
+priv fn expects_label(xs: Vec<Expect>) -> str {
+    let out = "["
+    for i in 0..xs.len() {
+        if i > 0 { out.push(", ") }
+        out.push(expect_label(xs[i]))
+    }
+    out.push("]")
+    out
+}
+
+pub fn wanted(ops: [Op], at: u64) -> Map<str, Vec<Expect>> {
+    let out: Map<str, Vec<Expect>> = Map.new()
+    for op in ops {
+        let may: Vec<Expect> = out.get_cloned(op.key) ?? [Expect.gone_val()]
+        let what = if op.kind == "delete" { Expect.gone_val() } else { Expect.obj_val(op.n, op.size) }
+        if op.has_to && op.to <= at {
+            out.insert(op.key.clone(), [what])
+        } else if op.from <= at {
+            may.push(what)
+            out.insert(op.key.clone(), may)
+        } else {
+            out.insert(op.key.clone(), may)
+        }
+    }
+    out
+}
+
+priv fn look(c: S3, want: Map<str, Vec<Expect>>) -> str needs { std.sys.Net, std.sys.Clock } {
+    let listed_vec = match c.list_keys("box") {
+        .Ok(v) => v,
+        .Err(e) => return "list box: ${e.msg}",
+    }
+    let listed: Map<str, bool> = Map.new()
+    for k in listed_vec { listed.insert(k.clone(), true) }
+
+    for (key, may) in want.entries() {
+        let got = c.get("box", key)
+        match got {
+            .Failed { why } => return "$key: $why",
+            .Missing => {
+                if listed.contains(key) {
+                    return "$key: the list and the object disagree"
+                }
+                let ok = false
+                for x in may { if x.gone { ok = true } }
+                if !ok {
+                    return "$key should be ${expects_label(may)}, but is gone"
+                }
+            },
+            .Found { data } => {
+                if !listed.contains(key) {
+                    return "$key: the list and the object disagree"
+                }
+                let ok = false
+                for x in may {
+                    if !x.gone && x.size == data.len() {
+                        let exp = body(key, x.n, x.size)
+                        if bytes_eq(exp.view_of(), data.view_of()) {
+                            ok = true
+                            break
+                        }
+                    }
+                }
+                if !ok {
+                    return "$key should be ${expects_label(may)}, but has ${data.len()} other bytes"
+                }
+            },
+        }
+    }
+    let extras: Vec<str> = []
+    for k in listed_vec {
+        if !want.contains(k) {
+            extras.push(k.clone())
+        }
+    }
+    if !extras.is_empty() {
+        extras.sort()
+        let show = ""
+        let lim = if extras.len() < 3 { extras.len() } else { 3 }
+        for i in 0..lim {
+            if i > 0 { show.push(", ") }
+            show.push(extras[i])
+        }
+        return "keys that nobody wrote: [$show]"
+    }
+    ""
+}
+
+pub struct TapeRec {
+    pub kind: u32,
+    pub disk: u32,
+    pub off: u64,
+    pub size: u64,
+    pub data_at: u64,
+}
+
+pub struct Tape {
+    pub data: Vec<u8>,
+    pub records: Vec<TapeRec>,
+    pub flushes: Map<u32, Vec<u64>>,
+    pub deaf: u64,
+}
+
+pub fn Tape.load(folder: str, deaf: u64) -> Result<Tape, CrashErr> needs { std.sys.Fs } {
+    let path = "$folder/log"
+    let data = std.sys.Fs.read(path) catch {
+        std.sys.IoError { kind, .. } => return .Err(err("read $path: ${kind.message()}")),
+    }
+    let records: Vec<TapeRec> = []
+    let flushes: Map<u32, Vec<u64>> = Map.new()
+    let at: u64 = 0
+    while at + HEAD_SIZE <= data.len() {
+        let kind = std.bytes.load_u32_le(data.view_of(), at)
+        let disk = std.bytes.load_u32_le(data.view_of(), at + 4)
+        let off = std.bytes.load_u64_le(data.view_of(), at + 8)
+        let size = std.bytes.load_u64_le(data.view_of(), at + 16)
+        at += HEAD_SIZE
+        let idx = records.len()
+        records.push(TapeRec { kind, disk, off, size, data_at: at })
+        if kind == FLUSH_REC {
+            let fv: Vec<u64> = flushes.get_cloned(disk) ?? []
+            fv.push(idx)
+            flushes.insert(disk, fv)
+        }
+        if kind == WRITE_REC {
+            at += size
+        }
+    }
+    .Ok(Tape { data, records, flushes, deaf })
+}
+
+pub fn Tape.last_flush(t: Tape, disk: u32, at: u64) -> u64 {
+    let fv: Vec<u64> = t.flushes.get_cloned(disk) ?? return 0
+    let lo: u64 = 0
+    let hi = fv.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if fv[mid] < at { lo = mid + 1 } else { hi = mid }
+    }
+    if lo <= t.deaf { return 0 }
+    fv[lo - t.deaf - 1]
+}
+
+priv fn write_at_all(fd: std.os.Fd, data: [u8], off: u64) needs { std.sys.Fs } fails { CrashErr } {
+    let _ = std.sys.Fs.write_at(fd, off, data) catch {
+        std.sys.IoError { kind, .. } => fail err("pwrite at $off: ${kind.message()}"),
+    }
+}
+
+priv fn put_rec(fd: std.os.Fd, tape: Tape, r: TapeRec, sectors: bool, mut dice: Rng) needs { std.sys.Fs } fails { CrashErr } {
+    let end = r.data_at + r.size
+    if end > tape.data.len() { return }
+    if !sectors {
+        write_at_all(fd, tape.data[r.data_at..end], r.off)?
+        return
+    }
+    let s: u64 = 0
+    while s < r.size {
+        let chunk = if s + 512 < r.size { 512 } else { r.size - s }
+        if dice.chance() < 0.5 {
+            write_at_all(fd, tape.data[r.data_at + s..r.data_at + s + chunk], r.off + s)?
+        }
+        s += 512
+    }
+}
+
+struct CutPoint {
+    at: u64,
+    how: str,
+    seed: u64,
+}
+
+priv fn json_escape(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 2)
+    out.push_byte('"')
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == '"' { out.push_str("\\\"") }
+        else if c == '\\' { out.push_str("\\\\") }
+        else { out.push_byte(c) }
+    }
+    out.push_byte('"')
+    out.to_str() ?? ""
+}
+
+pub fn save_ops_json(path: str, ops: [Op]) needs { std.sys.Fs } fails { CrashErr } {
+    let out = "["
+    for i in 0..ops.len() {
+        if i > 0 { out.push(",") }
+        let o = ops[i]
+        out.push("{\"key\":")
+        out.push(json_escape(o.key))
+        out.push(",\"n\":${o.n},\"size\":${o.size},\"kind\":")
+        out.push(json_escape(o.kind))
+        out.push(",\"from\":${o.from},\"to\":")
+        if o.has_to { out.push("${o.to}") } else { out.push("null") }
+        out.push("}")
+    }
+    out.push("]\n")
+    write_file(path, std.bytes.of_str(out))?
+}
+
+pub fn save_ops_tsv(path: str, ops: [Op]) needs { std.sys.Fs } fails { CrashErr } {
+    let out = ""
+    for o in ops {
+        let to_s = if o.has_to { "${o.to}" } else { "-" }
+        out.push("${o.key}\t${o.n}\t${o.size}\t${o.kind}\t${o.from}\t$to_s\n")
+    }
+    write_file(path, std.bytes.of_str(out))?
+}
+
+pub fn load_ops_tsv(path: str) -> Result<Vec<Op>, CrashErr> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind, .. } => return .Err(err("read $path: ${kind.message()}")),
+        std.Malformed { .. } => return .Err(err("read $path: malformed utf-8")),
+    }
+    let out: Vec<Op> = []
+    for line in text.lines() {
+        let t = line.trim()
+        if t.is_empty() { continue }
+        let cols = t.split("\t")
+        if cols.len() < 6 { return .Err(err("bad ops line: $t")) }
+        let has_to = cols[5] != "-"
+        let to = if has_to { parse_u64(cols[5], "op.to")? } else { 0 }
+        out.push(Op {
+            key: cols[0].clone(),
+            n: parse_u64(cols[1], "op.n")?,
+            size: parse_u64(cols[2], "op.size")?,
+            kind: cols[3].clone(),
+            from: parse_u64(cols[4], "op.from")?,
+            has_to,
+            to,
+        })
+    }
+    .Ok(out)
+}
+
+priv fn save_points_tsv(path: str, pts: [CutPoint]) needs { std.sys.Fs } fails { CrashErr } {
+    let out = ""
+    for p in pts {
+        out.push("${p.at}\t${p.how}\t${p.seed}\n")
+    }
+    write_file(path, std.bytes.of_str(out))?
+}
+
+priv fn load_points_tsv(path: str) -> Result<Vec<CutPoint>, CrashErr> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind, .. } => return .Err(err("read $path: ${kind.message()}")),
+        std.Malformed { .. } => return .Err(err("read $path: malformed utf-8")),
+    }
+    let out: Vec<CutPoint> = []
+    for line in text.lines() {
+        let t = line.trim()
+        if t.is_empty() { continue }
+        let cols = t.split("\t")
+        if cols.len() < 3 { return .Err(err("bad point line: $t")) }
+        out.push(CutPoint {
+            at: parse_u64(cols[0], "point.at")?,
+            how: cols[1].clone(),
+            seed: parse_u64(cols[2], "point.seed")?,
+        })
+    }
+    .Ok(out)
+}
+
+priv fn private_mounts() needs { Sys, std.sys.Process } fails { CrashErr } {
+    let rc = Sys.unshare(CLONE_NEWNS) catch {
+        e => fail err("unshare(CLONE_NEWNS) failed: $e"),
+    }
+    if rc != 0 { fail err("unshare(CLONE_NEWNS) returned $rc") }
+    let _ = sh(["mount", "--make-rprivate", "/"])?
+}
+
+struct LoadState {
+    ops: Vec<Op>,
+    errors: Vec<str>,
+}
+
+struct LoadArg {
+    me: u64,
+    url: str,
+    seq_path: str,
+    seed: u64,
+    pause: f64,
+    over: std.sync.Shared<std.sync.Atomic<bool>>,
+    state: std.sync.Shared<std.sync.Mutex<LoadState>>,
+}
+
+priv fn load_worker(move arg: LoadArg) needs { std.sys.Net, std.sys.Clock, std.sys.Fs } {
+    let dice = Rng.new(arg.seed * 100 + arg.me)
+    let c = S3.new(arg.url.clone())
+    let seq_fd = std.sys.Fs.open(arg.seq_path, .Read) catch { std.sys.IoError { kind, .. } => {
+        let _ = std.sync.Shared.with_mutex(arg.state) { mut st => st.errors.push("open seq failed: ${kind.message()}") }
+        std.sync.Shared.release_atomic(move arg.over)
+        std.sync.Shared.release_mutex(move arg.state)
+        return
+    } }
+    defer std.sys.Fs.close_quiet(move seq_fd)
+    let seq_buf = std.bytes.Bytes.new()
+    let n: u64 = 0
+    let put_sizes: Vec<u64> = [0, 100, 4096, 9000, 16384, 16385, 40000, 115000, 700000]
+    loop {
+        if (std.sync.Shared.with(arg.over) { s => s.load(.Acquire) }) { break }
+        n += 1
+        let key = "t${arg.me}/k${dice.range(12)}"
+        let total_w: u64 = if arg.me < 2 { 25 } else { 24 }
+        let roll = dice.range(total_w)
+        let kind = if roll < 20 { "put" } else if roll < 24 { "delete" } else { "parts" }
+        let size = if kind == "put" {
+            put_sizes[dice.range(put_sizes.len())]
+        } else {
+            5 * 1024 * 1024 + dice.range(200_000)
+        }
+        let from_seq = read_seq_fd(seq_fd, mut seq_buf)
+        let op_idx = std.sync.Shared.with_mutex(arg.state) { mut st => {
+            let idx = st.ops.len()
+            st.ops.push(Op { key: key.clone(), n, size, kind: kind.clone(), from: from_seq, has_to: false, to: 0 })
+            idx
+        } }
+        let res: Result<(), S3Err> = if kind == "put" {
+            c.put("box", key, body(key, n, size))
+        } else if kind == "delete" {
+            c.delete("box", key)
+        } else {
+            let up_r = c.create_multipart("box", key)
+            match up_r {
+                .Err(e) => .Err(e),
+                .Ok(up) => {
+                    let data = body(key, n, size)
+                    let split: u64 = 5 * 1024 * 1024
+                    let p1 = data[..split].to_vec()
+                    let p2 = if data.len() > split { data[split..].to_vec() } else { Vec.filled<u8>(1, 120) }
+                    match c.upload_part("box", key, up, 1, move p1) {
+                        .Err(e) => .Err(e),
+                        .Ok(e1) => match c.upload_part("box", key, up, 2, move p2) {
+                            .Err(e) => .Err(e),
+                            .Ok(e2) => c.complete_multipart("box", key, up, [e1, e2]),
+                        },
+                    }
+                },
+            }
+        }
+        match res {
+            .Ok(_) => {
+                let to_seq = read_seq_fd(seq_fd, mut seq_buf)
+                let _ = std.sync.Shared.with_mutex(arg.state) { mut st => {
+                    st.ops[op_idx].has_to = true
+                    st.ops[op_idx].to = to_seq
+                } }
+            },
+            .Err(e) => {
+                let _ = std.sync.Shared.with_mutex(arg.state) { mut st => {
+                    st.errors.push("$kind $key: ${e.msg}")
+                } }
+            },
+        }
+        let wait_ms = (arg.pause * dice.chance() * 2.0 * 1000.0).to_u64()
+        if wait_ms > 0 { sleep_ms(wait_ms) }
+    }
+    std.sync.Shared.release_atomic(move arg.over)
+    std.sync.Shared.release_mutex(move arg.state)
+}
+
+priv fn pick_points(a: PowerArgs, tape: Tape, begun: u64, end: u64) -> Vec<CutPoint> {
+    let dice = Rng.new(a.seed)
+    let flushes: Vec<u64> = []
+    for i in 0..tape.records.len() {
+        if tape.records[i].kind == FLUSH_REC && i >= begun && i < end {
+            flushes.push(i)
+        }
+    }
+    let out: Vec<CutPoint> = []
+    let modes: Vec<str> = ["none", "all", "writes", "sectors", "sectors"]
+    let span = if end > begun { end - begun } else { 1 }
+    for i in 0..a.points {
+        let at = if (i % 3 != 0) && !flushes.is_empty() {
+            flushes[dice.range(flushes.len())] + dice.range(2)
+        } else {
+            begun + dice.range(span)
+        }
+        let how = modes[dice.range(modes.len())].clone()
+        let seed = dice.range(1 << 30)
+        out.push(CutPoint { at, how, seed })
+    }
+    let i: u64 = 1
+    while i < out.len() {
+        let cur = out[i].clone()
+        let j = i
+        while j > 0 && out[j - 1].at > cur.at {
+            out[j] = out[j - 1].clone()
+            j -= 1
+        }
+        out[j] = cur
+        i += 1
+    }
+    out
+}
+
+pub fn run_power_worker(args: [str]) -> u8 needs { Sys, std.sys.Host } {
+    if args.len() < 8 {
+        eprint("usage: crash_suite power-worker BINARY FOLDER DISKS SIZE_MB DEAF OPS_TSV POINTS_TSV ME")
+        return 2
+    }
+    let binary = args[0]
+    let folder = args[1]
+    let disks = parse_u64(args[2], "disks") catch { e => { eprint(e.msg); return 2 } }
+    let size_mb = parse_u64(args[3], "size") catch { e => { eprint(e.msg); return 2 } }
+    let deaf = parse_u64(args[4], "deaf") catch { e => { eprint(e.msg); return 2 } }
+    let ops_path = args[5]
+    let pts_path = args[6]
+    let me = args[7]
+
+    private_mounts() catch { e => { eprint("private_mounts: ${e.msg}"); return 1 } }
+    let tape = Tape.load("$folder/disks", deaf) catch { e => { eprint(e.msg); return 1 } }
+    let ops = load_ops_tsv(ops_path) catch { e => { eprint(e.msg); return 1 } }
+    let pts = load_points_tsv(pts_path) catch { e => { eprint(e.msg); return 1 } }
+
+    let work = "$folder/work$me"
+    make_dir(work) catch { e => { eprint(e.msg); return 1 } }
+    let size_bytes = size_mb << 20
+    let base_at: Vec<u64> = []
+    let dirs: Vec<str> = []
+    for d in 0..disks {
+        truncate_file("$work/base$d", size_bytes) catch { e => { eprint(e.msg); return 1 } }
+        base_at.push(0)
+        dirs.push("$folder/d$d")
+    }
+
+    for p in pts {
+            let dice = Rng.new(p.seed)
+            let log = "$folder/cut-${p.at}-${p.how}.log"
+            let why = ""
+            let paths: Vec<str> = []
+            for d in 0..disks {
+                let safe = tape.last_flush(d.to_u32(), p.at)
+                let base_fd = std.sys.Fs.open("$work/base$d", .ReadWrite) catch {
+                    std.sys.IoError { kind, .. } => { why = "open base$d: ${kind.message()}"; break },
+                }
+                for i in base_at[d]..safe {
+                    if i < tape.records.len() {
+                        let r = tape.records[i]
+                        if r.kind == WRITE_REC && r.disk == d.to_u32() {
+                            put_rec(base_fd, tape, r, false, mut dice) catch { e => { why = e.msg; break } }
+                        }
+                    }
+                }
+                std.sys.Fs.close_quiet(move base_fd)
+                if !why.is_empty() { break }
+                if safe > base_at[d] { base_at[d] = safe }
+                let cut_path = "$work/cut$d"
+                let _ = sh(["cp", "--sparse=always", "$work/base$d", cut_path.clone()]) catch { e => { why = e.msg; break } }
+                let cut_fd = std.sys.Fs.open(cut_path.clone(), .ReadWrite) catch {
+                    std.sys.IoError { kind, .. } => { why = "open cut$d: ${kind.message()}"; break },
+                }
+                if p.how != "none" {
+                    let lim = if p.at < tape.records.len() { p.at } else { tape.records.len() }
+                    for i in safe..lim {
+                        let r = tape.records[i]
+                        if r.kind != WRITE_REC || r.disk != d.to_u32() { continue }
+                        if p.how == "all" {
+                            put_rec(cut_fd, tape, r, false, mut dice) catch { e => { why = e.msg; break } }
+                        } else if p.how == "writes" {
+                            if dice.chance() < 0.5 {
+                                put_rec(cut_fd, tape, r, false, mut dice) catch { e => { why = e.msg; break } }
+                            }
+                        } else {
+                            put_rec(cut_fd, tape, r, true, mut dice) catch { e => { why = e.msg; break } }
+                        }
+                    }
+                }
+                std.sys.Fs.close_quiet(move cut_fd)
+                if !why.is_empty() { break }
+                paths.push(cut_path)
+            }
+
+            let loops: Vec<str> = if why.is_empty() {
+                mount_all(paths, dirs) catch { e => { why = e.msg; [] } }
+            } else {
+                []
+            }
+
+            if why.is_empty() {
+                let want = wanted(ops, p.at)
+                for turn in 0..2 {
+                    let s0 = match start_s0_res(binary, dirs, log, [], []) {
+                        .Ok(s) => s,
+                        .Err(e) => { why = "start ${turn + 1} fails: ${e.msg}"; break },
+                    }
+                    if !s0.ready(30) {
+                        why = "start ${turn + 1} fails"
+                        s0.stop(SIGKILL)
+                        break
+                    }
+                    let c = S3.new(s0.url.clone())
+                    let bad = look(c, want)
+                    if !bad.is_empty() {
+                        why = "after start ${turn + 1}: $bad"
+                        s0.stop(SIGKILL)
+                        break
+                    }
+                    for i in 0..4 {
+                        let key = "after/$turn$i"
+                        let sz = 30_000 * i
+                        match c.put("box", key, body(key, i, sz)) {
+                            .Ok(_) => { want.insert(key, [Expect.obj_val(i, sz)]) },
+                            .Err(e) => { why = "after write $key: ${e.msg}"; break },
+                        }
+                    }
+                    let sig = if dice.chance() < 0.5 { SIGKILL } else { SIGTERM }
+                    s0.stop(sig)
+                    if !why.is_empty() { break }
+                }
+            }
+            unmount_all(loops, dirs)
+            if why.is_empty() {
+                let _ = try std.sys.Fs.remove(log)
+            }
+            say("RESULT\t${p.at}\t${p.how}\t${p.seed}\t$why")
+        }
+    remove_tree_if(work)
+    0
+}
+
+pub fn run_power(args: [str]) -> u8 needs { Sys, std.sys.Host, std.sys.Threads } {
+    let a = match parse_power_args(args) {
+        .Ok(v) => v,
+        .Err(e) => { eprint(e.msg); eprint(power_usage()); return 2 },
+    }
+    if a.help { say(power_usage()); return 0 }
+
+    let folder = a.out.clone()
+    remove_tree_if(folder)
+    make_dir(folder) catch { e => { eprint(e.msg); return 1 } }
+    let baddisk = if !a.baddisk.is_empty() {
+        a.baddisk.clone()
+    } else {
+        compile_baddisk("$folder/baddisk") catch { e => { eprint(e.msg); return 1 } }
+    }
+
+    let dirs: Vec<str> = []
+    for i in 0..a.disks {
+        let d = "$folder/d$i"
+        make_dir(d) catch { e => { eprint(e.msg); return 1 } }
+        dirs.push(d)
+    }
+
+    let disks_dir = "$folder/disks"
+    make_dir(disks_dir) catch { e => { eprint(e.msg); return 1 } }
+    let size_bytes = a.size_mb << 20
+    for d in 0..a.disks {
+        truncate_file("$disks_dir/disk$d", size_bytes) catch { e => { eprint(e.msg); return 1 } }
+    }
+    let mount_dir = "$folder/fuse"
+    make_dir(mount_dir) catch { e => { eprint(e.msg); return 1 } }
+    let fuse = spawn_capture([baddisk, mount_dir.clone(), disks_dir.clone(), "${a.disks}", "1"]) catch { e => { eprint(e.msg); return 1 } }
+    wait_baddisk_ready(mount_dir)
+
+    let seq_path = "$disks_dir/seq"
+    let seq_fd = std.sys.Fs.open(seq_path, .Read) catch {
+        std.sys.IoError { kind, .. } => {
+            eprint("open seq: ${kind.message()}")
+            std.sys.IoChild.abort(move fuse)
+            return 1
+        },
+    }
+    let seq_buf = std.bytes.Bytes.new()
+
+    let loops: Vec<str> = []
+    let fail_msg = ""
+    let begun: u64 = 0
+    let end_seq: u64 = 0
+    let ops: Vec<Op> = []
+
+    for d in 0..a.disks {
+        let dev = attach("$mount_dir/disk$d", ["--direct-io=on"]) catch { e => { fail_msg = e.msg; break } }
+        loops.push(dev.clone())
+        let mkfs_args: Vec<str> = if a.fs == "xfs" {
+            ["mkfs.xfs", "-q", "-K", dev.clone()]
+        } else {
+            ["mkfs.${a.fs}", "-q", "-E", "nodiscard", dev.clone()]
+        }
+        let _ = sh(mkfs_args) catch { e => { fail_msg = e.msg; break } }
+        let _ = sh(["mount", dev.clone(), dirs[d].clone()]) catch { e => { fail_msg = e.msg; break } }
+    }
+
+    if fail_msg.is_empty() {
+        let s0_res = start_s0_res(a.binary, dirs, "$folder/record.log", [], [])
+        match s0_res {
+            .Err(e) => { fail_msg = e.msg },
+            .Ok(s0) => {
+                let ready = s0.ready(30)
+                if !ready {
+                    fail_msg = "s0 does not start, see $folder/record.log"
+                    s0.stop(SIGKILL)
+                } else {
+                    let ok_b = S3.new(s0.url.clone()).create_bucket("box")
+                    if !ok_b {
+                        fail_msg = "create bucket box failed"
+                        s0.stop(SIGKILL)
+                    } else {
+                        begun = read_seq_fd(seq_fd, mut seq_buf)
+                        let over = std.sync.Shared.new_atomic<bool>(false)
+                        let state = std.sync.Shared.new_mutex(LoadState { ops: [], errors: [] })
+                        let threads: Vec<std.sys.Thread<()>> = Vec.new_linear<std.sys.Thread<()>>()
+                        for me in 0..6 {
+                            let arg = LoadArg {
+                                me,
+                                url: s0.url.clone(),
+                                seq_path: seq_path.clone(),
+                                seed: a.seed,
+                                pause: a.pause,
+                                over: over.share(),
+                                state: state.share(),
+                            }
+                            match std.sys.Thread.spawn(arg, .{ stack_bytes: .Some(2 * 1024 * 1024) }, { move x => load_worker(move x) }) {
+                                .Ok(t) => threads.push_linear(t),
+                                .Err(e) => {
+                                    let ea = e.arg
+                                    std.sync.Shared.release_atomic(move ea.over)
+                                    std.sync.Shared.release_mutex(move ea.state)
+                                    fail_msg = "could not spawn load worker"
+                                },
+                            }
+                        }
+                        sleep_s(a.seconds)
+                        std.sync.Shared.with(over) { s => s.store(true, .Release) }
+                        threads.drain_with { move t => { let _ = std.sys.Thread.join(move t) } }
+                        end_seq = read_seq_fd(seq_fd, mut seq_buf)
+                        let errs: Vec<str> = []
+                        let _ = std.sync.Shared.with_mutex(state) { mut st => {
+                            ops = std.mem.replace(mut st.ops, [])
+                            errs = std.mem.replace(mut st.errors, [])
+                        } }
+                        std.sync.Shared.release_atomic(move over)
+                        std.sync.Shared.release_mutex(move state)
+                        if !errs.is_empty() {
+                            fail_msg = "errors without any fault: ${errs[0]}"
+                            s0.stop(SIGKILL)
+                        } else {
+                            s0.stop(SIGTERM)
+                        }
+                    }
+                }
+            },
+        }
+    }
+
+    std.sys.Fs.close_quiet(move seq_fd)
+    unmount_all(loops, dirs)
+    unmount_baddisk(mount_dir, move fuse)
+
+    if !fail_msg.is_empty() {
+        eprint(fail_msg)
+        return 1
+    }
+
+    save_ops_json("$folder/ops.json", ops) catch { e => { eprint(e.msg); return 1 } }
+    let ops_tsv = "$folder/ops.tsv"
+    save_ops_tsv(ops_tsv, ops) catch { e => { eprint(e.msg); return 1 } }
+
+    let tape = Tape.load(disks_dir, 0) catch { e => { eprint(e.msg); return 1 } }
+    let mb = tape.data.len() >> 20
+    say("${ops.len()} changes, ${end_seq - begun} writes and flushes, $mb MB")
+
+    let points = pick_points(a, tape, begun, end_seq)
+    let self_bin = self_exe()
+    let jobs = if a.jobs == 0 { 1 } else { a.jobs }
+    let children: Vec<std.sys.IoChild> = Vec.new_linear<std.sys.IoChild>()
+    for j in 0..jobs {
+        let slice: Vec<CutPoint> = []
+        let k = j
+        while k < points.len() {
+            slice.push(points[k].clone())
+            k += jobs
+        }
+        let pts_file = "$folder/pts-$j.tsv"
+        let ok_pts: Result<(), CrashErr> = try { save_points_tsv(pts_file, slice)?; .Ok(()) } catch { e => .Err(e) }
+        if ok_pts is .Err(e) {
+            children.drain_with { move ch => std.sys.IoChild.abort(move ch) }
+            eprint(e.msg)
+            return 1
+        }
+        let spawned: Result<std.sys.IoChild, CrashErr> = try {
+            .Ok(spawn_logged([
+                self_bin.clone(),
+                "power-worker",
+                a.binary.clone(),
+                folder.clone(),
+                "${a.disks}",
+                "${a.size_mb}",
+                "${a.deaf}",
+                ops_tsv.clone(),
+                pts_file,
+                "$j",
+            ], "$folder/worker-$j.log", [])?)
+        } catch {
+            e => .Err(e),
+        }
+        match spawned {
+            .Ok(c) => children.push_linear(c),
+            .Err(e) => {
+                children.drain_with { move ch => std.sys.IoChild.abort(move ch) }
+                eprint(e.msg)
+                return 1
+            },
+        }
+    }
+
+    let bad: u64 = 0
+    let done: u64 = 0
+    children.drain_with { move child => {
+        let _ = try child.wait_within(3600 * NS)
+        std.sys.IoChild.abort(move child)
+    } }
+    for idx in 0..jobs {
+        let log_text = read_text("$folder/worker-$idx.log")
+        for line in log_text.lines() {
+            if line.starts_with("RESULT\t") {
+                let cols = line.split("\t")
+                done += 1
+                if cols.len() >= 5 && !cols[4].is_empty() {
+                    bad += 1
+                    say("cut ${cols[1]} ${cols[2]} ${cols[3]}: ${cols[4]}")
+                }
+            }
+        }
+    }
+    say("$done cuts on ${a.fs}, $bad bad")
+    if bad > 0 { 1 } else { 0 }
+}

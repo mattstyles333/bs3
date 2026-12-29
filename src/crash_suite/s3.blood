@@ -1,0 +1,465 @@
+namespace crash_suite
+
+pub struct S3Err { pub msg: str }
+
+pub struct S3 { pub url: str, pub host: str }
+
+pub fn S3.new(url: str) -> S3 {
+    let host = if url.starts_with("http://") { url[7..].clone() } else { url.clone() }
+    S3 { url: url.clone(), host }
+}
+
+fn pct(s: str, slashes: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let hex = "0123456789ABCDEF"
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if std.text.is_ascii_alnum(c) || c == '-' || c == '.' || c == '_' || c == '~' || (slashes && c == '/') {
+            out.push_byte(c)
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex.byte((c >> 4).to_u64()))
+            out.push_byte(hex.byte((c & 15).to_u64()))
+        }
+    }
+    out.to_str() ?? ""
+}
+
+fn query_of(args: Vec<(str, str)>) -> str {
+    let out = ""
+    for a in args {
+        if !out.is_empty() { out.push("&") }
+        out.push(pct(a.0, false))
+        out.push("=")
+        out.push(pct(a.1, false))
+    }
+    out
+}
+
+fn pair_cmp(a: (str, str), b: (str, str)) -> Ordering {
+    let c = std.text.cmp(a.0, b.0)
+    if c is .Equal { std.text.cmp(a.1, b.1) } else { c }
+}
+
+fn sorted_pairs(args: Vec<(str, str)>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for a in args {
+        let pair = (pct(a.0, false), pct(a.1, false))
+        out.push(pair)
+    }
+    out.sort_by { a, b => pair_cmp(a, b) }
+    out
+}
+
+fn squeeze(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let gap = false
+    let any = false
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == ' ' || c == '\t' {
+            gap = any
+        } else {
+            if gap {
+                out.push_byte(' ')
+                gap = false
+            }
+            any = true
+            out.push_byte(c)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+fn two(mut s: str, n: u64) {
+    if n < 10 { s.push("0") }
+    s.push_u64(n)
+}
+
+fn stamp_text(ms: u64) -> str {
+    let capped = if ms > 253_402_300_799_000 { 253_402_300_799_000 } else { ms }
+    let d = std.time.civil_from_days((capped / 86_400_000).to_i64())
+    let sec = capped / 1000 % 86_400
+    let out = ""
+    out.push_u64(d.year.to_u64())
+    two(mut out, d.month.to_u64())
+    two(mut out, d.day.to_u64())
+    out.push("T")
+    two(mut out, sec / 3600)
+    two(mut out, sec / 60 % 60)
+    two(mut out, sec % 60)
+    out.push("Z")
+    out
+}
+
+fn signed_headers(headers: Vec<(str, str)>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for h in headers {
+        if h.0 == "host" || h.0 == "content-type" || h.0 == "content-md5" || h.0.starts_with("x-amz-") {
+            out.push((h.0.clone(), squeeze(h.1)))
+        }
+    }
+    out.sort_by { a, b => pair_cmp(a, b) }
+    out
+}
+
+pub struct Reply { pub status: u32, pub headers: Vec<(str, str)>, pub body: Vec<u8> }
+
+priv fn parse_host_port(host: str) -> Result<(str, u16), S3Err> {
+    let colon = host.find(":") catch { _ => return .Err(S3Err { msg: "missing port in $host" }) }
+    let h = host[..colon].clone()
+    let p_s = host[colon + 1..].clone()
+    let p = match parse_u64(p_s, "port") {
+        .Ok(v) => v,
+        .Err(e) => return .Err(S3Err { msg: e.msg }),
+    }
+    .Ok((h, p.to_u16()))
+}
+
+priv fn find_bytes(hay: [u8], needle: [u8], from: u64) -> Option<u64> {
+    if needle.is_empty() || from + needle.len() > hay.len() { return .None }
+    let lim = hay.len() - needle.len() + 1
+    let i = from
+    while i < lim {
+        let ok = true
+        for j in 0..needle.len() {
+            if hay[i + j] != needle[j] { ok = false; break }
+        }
+        if ok { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+priv fn decode_chunked(raw: [u8]) -> Result<Vec<u8>, S3Err> {
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    let crlf: Vec<u8> = [13, 10]
+    loop {
+        let nl = match find_bytes(raw, crlf.view_of(), at) {
+            .Some(pos) => pos,
+            .None => return .Err(S3Err { msg: "truncated chunk header" }),
+        }
+        let sz: u64 = 0
+        for i in at..nl {
+            let b = raw[i]
+            if b == ';' || b == ' ' || b == '\t' { break }
+            let d: u64 = if b >= '0' && b <= '9' {
+                (b - '0').to_u64()
+            } else if b >= 'a' && b <= 'f' {
+                (b - 'a' + 10).to_u64()
+            } else if b >= 'A' && b <= 'F' {
+                (b - 'A' + 10).to_u64()
+            } else {
+                return .Err(S3Err { msg: "bad chunk size" })
+            }
+            sz = (sz << 4) + d
+        }
+        at = nl + 2
+        if sz == 0 { break }
+        if at + sz > raw.len() { return .Err(S3Err { msg: "truncated chunk body" }) }
+        for i in at..(at + sz) { out.push(raw[i]) }
+        at += sz + 2
+    }
+    .Ok(out)
+}
+
+priv fn send_all_fd(fd: std.os.Fd, data: [u8]) -> bool needs { std.sys.Net } {
+    let ok: Result<(), std.sys.IoError> = try {
+        std.sys.Net.send(fd, data)?
+        .Ok(())
+    } catch {
+        e => .Err(e),
+    }
+    ok.is_ok()
+}
+
+priv fn http_exchange(host: str, move req_bytes: Vec<u8>, method: str, timeout_ms: u64) -> Reply needs { std.sys.Net, std.sys.Clock } fails { S3Err } {
+    let (ip, port) = match parse_host_port(host) {
+        .Ok(v) => v,
+        .Err(e) => fail e,
+    }
+    let addr = std.sys.SocketAddr.parse_ip(ip, port) catch {
+        std.Malformed { .. } => fail S3Err { msg: "bad address $host" },
+    }
+    let t_sec = (timeout_ms / 1000).to_i64()
+    if t_sec < 5 { t_sec = 5 }
+    let fd = std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: t_sec, nsec: 0 })) catch {
+        std.sys.IoError { kind, .. } => fail S3Err { msg: "connect $host: ${kind.message()}" },
+    }
+    defer std.sys.Net.close_quiet(move fd)
+    if !send_all_fd(fd, req_bytes.view_of()) {
+        fail S3Err { msg: "send $host failed" }
+    }
+    let buf = std.bytes.Bytes.new()
+    let sep: Vec<u8> = [13, 10, 13, 10]
+    let hdr_end: Option<u64> = .None
+    loop {
+        if buf.len() > 90_000_000 { fail S3Err { msg: "response too large" } }
+        let n = std.sys.Net.recv_upto(fd, mut buf, 65_536) catch {
+            std.sys.IoError { kind, .. } => fail S3Err { msg: "recv $host: ${kind.message()}" },
+        }
+        if n == 0 { break }
+        if hdr_end is .None {
+            hdr_end = find_bytes(buf.view_of(), sep.view_of(), 0)
+            if hdr_end is .Some(_) { break }
+        }
+    }
+    let h_end = match hdr_end {
+        .Some(v) => v,
+        .None => fail S3Err { msg: "incomplete HTTP response headers" },
+    }
+    let hdr_text = std.text.from_utf8_lossy(buf.view_of()[..h_end])
+    let h_lines = hdr_text.lines()
+    if h_lines.is_empty() { fail S3Err { msg: "empty HTTP status line" } }
+    let st_parts = h_lines[0].trim().split(" ")
+    let status: u32 = if st_parts.len() >= 2 {
+        match parse_u64(st_parts[1], "status") {
+            .Ok(v) => v.to_u32(),
+            .Err(_) => 0,
+        }
+    } else {
+        0
+    }
+    let rh: Vec<(str, str)> = []
+    let content_len: Option<u64> = .None
+    let chunked = false
+    for i in 1..h_lines.len() {
+        let line = h_lines[i].trim()
+        if line.is_empty() { continue }
+        let col = line.find(":") catch { std.NotFound { .. } => continue }
+        let name = std.text.ascii_lower_str(line[..col].trim()).clone()
+        let val = line[col + 1..].trim().clone()
+        if name == "content-length" {
+            if parse_u64(val, "content-length") is .Ok(cl) {
+                content_len = .Some(cl)
+            }
+        } else if name == "transfer-encoding" {
+            if std.text.ascii_lower_str(val).contains("chunked") { chunked = true }
+        }
+        rh.push((name, val))
+    }
+    let body_start = h_end + 4
+    let is_head = method == "HEAD" || status == 204 || status == 304
+    if !is_head {
+        if content_len is .Some(cl) {
+            let need = body_start + cl
+            while buf.len() < need {
+                let n = std.sys.Net.recv_upto(fd, mut buf, 65_536) catch {
+                    std.sys.IoError { kind, .. } => fail S3Err { msg: "recv body $host: ${kind.message()}" },
+                }
+                if n == 0 { break }
+            }
+        } else {
+            loop {
+                if buf.len() > 90_000_000 { fail S3Err { msg: "response too large" } }
+                let n = std.sys.Net.recv_upto(fd, mut buf, 65_536) catch {
+                    std.sys.IoError { kind, .. } => fail S3Err { msg: "recv body $host: ${kind.message()}" },
+                }
+                if n == 0 { break }
+            }
+        }
+    }
+    let raw_body: Vec<u8> = if is_head || body_start >= buf.len() {
+        []
+    } else if content_len is .Some(cl) {
+        let stop = if body_start + cl < buf.len() { body_start + cl } else { buf.len() }
+        buf.view_of()[body_start..stop].to_vec()
+    } else {
+        buf.view_of()[body_start..].to_vec()
+    }
+    let final_body = if chunked && !is_head {
+        match decode_chunked(raw_body.view_of()) {
+            .Ok(d) => d,
+            .Err(e) => fail e,
+        }
+    } else {
+        raw_body
+    }
+    Reply { status, headers: rh, body: final_body }
+}
+
+fn S3.call(c: S3, method: str, path: str, args: Vec<(str, str)>, extra: Vec<(str, str)>, move body: Vec<u8>, timeout_ms: u64) -> Reply needs { std.sys.Net, std.sys.Clock } fails { S3Err } {
+    let stamp = stamp_text(wall_ms())
+    let day = stamp[..8].clone()
+    let headers: Vec<(str, str)> = [("host", c.host.clone())]
+    headers.push(("x-amz-date", stamp.clone()))
+    headers.push(("x-amz-content-sha256", "UNSIGNED-PAYLOAD"))
+    for h in extra { headers.push((h.0.clone(), h.1.clone())) }
+    let signed = signed_headers(headers.clone())
+    let names = std.bytes.Bytes.new()
+    for i in 0..signed.len() {
+        if i > 0 { names.push_byte(';') }
+        names.push_str(signed[i].0)
+    }
+    let names_text = names.to_str() ?? ""
+    let canon = std.bytes.Bytes.new()
+    canon.push_str(method)
+    canon.push_byte('\n')
+    canon.push_str(path)
+    canon.push_byte('\n')
+    let sorted = sorted_pairs(args.clone())
+    for i in 0..sorted.len() {
+        if i > 0 { canon.push_byte('&') }
+        canon.push_str(sorted[i].0)
+        canon.push_byte('=')
+        canon.push_str(sorted[i].1)
+    }
+    canon.push_byte('\n')
+    for h in signed {
+        canon.push_str(h.0)
+        canon.push_byte(':')
+        canon.push_str(h.1)
+        canon.push_byte('\n')
+    }
+    canon.push_byte('\n')
+    canon.push_str(names_text)
+    canon.push_byte('\n')
+    canon.push_str("UNSIGNED-PAYLOAD")
+    let scope = "$day/us-east-1/s3/aws4_request"
+    let text = std.bytes.Bytes.new()
+    text.push_str("AWS4-HMAC-SHA256\n")
+    text.push_str(stamp)
+    text.push_byte('\n')
+    text.push_str(scope)
+    text.push_byte('\n')
+    text.push_str(std.enc.hex_str(std.crypto.sha256(canon.view_of())))
+    let k = std.crypto.hmac_sha256(std.bytes.of_str("AWS4$ROOT_SECRET"), day)
+    let k = std.crypto.hmac_sha256(k, "us-east-1")
+    let k = std.crypto.hmac_sha256(k, "s3")
+    let k = std.crypto.hmac_sha256(k, "aws4_request")
+    let sig = std.enc.hex_str(std.crypto.hmac_sha256(k, text.view_of()))
+    let authz = "AWS4-HMAC-SHA256 Credential=$ROOT_ACCESS/$scope,SignedHeaders=$names_text,Signature=$sig"
+    let q = query_of(args)
+    let target = "$path${if q.is_empty() { "" } else { "?" }}$q"
+    let req = std.bytes.Bytes.with_capacity(256 + body.len())
+    req.push_str("$method $target HTTP/1.1\r\n")
+    for h in headers {
+        req.push_str("${h.0}: ${h.1}\r\n")
+    }
+    req.push_str("authorization: $authz\r\n")
+    req.push_str("content-length: ${body.len()}\r\n")
+    req.push_str("connection: close\r\n\r\n")
+    if !body.is_empty() { req.push_bytes(body.view_of()) }
+    http_exchange(c.host, std.bytes.Bytes.into_vec(move req), method, timeout_ms)?
+}
+
+fn header(r: Reply, name: str) -> str {
+    for h in r.headers { if h.0 == name { return h.1.clone() } }
+    ""
+}
+
+fn find_sub(s: str, needle: str, from: u64) -> u64 {
+    if from >= s.len() { return s.len() }
+    s.find_from(needle, from) catch { std.NotFound { .. } => s.len() }
+}
+
+fn between(s: str, open: str, close: str) -> str {
+    let a = find_sub(s, open, 0)
+    if a >= s.len() { return "" }
+    let start = a + open.len()
+    let b = find_sub(s, close, start)
+    if b >= s.len() { return "" }
+    s[start..b].clone()
+}
+
+pub fn S3.create_bucket(c: S3, bucket: str) -> bool needs { std.sys.Net, std.sys.Clock } {
+    let r = c.call("PUT", "/${pct(bucket, false)}", [], [], [], 30_000) catch { S3Err { .. } => return false }
+    r.status >= 200 && r.status < 300
+}
+
+pub fn S3.list_buckets(c: S3) -> bool needs { std.sys.Net, std.sys.Clock } {
+    let r = c.call("GET", "/", [], [], [], 30_000) catch { S3Err { .. } => return false }
+    r.status == 200
+}
+
+pub fn S3.put(c: S3, bucket: str, key: str, move body: Vec<u8>) -> Result<(), S3Err> needs { std.sys.Net, std.sys.Clock } {
+    let r = try { c.call("PUT", "/${pct(bucket, false)}/${pct(key, true)}", [], [], move body, 120_000)? } catch { e => return .Err(e) }
+    if r.status >= 200 && r.status < 300 { return .Ok(()) }
+    .Err(S3Err { msg: "PUT $key: status ${r.status} ${std.text.from_utf8_lossy(r.body.view_of())}" })
+}
+
+pub fn S3.delete(c: S3, bucket: str, key: str) -> Result<(), S3Err> needs { std.sys.Net, std.sys.Clock } {
+    let r = try { c.call("DELETE", "/${pct(bucket, false)}/${pct(key, true)}", [], [], [], 60_000)? } catch { e => return .Err(e) }
+    if r.status == 204 || r.status == 200 || r.status == 404 { return .Ok(()) }
+    .Err(S3Err { msg: "DELETE $key: status ${r.status}" })
+}
+
+pub enum Got { Found { data: Vec<u8> }, Missing, Failed { why: str } }
+
+pub fn S3.get(c: S3, bucket: str, key: str) -> Got needs { std.sys.Net, std.sys.Clock } {
+    let r = try { c.call("GET", "/${pct(bucket, false)}/${pct(key, true)}", [], [], [], 60_000)? } catch { e => return .Failed { why: e.msg.clone() } }
+    if r.status == 200 { return .Found { data: r.body } }
+    if r.status == 404 { return .Missing }
+    .Failed { why: "status ${r.status} ${std.text.from_utf8_lossy(r.body.view_of())}" }
+}
+
+pub fn S3.get_range(c: S3, bucket: str, key: str, at: u64, end: u64) -> Result<Vec<u8>, S3Err> needs { std.sys.Net, std.sys.Clock } {
+    let range = "bytes=$at-${end - 1}"
+    let extra: Vec<(str, str)> = [("range", range.clone())]
+    let r = try { c.call("GET", "/${pct(bucket, false)}/${pct(key, true)}", [], extra, [], 120_000)? } catch { e => return .Err(e) }
+    if r.status == 200 || r.status == 206 { return .Ok(r.body) }
+    .Err(S3Err { msg: "GET $key $range: status ${r.status} ${std.text.from_utf8_lossy(r.body.view_of())}" })
+}
+
+pub fn S3.list_keys(c: S3, bucket: str) -> Result<Vec<str>, S3Err> needs { std.sys.Net, std.sys.Clock } {
+    let keys: Vec<str> = []
+    let token = ""
+    loop {
+        let args: Vec<(str, str)> = [("list-type", "2"), ("max-keys", "1000")]
+        if !token.is_empty() { args.push(("continuation-token", token.clone())) }
+        let r = try { c.call("GET", "/${pct(bucket, false)}", args, [], [], 60_000)? } catch { e => return .Err(e) }
+        if r.status != 200 { return .Err(S3Err { msg: "list $bucket: status ${r.status}" }) }
+        let text = std.text.from_utf8_lossy(r.body.view_of())
+        let at: u64 = 0
+        loop {
+            let a = find_sub(text, "<Key>", at)
+            if a >= text.len() { break }
+            let start = a + 5
+            let b = find_sub(text, "</Key>", start)
+            if b >= text.len() { break }
+            keys.push(text[start..b].clone())
+            at = b + 6
+        }
+        let trunc = between(text, "<IsTruncated>", "</IsTruncated>") == "true"
+        let next = between(text, "<NextContinuationToken>", "</NextContinuationToken>")
+        if !trunc || next.is_empty() { break }
+        token = next
+    }
+    .Ok(move keys)
+}
+
+pub fn S3.create_multipart(c: S3, bucket: str, key: str) -> Result<str, S3Err> needs { std.sys.Net, std.sys.Clock } {
+    let args: Vec<(str, str)> = [("uploads", "")]
+    let r = try { c.call("POST", "/${pct(bucket, false)}/${pct(key, true)}", args, [], [], 60_000)? } catch { e => return .Err(e) }
+    if r.status != 200 { return .Err(S3Err { msg: "create multipart $key: status ${r.status}" }) }
+    let id = between(std.text.from_utf8_lossy(r.body.view_of()), "<UploadId>", "</UploadId>")
+    if id.is_empty() { return .Err(S3Err { msg: "create multipart $key: no upload id" }) }
+    .Ok(id)
+}
+
+pub fn S3.upload_part(c: S3, bucket: str, key: str, id: str, number: u64, move body: Vec<u8>) -> Result<str, S3Err> needs { std.sys.Net, std.sys.Clock } {
+    let args: Vec<(str, str)> = [("partNumber", "$number"), ("uploadId", id.clone())]
+    let r = try { c.call("PUT", "/${pct(bucket, false)}/${pct(key, true)}", args, [], move body, 120_000)? } catch { e => return .Err(e) }
+    if r.status < 200 || r.status >= 300 { return .Err(S3Err { msg: "upload part $key/$number: status ${r.status}" }) }
+    let etag = header(r, "etag")
+    if etag.is_empty() { return .Err(S3Err { msg: "upload part $key/$number: no etag" }) }
+    .Ok(etag)
+}
+
+pub fn S3.complete_multipart(c: S3, bucket: str, key: str, id: str, parts: Vec<str>) -> Result<(), S3Err> needs { std.sys.Net, std.sys.Clock } {
+    let x = std.bytes.Bytes.new()
+    x.push_str("<CompleteMultipartUpload>")
+    for i in 0..parts.len() {
+        x.push_str("<Part><PartNumber>")
+        x.push_u64(i + 1)
+        x.push_str("</PartNumber><ETag>")
+        x.push_str(parts[i])
+        x.push_str("</ETag></Part>")
+    }
+    x.push_str("</CompleteMultipartUpload>")
+    let args: Vec<(str, str)> = [("uploadId", id.clone())]
+    let r = try { c.call("POST", "/${pct(bucket, false)}/${pct(key, true)}", args, [], std.bytes.Bytes.into_vec(move x), 120_000)? } catch { e => return .Err(e) }
+    if r.status < 200 || r.status >= 300 { return .Err(S3Err { msg: "complete multipart $key: status ${r.status} ${std.text.from_utf8_lossy(r.body.view_of())}" }) }
+    .Ok(())
+}
