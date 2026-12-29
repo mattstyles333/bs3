@@ -6,7 +6,7 @@ const WINDOW: u64 = 4_194_304
 /// Random reads fetch only the small blocks they touch.
 const SMALL: u64 = 65_536
 /// The windows fetched ahead of one file.
-const PREFETCH: u64 = 3
+const PREFETCH: u64 = 4
 
 /// One cached piece of one version of a file: window or small block number `index`. `gen` is the
 /// `Node.gen` it was read for.
