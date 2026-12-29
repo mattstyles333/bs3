@@ -1,0 +1,304 @@
+namespace bench
+
+pub struct LoadCfg {
+    addr: str
+    bucket: str
+    put: bool
+    size: u64
+    prefix: str
+    start: u64
+    keys: u64
+    checktag: u64
+    seed: u64
+    access: str
+    secret: str
+    region_name: str
+    tolerate: bool
+    ordered: bool
+    want_acks: bool
+}
+
+priv fn round_dp(x: f64, d: u8) -> f64 { parse_f64_or(f64_text(x, d), x) }
+
+priv fn key_name(prefix: str, n: u64) -> str {
+    let p = prefix.clone()
+    let out: str = ""
+    let first = std.text.find(p, "%d") catch { std.NotFound { .. } => p.len() }
+    if first < p.len() {
+        out.push(p[..first])
+        out.push_u64(n % 64)
+        out.push(p[first + 2..])
+        let second = std.text.find(out, "%d") catch { std.NotFound { .. } => out.len() }
+        if second < out.len() {
+            let mid: str = ""
+            mid.push(out[..second])
+            mid.push_u64(n / 64 % 64)
+            mid.push(out[second + 2..])
+            out = mid.clone()
+        }
+    } else {
+        out = p.clone()
+    }
+    out.push("obj-")
+    out.push(pad_u64(n, 10))
+    out
+}
+
+priv fn note_once(flag: std.sync.Atomic<u64>, msg: str) needs { std.sys.Stdio } {
+    if flag.swap(1, .SeqCst) == 0 { err_line(msg) }
+}
+
+@overflow(wrap)
+priv fn worker_seed(seed: u64, w: u64) -> u64 { seed + w * 0x9e37_79b9_7f4a_7c15 }
+
+priv fn loadgen_worker(w: u64, cfg: LoadCfg, order: [u64], next: std.sync.Atomic<u64>, phase: std.sync.Atomic<u64>, errs: std.sync.Atomic<u64>, not_ok: std.sync.Atomic<u64>, bad: std.sync.Atomic<u64>, noted: std.sync.Atomic<u64>, lat: std.sync.Mutex<Vec<u64>>, acks: std.sync.Mutex<Vec<u64>>) needs { std.sys.Stdio, std.sys.Net, std.sys.Clock } {
+    let cl = Client.new(S3Auth { host: cfg.addr.clone(), access: cfg.access.clone(), secret: cfg.secret.clone(), aws_region: cfg.region_name.clone() }) catch {
+        Prob { why } => {
+            let _ = errs.fetch_add(1, .SeqCst)
+            note_once(noted, "request failed: $why")
+            return
+        }
+    }
+    let r = Rng.seeded(worker_seed(cfg.seed, w))
+    let mine: Vec<u64> = []
+    let my_acks: Vec<u64> = []
+    loop {
+        if phase.load(.SeqCst) >= 2 { break }
+        let n: u64 = 0
+        if cfg.ordered {
+            let j = next.fetch_add(1, .SeqCst)
+            if j >= order.len() { break }
+            n = order[j]
+        } else if cfg.put {
+            let j = next.fetch_add(1, .SeqCst)
+            if cfg.keys > 0 && j >= cfg.keys { break }
+            n = cfg.start + j
+        } else {
+            n = if cfg.keys == 0 { cfg.start } else { cfg.start + r.below(cfg.keys) }
+        }
+        let want = loadgen_body(n, cfg.size)
+        let path = "/${cfg.bucket}/${key_name(cfg.prefix, n)}"
+        let t0 = now_ns()
+        let before = phase.load(.SeqCst)
+        let res = if cfg.put {
+            client_do(mut cl, "PUT", path, "", want, true)
+        } else {
+            let none: Vec<u8> = []
+            client_do(mut cl, "GET", path, "", none, false)
+        }
+        let d_us = now_ns() - t0
+        let pair = match res {
+            .Ok(p) => p,
+            .Err(e) => {
+                if !cfg.tolerate {
+                    let _ = errs.fetch_add(1, .SeqCst)
+                    note_once(noted, "request failed: ${e.why}")
+                }
+                break
+            }
+        }
+        let resp = pair.0
+        let got = pair.1
+        if resp.status != 200 {
+            let _ = not_ok.fetch_add(1, .SeqCst)
+            note_once(noted, "status ${resp.status} $path ${std.text.from_utf8_lossy(got)}")
+            continue
+        }
+        if cfg.put {
+            if cfg.want_acks { my_acks.push(n) }
+            if cfg.checktag > 0 && n % cfg.checktag == 0 {
+                if md5_hex(want) != resp.etag {
+                    let _ = bad.fetch_add(1, .SeqCst)
+                    note_once(noted, "wrong ETag ${resp.etag} for $path")
+                }
+            }
+        } else if got.view_of() != want.view_of() {
+            let _ = bad.fetch_add(1, .SeqCst)
+            note_once(noted, "wrong body for $path")
+        }
+        if before == 1 && phase.load(.SeqCst) == 1 { mine.push(d_us / 1000) }
+    }
+    lat.with { mut v => v.append_move(std.mem.take(mut mine)) }
+    if cfg.want_acks {
+        acks.with { mut v => v.append_move(std.mem.take(mut my_acks)) }
+    }
+    Client.close(move cl)
+}
+
+@derive(Copy)
+pub struct UsageSnap { cpu: f64, client: f64, reads: u64, writes: u64, sector: u64, flushes: u64 }
+
+priv fn usage_snapshot(pids: str, disk: str) -> UsageSnap needs { std.sys.Fs } {
+    let cpu: f64 = 0.0
+    for p in pids.split(",") {
+        if !p.is_empty() { cpu += proc_cpu_seconds(p.trim()) }
+    }
+    let d = disk_counters(disk)
+    UsageSnap { cpu, client: proc_cpu_seconds("self"), reads: d.reads, writes: d.writes, sector: d.sector, flushes: d.flushes }
+}
+
+pub fn loadgen_main(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    if has_help(args) {
+        out("usage: bench loadgen [flags]")
+        out("  -addr 127.0.0.1:9000   server host:port")
+        out("  -bucket bench          bucket")
+        out("  -op put                mkbucket | put | get | badsig")
+        out("  -conns 16              connections")
+        out("  -warm 2s               warm-up, not counted")
+        out("  -dur 10s               measured time")
+        out("  -size 4096             object size in bytes")
+        out("  -prefix ''             key prefix; %d parts are filled from the key number")
+        out("  -start 0               first key number")
+        out("  -keys 0                put: stop after this many keys (0 = until time is up). get: size of the key space")
+        out("  -once                  get: read each key once in random order, then stop (for cold reads)")
+        out("  -keylist ''            get: read exactly the key numbers in this file, once each")
+        out("  -ack ''                put: write every confirmed key number to this file")
+        out("  -checktag 64           put: check the ETag against MD5 on one request in this many (0 = never)")
+        out("  -seed 1                random seed")
+        out("  -access spikeaccess    access key")
+        out("  -secret spikesecret123 secret key")
+        out("  -region us-east-1      region")
+        out("  -pids ''               comma-separated server process ids, for CPU use")
+        out("  -disk vda              block device, for write counts")
+        out("  -label ''              label copied to the output")
+        out("  -tolerate              a lost connection ends that connection quietly (for kill tests)")
+        return 0
+    }
+    let f = parse_flags(args, ["once", "tolerate"])
+    let addr = f.str("addr", "127.0.0.1:9000")
+    let bucket = f.str("bucket", "bench")
+    let op = f.str("op", "put")
+    let conns = f.u64("conns", 16)
+    let warm_ns = parse_duration_ns(f.str("warm", "2s"))
+    let dur_ns = parse_duration_ns(f.str("dur", "10s"))
+    let size = f.u64("size", 4096)
+    let prefix = f.str("prefix", "")
+    let start = f.u64("start", 0)
+    let keys = f.u64("keys", 0)
+    let once = f.bool("once", false)
+    let key_list_file = f.str("keylist", "")
+    let ack_file = f.str("ack", "")
+    let checktag = f.u64("checktag", 64)
+    let seed = f.u64("seed", 1)
+    let access = f.str("access", "spikeaccess")
+    let secret = f.str("secret", "spikesecret123")
+    let region_name = f.str("region", "us-east-1")
+    let pids = f.str("pids", "")
+    let disk = f.str("disk", "vda")
+    let label = f.str("label", "")
+    let tolerate = f.bool("tolerate", false)
+
+    if op == "mkbucket" || op == "badsig" {
+        let cl = Client.new(S3Auth { host: addr.clone(), access: access.clone(), secret: secret.clone(), aws_region: region_name.clone() }) catch {
+            Prob { why } => {
+                out("$op 0 $why ")
+                return 0
+            }
+        }
+        let c2 = cl
+        c2.bad_sig = op == "badsig"
+        let path = if op == "badsig" { "/$bucket/badsig" } else { "/$bucket" }
+        let payload: Vec<u8> = if op == "badsig" { std.bytes.of_str("x") } else { [] }
+        let res = client_do(mut c2, "PUT", path, "", payload, true)
+        match res {
+            .Ok(pair) => out("$op ${pair.0.status}  ${std.text.from_utf8_lossy(pair.1)}"),
+            .Err(e) => out("$op 0 ${e.why} "),
+        }
+        Client.close(move c2)
+        return 0
+    }
+
+    let order: Vec<u64> = []
+    if !key_list_file.is_empty() {
+        let text = read_text_or(key_list_file, "")
+        for tok in text.split_whitespace() {
+            order.push(parse_u64_or(tok, 0))
+        }
+    } else if once {
+        let perm = perm_of(mut Rng.seeded(seed), keys)
+        for n in perm { order.push(start + n) }
+    }
+
+    let cfg = LoadCfg {
+        addr: addr.clone(), bucket: bucket.clone(), put: op == "put", size, prefix: prefix.clone(),
+        start, keys, checktag, seed, access: access.clone(), secret: secret.clone(),
+        region_name: region_name.clone(), tolerate, ordered: !order.is_empty(), want_acks: !ack_file.is_empty(),
+    }
+    let next = std.sync.Atomic.new(0u64)
+    let phase = std.sync.Atomic.new(0u64)
+    let errs = std.sync.Atomic.new(0u64)
+    let not_ok = std.sync.Atomic.new(0u64)
+    let bad = std.sync.Atomic.new(0u64)
+    let noted = std.sync.Atomic.new(0u64)
+    let lat = std.sync.Mutex.new<Vec<u64>>([])
+    let acks = std.sync.Mutex.new<Vec<u64>>([])
+    let elapsed_s: f64 = 0.0
+    scope {
+        let workers = fork {
+            std.tasks.parallel_for(conns) { w =>
+                loadgen_worker(w, cfg, order.view_of(), next, phase, errs, not_ok, bad, noted, lat, acks)
+            }
+            let done_all: Vec<u64> = []
+            done_all
+        }
+        let warm_end = now_ns() + warm_ns
+        while now_ns() < warm_end && !workers.is_finished() { sleep_ms(5) }
+        let u0 = usage_snapshot(pids, disk)
+        let t0 = now_ns()
+        phase.store(1, .SeqCst)
+        while now_ns() < t0 + dur_ns && !workers.is_finished() { sleep_ms(5) }
+        phase.store(2, .SeqCst)
+        elapsed_s = (now_ns() - t0).to_f64() / 1e9
+        let _joined = std.tasks.Task.join_ok(move workers)
+        let u1 = usage_snapshot(pids, disk)
+        let el = if elapsed_s <= 0.0 { 0.001 } else { elapsed_s }
+        let all_lat = lat.with { mut v => std.mem.take(mut v) }
+        all_lat.sort()
+        let n_ops = all_lat.len()
+        let n = if n_ops == 0 { 1.0 } else { n_ops.to_f64() }
+        let j = Json.new()
+        j.open()
+        j.str("label", label)
+        j.str("op", op)
+        j.u64("conns", conns)
+        j.u64("size", size)
+        j.f64("seconds", round_dp(elapsed_s, 2), 2)
+        j.u64("ops", n_ops)
+        j.f64("ops_per_s", round_dp(n_ops.to_f64() / el, 0), 0)
+        j.f64("p50_ms", quantile_ms_sorted(all_lat, 0.5), 3)
+        j.f64("p99_ms", quantile_ms_sorted(all_lat, 0.99), 3)
+        j.f64("p999_ms", quantile_ms_sorted(all_lat, 0.999), 3)
+        j.f64("max_ms", quantile_ms_sorted(all_lat, 1.0), 3)
+        j.f64("server_cores", round_dp((u1.cpu - u0.cpu) / el, 2), 2)
+        j.f64("server_cpu_us_per_op", round_dp((u1.cpu - u0.cpu) * 1e6 / n, 1), 1)
+        j.f64("client_cores", round_dp((u1.client - u0.client) / el, 2), 2)
+        j.u64("client_procs", cpu_count())
+        j.f64("disk_reads_per_op", round_dp((u1.reads.to_f64() - u0.reads.to_f64()) / n, 3), 3)
+        j.f64("disk_writes_per_op", round_dp((u1.writes.to_f64() - u0.writes.to_f64()) / n, 3), 3)
+        j.f64("disk_bytes_per_op", round_dp((u1.sector.to_f64() - u0.sector.to_f64()) * 512.0 / n, 0), 0)
+        j.f64("disk_flushes_per_s", round_dp((u1.flushes.to_f64() - u0.flushes.to_f64()) / el, 0), 0)
+        j.u64("errors", errs.load(.SeqCst))
+        j.u64("not_200", not_ok.load(.SeqCst))
+        j.u64("wrong_data", bad.load(.SeqCst))
+        j.u64("issued", next.load(.SeqCst))
+        j.close()
+        out(j.take())
+    }
+    if !ack_file.is_empty() {
+        let all_acks = acks.with { mut v => std.mem.take(mut v) }
+        let text: str = ""
+        for n in all_acks { text.push("$n\n") }
+        let w = try { std.sys.Fs.write(ack_file, std.bytes.of_str(text))?; true } catch { std.sys.IoError { .. } => false }
+        let _ = w
+    }
+    let failed = errs.load(.SeqCst) + not_ok.load(.SeqCst) + bad.load(.SeqCst)
+    let _ = std.sync.Atomic.into_inner(move next)
+    let _ = std.sync.Atomic.into_inner(move phase)
+    let _ = std.sync.Atomic.into_inner(move errs)
+    let _ = std.sync.Atomic.into_inner(move not_ok)
+    let _ = std.sync.Atomic.into_inner(move bad)
+    let _ = std.sync.Atomic.into_inner(move noted)
+    let _ = std.sync.Mutex.into_inner(move lat)
+    let _ = std.sync.Mutex.into_inner(move acks)
+    if failed > 0 { 2 } else { 0 }
+}

@@ -1,0 +1,238 @@
+namespace bench
+
+pub struct SlowCfg {
+    addr: str
+    bucket: str
+    access: str
+    secret: str
+    rate: u64
+    reads_per_sec: u64
+    pid_text: str
+}
+
+priv fn slow_quantile_ms(sorted_us: [u64], q: f64) -> f64 {
+    if sorted_us.is_empty() { return 0.0 }
+    let idx = (q * sorted_us.len().to_f64()).to_u64()
+    let at = if idx >= sorted_us.len() { sorted_us.len() - 1 } else { idx }
+    sorted_us[at].to_f64() / 1000.0
+}
+
+priv fn slow_read_phase(cfg: SlowCfg, small: [u8], begin_ns: u64, stop_at_ns: u64, done: std.sync.Atomic<u64>, failures: std.sync.Atomic<u64>, noted: std.sync.Atomic<u64>, peak: std.sync.Atomic<u64>) -> Vec<u64> needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Clock } {
+    let lags: Vec<u64> = []
+    let cl = Client.new(S3Auth { host: cfg.addr.clone(), access: cfg.access.clone(), secret: cfg.secret.clone(), aws_region: "us-east-1" }) catch {
+        Prob { why } => {
+            let _ = failures.fetch_add(1, .SeqCst)
+            note_once(noted, why)
+            return lags
+        }
+    }
+    let c = cl
+    let n: u64 = 0
+    loop {
+        if done.load(.SeqCst) == 1 { break }
+        if stop_at_ns != std.u64.MAX && now_ns() >= stop_at_ns { break }
+        if cfg.pid_text != "0" {
+            let mb = proc_rss_mb(cfg.pid_text)
+            let micro = (mb * 1000.0).to_u64()
+            let cur = peak.load(.SeqCst)
+            if micro > cur { peak.store(micro, .SeqCst) }
+        }
+        let due = begin_ns + n * 1_000_000_000 / cfg.reads_per_sec
+        while now_ns() < due {
+            if done.load(.SeqCst) == 1 { break }
+            sleep_ms(1)
+        }
+        if done.load(.SeqCst) == 1 { break }
+        let path = "/${cfg.bucket}/small"
+        let none: Vec<u8> = []
+        let res = client_do(mut c, "GET", path, "", none, false)
+        let pair = match res {
+            .Ok(p) => p,
+            .Err(e) => {
+                let _ = failures.fetch_add(1, .SeqCst)
+                note_once(noted, e.why)
+                break
+            }
+        }
+        if pair.0.status != 200 {
+            let _ = failures.fetch_add(1, .SeqCst)
+            note_once(noted, "status ${pair.0.status} $path")
+            break
+        }
+        if pair.1.view_of() != small {
+            let _ = failures.fetch_add(1, .SeqCst)
+            note_once(noted, "wrong body")
+            break
+        }
+        let lag = now_ns() - std.num.min(now_ns(), due)
+        lags.push(lag / 1000)
+        n += 1
+    }
+    Client.close(move c)
+    lags
+}
+
+priv fn slow_upload(i: u64, conns: u64, cfg: SlowCfg, body: [u8], tag: str, failures: std.sync.Atomic<u64>, noted: std.sync.Atomic<u64>) needs { std.sys.Stdio, std.sys.Net, std.sys.Clock } {
+    if conns > 0 { sleep_ms(2000 * i / conns) }
+    let cl = Client.new(S3Auth { host: cfg.addr.clone(), access: cfg.access.clone(), secret: cfg.secret.clone(), aws_region: "us-east-1" }) catch {
+        Prob { why } => {
+            let _ = failures.fetch_add(1, .SeqCst)
+            note_once(noted, why)
+            return
+        }
+    }
+    let c = cl
+    let path = "/${cfg.bucket}/slow-$i"
+    let head = client_send_head(mut c, Req { method: "PUT", path: path.clone(), query: "", hash: "UNSIGNED-PAYLOAD" }, .Some(body.len()), .None) catch {
+        Prob { why } => {
+            let _ = failures.fetch_add(1, .SeqCst)
+            note_once(noted, why)
+            Client.close(move c)
+            return
+        }
+    }
+    let _ = head
+    let begin = now_ns()
+    let chunk_n = std.num.max(1, cfg.rate / 10)
+    let sent: u64 = 0
+    let failed = false
+    while sent < body.len() && !failed {
+        let n = std.num.min(chunk_n, body.len() - sent)
+        let r = try { client_send(mut c, body[sent..sent + n])?; true } catch { Prob { .. } => false }
+        if !r { failed = true; break }
+        sent += n
+        let due = begin + sent * 1_000_000_000 / cfg.rate
+        while now_ns() < due { sleep_ms(1) }
+    }
+    if failed {
+        let _ = failures.fetch_add(1, .SeqCst)
+        note_once(noted, "upload $path failed")
+        Client.close(move c)
+        return
+    }
+    let resp = client_finish(mut c) catch {
+        Prob { why } => {
+            let _ = failures.fetch_add(1, .SeqCst)
+            note_once(noted, why)
+            Client.close(move c)
+            return
+        }
+    }
+    let body_resp = client_read_body(mut c, resp) catch { Prob { .. } => [] }
+    let _ = body_resp
+    if resp.status != 200 || resp.etag != tag {
+        let _ = failures.fetch_add(1, .SeqCst)
+        note_once(noted, "wrong ETag ${resp.etag} for $path (status ${resp.status})")
+    }
+    Client.close(move c)
+}
+
+pub fn slow_main(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    if has_help(args) {
+        out("usage: bench slow [flags]")
+        out("  -addr 127.0.0.1:9000   server host:port")
+        out("  -bucket bench          bucket, which must exist")
+        out("  -access ''             access key (default from AWS_ACCESS_KEY_ID env)")
+        out("  -secret ''             secret key (default from AWS_SECRET_ACCESS_KEY env)")
+        out("  -conns 2000            slow uploads at once")
+        out("  -rate 65536            bytes a second for each upload")
+        out("  -size 1310720          bytes in each upload")
+        out("  -reads 500             4 KB reads a second, sent on a fixed schedule")
+        out("  -pid 0                 server process, for its memory")
+        out("  -label ''              copied to the output")
+        return 0
+    }
+    let f = parse_flags(args, ["help"])
+    let env_access = std.sys.Env.var("AWS_ACCESS_KEY_ID") ?? ""
+    let env_secret = std.sys.Env.var("AWS_SECRET_ACCESS_KEY") ?? ""
+    let addr = f.str("addr", "127.0.0.1:9000")
+    let bucket = f.str("bucket", "bench")
+    let access = f.str("access", env_access)
+    let secret = f.str("secret", env_secret)
+    let conns = f.u64("conns", 2000)
+    let rate = f.u64("rate", 65536)
+    let size = f.u64("size", 1310720)
+    let reads = f.u64("reads", 500)
+    let pid = f.u64("pid", 0)
+    let label = f.str("label", "")
+    let cfg = SlowCfg { addr: addr.clone(), bucket: bucket.clone(), access: access.clone(), secret: secret.clone(), rate, reads_per_sec: if reads == 0 { 1 } else { reads }, pid_text: "$pid" }
+
+    let body = loadgen_body(7, size)
+    let tag = md5_hex(body)
+    let small_len = std.num.min(4096, body.len())
+    let small = body[..small_len].to_vec()
+
+    let seed_cl = Client.new(S3Auth { host: addr.clone(), access: access.clone(), secret: secret.clone(), aws_region: "us-east-1" }) catch {
+        Prob { why } => {
+            err_line("slow: $why")
+            return 1
+        }
+    }
+    let sc = seed_cl
+    let seeded = client_do(mut sc, "PUT", "/$bucket/small", "", small.clone(), false)
+    match seeded {
+        .Ok(pair) => {
+            if pair.0.status != 200 {
+                err_line("slow: seeding small failed with status ${pair.0.status}")
+                Client.close(move sc)
+                return 1
+            }
+        }
+        .Err(e) => {
+            err_line("slow: ${e.why}")
+            Client.close(move sc)
+            return 1
+        }
+    }
+    Client.close(move sc)
+
+    let failures = std.sync.Atomic.new(0u64)
+    let noted = std.sync.Atomic.new(0u64)
+    let done = std.sync.Atomic.new(0u64)
+    let peak = std.sync.Atomic.new(0u64)
+
+    let alone_begin = now_ns()
+    let alone = slow_read_phase(cfg, small, alone_begin, alone_begin + 5_000_000_000, done, failures, noted, peak)
+    let uploads_failed = std.sync.Atomic.new(0u64)
+    let rss_before = proc_rss_mb(cfg.pid_text)
+    peak.store((rss_before * 1000.0).to_u64(), .SeqCst)
+    let during: Vec<u64> = []
+    scope {
+        let up = fork {
+            std.tasks.parallel_for(conns) { i =>
+                slow_upload(i, conns, cfg, body, tag.clone(), uploads_failed, noted)
+            }
+            done.store(1, .SeqCst)
+            let marker: Vec<u64> = []
+            marker
+        }
+        let d = slow_read_phase(cfg, small, now_ns(), std.u64.MAX, done, failures, noted, peak)
+        let _joined = std.tasks.Task.join_ok(move up)
+        during = d.clone()
+    }
+    sleep_ms(300)
+    let alone_sorted = alone
+    alone_sorted.sort()
+    let during_sorted = during
+    during_sorted.sort()
+    let j = Json.new()
+    j.open()
+    j.f64("alone_p50_ms", slow_quantile_ms(alone_sorted, 0.5), 6)
+    j.f64("alone_p99_ms", slow_quantile_ms(alone_sorted, 0.99), 6)
+    j.str("label", label)
+    j.f64("p50_ms", slow_quantile_ms(during_sorted, 0.5), 6)
+    j.f64("p99_ms", slow_quantile_ms(during_sorted, 0.99), 6)
+    j.u64("reads_failed", failures.load(.SeqCst))
+    j.f64("rss_before_mb", rss_before, 6)
+    j.f64("rss_peak_mb", peak.load(.SeqCst).to_f64() / 1000.0, 6)
+    j.u64("uploads", conns)
+    j.u64("uploads_failed", uploads_failed.load(.SeqCst))
+    j.close()
+    out(j.take())
+    let _ = std.sync.Atomic.into_inner(move failures)
+    let _ = std.sync.Atomic.into_inner(move noted)
+    let _ = std.sync.Atomic.into_inner(move done)
+    let _ = std.sync.Atomic.into_inner(move peak)
+    let _ = std.sync.Atomic.into_inner(move uploads_failed)
+    0
+}

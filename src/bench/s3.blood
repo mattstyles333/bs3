@@ -1,0 +1,397 @@
+namespace bench
+
+pub const SHA256_EMPTY: str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+
+/// Failure text shared by the S3 clients and the upload reference server.
+pub struct Prob { pub why: str }
+
+pub struct S3Auth {
+    pub host: str
+    pub access: str
+    pub secret: str
+    pub aws_region: str
+}
+
+pub fn s3_day_key(secret: str, region_name: str, day: str) -> [u8; 32] {
+    let k = std.crypto.hmac_sha256("AWS4${secret}", day)
+    let k = std.crypto.hmac_sha256(k, region_name)
+    let k = std.crypto.hmac_sha256(k, "s3")
+    std.crypto.hmac_sha256(k, "aws4_request")
+}
+
+pub fn s3_scope(region_name: str, day: str) -> str { "$day/$region_name/s3/aws4_request" }
+
+pub fn s3_signature(key: [u8; 32], stamp: str, scope: str, canonical: str) -> str {
+    let sum = std.enc.hex_32(std.crypto.sha256(canonical))
+    let text = "AWS4-HMAC-SHA256\n$stamp\n$scope\n$sum"
+    std.enc.hex_32(std.crypto.hmac_sha256(key, text))
+}
+
+priv fn hex_upper(n: u64) -> u8 {
+    if n < 10 { (48 + n).to_u8() } else { (55 + n).to_u8() }
+}
+
+pub fn pct_encode(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 8)
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if std.text.is_ascii_alnum(c) || c == '-' || c == '.' || c == '_' || c == '~' {
+            out.push_byte(c)
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex_upper((c >> 4).to_u64()))
+            out.push_byte(hex_upper((c & 15).to_u64()))
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// Canonical query string, pairs sorted and percent-encoded the way AWS reads them.
+pub fn query_build(pairs: Vec<(str, str)>) -> str {
+    let items: Vec<str> = []
+    for p in pairs {
+        items.push("${pct_encode(p.0)}=${pct_encode(p.1)}")
+    }
+    items.sort()
+    std.text.join(items, "&")
+}
+
+/// The host:port of an `http://host[:port][/path]` endpoint.
+pub fn endpoint_host(endpoint: str) -> str {
+    let rest = if endpoint.starts_with("http://") { endpoint[7..] } else { endpoint }
+    let slash = std.text.find(rest, "/") catch { std.NotFound { .. } => rest.len() }
+    rest[..slash].clone()
+}
+
+pub fn s3_dial(addr: str) -> HttpConn needs { std.sys.Net } fails { Prob } {
+    let parsed = try std.sys.SocketAddr.parse(addr)
+    let sa = match parsed {
+        .Ok(a) => a,
+        .Err(_) => {
+            let (host, port) = colon_split_addr(addr)
+            std.sys.SocketAddr.parse_ip(host, port) catch {
+                std.Malformed { .. } => fail Prob { why: "bad address $addr" }
+            }
+        }
+    }
+    let fd = try { std.sys.Net.connect(sa, .Some(std.os.Timespec { sec: 10, nsec: 0 }))? } catch {
+        std.sys.IoError { .. } => fail Prob { why: "connect to $addr failed" }
+    }
+    HttpConn { fd: std.os.into_raw(move fd), buf: std.bytes.Bytes.with_capacity(4096) }
+}
+
+pub struct RespHead { pub status: u32, pub length: u64, pub etag: str, pub chunked: bool }
+
+pub struct HttpConn { pub fd: i32, pub buf: std.bytes.Bytes }
+
+pub fn http_close(move c: HttpConn) needs { std.sys.Net } {
+    std.sys.Net.close_quiet(std.os.from_raw(c.fd))
+}
+
+pub fn http_fill(mut c: HttpConn, max: u64) -> u64 needs { std.sys.Net } fails { Prob } {
+    if max == 0 { return 0 }
+    let f = std.os.from_raw(c.fd)
+    let got = try { std.sys.Net.recv_upto(f, mut c.buf, max)? } catch {
+        std.sys.IoError { .. } => { let _ = std.os.into_raw(move f); fail Prob { why: "recv failed" } }
+    }
+    let _ = std.os.into_raw(move f)
+    got
+}
+
+fn find_head_end(b: [u8]) -> Option<u64> {
+    if b.len() < 4 { return .None }
+    let i: u64 = 3
+    while i < b.len() {
+        if b[i] == '\n' && b[i - 1] == '\r' && b[i - 2] == '\n' && b[i - 3] == '\r' { return .Some(i + 1) }
+        i += 1
+    }
+    .None
+}
+
+pub fn http_read_head(mut c: HttpConn) -> RespHead needs { std.sys.Net } fails { Prob } {
+    let end: u64 = 0
+    loop {
+        if find_head_end(c.buf.view_of()) is .Some(at) { end = at; break }
+        if c.buf.len() > 65_536 { fail Prob { why: "headers too large" } }
+        let n = http_fill(mut c, 8192)?
+        if n == 0 { fail Prob { why: "server closed before answering" } }
+        continue
+    }
+    let text = std.text.from_utf8_lossy(c.buf.view_range(0, end))
+    let lines = text.split("\r\n")
+    if lines.len() < 1 || !lines[0].starts_with("HTTP/1.") { fail Prob { why: "not an HTTP answer" } }
+    let first = lines[0].split(" ")
+    if first.len() < 2 { fail Prob { why: "bad status line" } }
+    let status = parse_u64_or(first[1], 0).to_u32()
+    if status == 0 { fail Prob { why: "bad status code" } }
+    let length: u64 = 0
+    let etag: str = ""
+    let chunked = false
+    for i in 1..lines.len() {
+        let line = lines[i]
+        if line.is_empty() { continue }
+        let colon = std.text.find(line, ":") catch { std.NotFound { .. } => continue }
+        let name = std.text.ascii_lower_str(line[..colon].trim())
+        let value = line[colon + 1..].trim()
+        if name == "content-length" {
+            length = parse_u64_or(value, 0)
+        } else if name == "etag" {
+            etag = if value.len() >= 2 && value.starts_with("\"") && value.ends_with("\"") {
+                value[1..value.len() - 1].clone()
+            } else { value.clone() }
+        } else if name == "transfer-encoding" {
+            if std.text.ascii_lower_str(value).contains("chunked") { chunked = true }
+        }
+    }
+    c.buf.consume(end)
+    RespHead { status, length, etag, chunked }
+}
+
+priv fn find_crlf(b: [u8]) -> Option<u64> {
+    if b.len() < 2 { return .None }
+    let i: u64 = 1
+    while i < b.len() {
+        if b[i] == '\n' && b[i - 1] == '\r' { return .Some(i - 1) }
+        i += 1
+    }
+    .None
+}
+
+priv fn http_read_crlf_line(mut c: HttpConn) -> str needs { std.sys.Net } fails { Prob } {
+    let at: u64 = 0
+    loop {
+        if find_crlf(c.buf.view_of()) is .Some(pos) { at = pos; break }
+        if c.buf.len() > 16_384 { fail Prob { why: "chunk line too large" } }
+        let n = http_fill(mut c, 8192)?
+        if n == 0 { fail Prob { why: "chunked answer ended early" } }
+    }
+    let line = std.text.from_utf8_lossy(c.buf.view_range(0, at))
+    c.buf.consume(at + 2)
+    line
+}
+
+priv fn parse_hex_u64(s: str) -> Option<u64> {
+    let trimmed = s.trim()
+    if trimmed.is_empty() { return .None }
+    let acc: u64 = 0
+    for i in 0..trimmed.len() {
+        let ch = trimmed.byte(i)
+        let d: u64 = if ch >= '0' && ch <= '9' {
+            (ch - '0').to_u64()
+        } else if ch >= 'a' && ch <= 'f' {
+            (ch - 'a').to_u64() + 10
+        } else if ch >= 'A' && ch <= 'F' {
+            (ch - 'A').to_u64() + 10
+        } else {
+            return .None
+        }
+        if acc > (std.u64.MAX >> 4) { return .None }
+        acc = (acc << 4) | d
+    }
+    .Some(acc)
+}
+
+priv fn http_read_exact(mut c: HttpConn, mut out: std.bytes.Bytes, count: u64) needs { std.sys.Net } fails { Prob } {
+    let left = count
+    while left > 0 {
+        if c.buf.is_empty() {
+            let want = std.num.min(left, 65_536)
+            let n = http_fill(mut c, want)?
+            if n == 0 { fail Prob { why: "chunked answer ended early" } }
+        }
+        let take = std.num.min(c.buf.len(), left)
+        out.push_bytes(c.buf.view_range(0, take))
+        c.buf.consume(take)
+        left -= take
+    }
+}
+
+priv fn http_read_chunked(mut c: HttpConn) -> Vec<u8> needs { std.sys.Net } fails { Prob } {
+    let out = std.bytes.Bytes.new()
+    loop {
+        let raw_line = http_read_crlf_line(mut c)?
+        let semi = std.text.find(raw_line, ";") catch { std.NotFound { .. } => raw_line.len() }
+        let size = match parse_hex_u64(raw_line[..semi]) {
+            .Some(v) => v,
+            .None => fail Prob { why: "bad chunk size" },
+        }
+        if size == 0 {
+            // Consume optional trailer headers until the terminating empty line.
+            loop {
+                let trailer = http_read_crlf_line(mut c)?
+                if trailer.is_empty() { break }
+            }
+            break
+        }
+        http_read_exact(mut c, mut out, size)?
+        let sep = http_read_crlf_line(mut c)?
+        if !sep.is_empty() { fail Prob { why: "bad chunk terminator" } }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn http_read_body(mut c: HttpConn, resp: RespHead) -> Vec<u8> needs { std.sys.Net } fails { Prob } {
+    if resp.chunked { return http_read_chunked(mut c)? }
+    let out = std.bytes.Bytes.with_capacity(resp.length)
+    while out.len() < resp.length {
+        if c.buf.is_empty() {
+            let want = std.num.min(resp.length - out.len(), 65_536)
+            let n = http_fill(mut c, want)?
+            if n == 0 { fail Prob { why: "answer ended early" } }
+        }
+        let take = std.num.min(c.buf.len(), resp.length - out.len())
+        out.push_bytes(c.buf.view_range(0, take))
+        c.buf.consume(take)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn http_send(mut c: HttpConn, head: [u8], body: [u8]) needs { std.sys.Net } fails { Prob } {
+    let f = std.os.from_raw(c.fd)
+    let r1 = try { std.sys.Net.send(f, head)? } catch {
+        std.sys.IoError { .. } => { let _ = std.os.into_raw(move f); fail Prob { why: "send failed" } }
+    }
+    let _ = r1
+    if body.len() > 0 {
+        let r2 = try { std.sys.Net.send(f, body)? } catch {
+            std.sys.IoError { .. } => { let _ = std.os.into_raw(move f); fail Prob { why: "send body failed" } }
+        }
+        let _ = r2
+    }
+    let _ = std.os.into_raw(move f)
+}
+
+/// One kept-alive SigV4 client connection.
+pub struct Client {
+    pub conn: HttpConn
+    pub host: str
+    pub access: str
+    pub secret: str
+    pub region_name: str
+    pub bad_sig: bool
+}
+
+pub fn Client.new(auth: S3Auth) -> Client needs { std.sys.Net } fails { Prob } {
+    Client { conn: s3_dial(auth.host)?, host: auth.host.clone(), access: auth.access.clone(), secret: auth.secret.clone(), region_name: auth.aws_region.clone(), bad_sig: false }
+}
+
+/// One signed request head: method, path, canonical query, and payload hash.
+pub struct Req { pub method: str, pub path: str, pub query: str, pub hash: str }
+
+pub fn Client.close(move c: Client) needs { std.sys.Net } { http_close(move c.conn) }
+
+/// Sends a signed head (no body). `hash` is the payload hash or `UNSIGNED-PAYLOAD`.
+pub fn client_send_head(mut c: Client, req: Req, length: Option<u64>, range: Option<(u64, u64)>) needs { std.sys.Net, std.sys.Clock } fails { Prob } {
+    let stamp = stamp_text(now_ms())
+    let day = stamp[..8].clone()
+    let scope = s3_scope(c.region_name, day)
+    let signed = "host;x-amz-content-sha256;x-amz-date"
+    let canon = "${req.method}\n${req.path}\n${req.query}\nhost:${c.host}\nx-amz-content-sha256:${req.hash}\nx-amz-date:$stamp\n\n$signed\n${req.hash}"
+    let key = s3_day_key(c.secret, c.region_name, day)
+    let sig = if c.bad_sig { "0000000000000000000000000000000000000000000000000000000000000000" } else { s3_signature(key, stamp, scope, canon) }
+    let head: str = ""
+    head.push("${req.method} ${req.path}")
+    if !req.query.is_empty() { head.push("?${req.query}") }
+    head.push(" HTTP/1.1\r\nHost: ${c.host}\r\nX-Amz-Date: $stamp\r\nX-Amz-Content-Sha256: ${req.hash}\r\nAuthorization: AWS4-HMAC-SHA256 Credential=${c.access}/$scope, SignedHeaders=$signed, Signature=$sig")
+    if length is .Some(n) { head.push("\r\nContent-Length: $n") }
+    if range is .Some(r) { head.push("\r\nRange: bytes=${r.0}-${r.1}") }
+    head.push("\r\n\r\n")
+    http_send(mut c.conn, std.bytes.of_str(head), [])?
+}
+
+/// Sends a signed head and reads the response head.
+pub fn client_begin(mut c: Client, req: Req, length: Option<u64>, range: Option<(u64, u64)>) -> RespHead needs { std.sys.Net, std.sys.Clock } fails { Prob } {
+    client_send_head(mut c, req, length, range)?
+    http_read_head(mut c.conn)?
+}
+
+pub fn client_send(mut c: Client, bytes: [u8]) needs { std.sys.Net } fails { Prob } {
+    http_send(mut c.conn, [], bytes)?
+}
+
+pub fn client_finish(mut c: Client) -> RespHead needs { std.sys.Net } fails { Prob } { http_read_head(mut c.conn)? }
+
+pub fn client_read_body(mut c: Client, resp: RespHead) -> Vec<u8> needs { std.sys.Net } fails { Prob } { http_read_body(mut c.conn, resp)? }
+
+/// Up to `max` body bytes from the buffer/fresh fill; empty means the peer closed.
+pub fn http_take(mut c: HttpConn, max: u64) -> Vec<u8> needs { std.sys.Net } fails { Prob } {
+    if c.buf.is_empty() {
+        let n = http_fill(mut c, 262144)?
+        if n == 0 { return [] }
+    }
+    let take = std.num.min(c.buf.len(), max)
+    let out = c.buf.view_range(0, take).to_vec()
+    c.buf.consume(take)
+    out
+}
+
+pub fn payload_hash(payload: [u8]) -> str {
+    if payload.is_empty() { SHA256_EMPTY.clone() } else { std.enc.hex_32(std.crypto.sha256(payload)) }
+}
+
+/// One whole request with an in-memory body, returning (head, body).
+pub fn client_do(mut c: Client, method: str, path: str, query: str, payload: [u8], hash_the_payload: bool) -> Result<(RespHead, Vec<u8>), Prob> needs { std.sys.Net, std.sys.Clock } {
+    try { .Ok(client_do_inner(mut c, method, path, query, payload, hash_the_payload)?) } catch {
+        Prob { why } => .Err(Prob { why }),
+    }
+}
+
+pub fn client_do_inner(mut c: Client, method: str, path: str, query: str, payload: [u8], hash_the_payload: bool) -> (RespHead, Vec<u8>) needs { std.sys.Net, std.sys.Clock } fails { Prob } {
+    let hash = if hash_the_payload { payload_hash(payload) } else { "UNSIGNED-PAYLOAD" }
+    let length: Option<u64> = if method == "PUT" || method == "POST" { .Some(payload.len()) } else { .None }
+    if method == "PUT" || method == "POST" {
+        client_send_head(mut c, Req { method: method.clone(), path: path.clone(), query: query.clone(), hash: hash.clone() }, length, .None)?
+        if payload.len() > 0 { client_send(mut c, payload)? }
+        let resp = client_finish(mut c)?
+        let body = client_read_body(mut c, resp)?
+        return (resp, body)
+    }
+    let resp = client_begin(mut c, Req { method: method.clone(), path: path.clone(), query: query.clone(), hash: hash.clone() }, length, .None)?
+    let body = client_read_body(mut c, resp)?
+    (resp, body)
+}
+
+pub const PATTERN_LEN: u64 = (16 << 20) - 3
+
+/// The shared byte pattern both streams of `aiload` are built from.
+pub fn pattern_bytes() -> Vec<u8> {
+    let r = Rng.seeded(1)
+    let b = Vec.with_capacity<u8>(PATTERN_LEN + (1 << 20))
+    for _ in 0..PATTERN_LEN + (1 << 20) { b.push(r.next().to_u8()) }
+    b
+}
+
+@derive(Copy)
+pub struct ContentCur { pub pos: u64, pub left: u64 }
+
+pub fn content_start(key: str, off: u64, len: u64) -> ContentCur {
+    ContentCur { pos: (fnv1a(key) % PATTERN_LEN + off) % PATTERN_LEN, left: len }
+}
+
+pub fn content_next(mut c: ContentCur, pattern: [u8], max: u64) -> Vec<u8> {
+    let n0 = std.num.min(max, c.left)
+    let n = std.num.min(n0, 1 << 20)
+    let out = Vec.with_capacity<u8>(n)
+    let done: u64 = 0
+    while done < n {
+        let room = PATTERN_LEN - c.pos
+        let take = std.num.min(room, n - done)
+        for i in 0..take { out.push(pattern[c.pos + i]) }
+        c.pos = c.pos + take
+        if c.pos >= PATTERN_LEN { c.pos = 0 }
+        done += take
+    }
+    c.left -= n
+    out
+}
+
+/// Streams a `PUT` of `len` pattern bytes for `key` at `off`, unsigned hash, then reads the answer head.
+pub fn client_put_pattern(mut c: Client, path: str, query: str, pattern: [u8], key: str, off: u64, len: u64) -> RespHead needs { std.sys.Net, std.sys.Clock } fails { Prob } {
+    client_send_head(mut c, Req { method: "PUT", path: path.clone(), query: query.clone(), hash: "UNSIGNED-PAYLOAD" }, .Some(len), .None)?
+    let cur = content_start(key, off, len)
+    while cur.left > 0 {
+        let chunk = content_next(mut cur, pattern, 262144)
+        client_send(mut c, chunk)?
+    }
+    client_finish(mut c)?
+}

@@ -1,0 +1,248 @@
+namespace bench
+
+priv fn fuse_emit(label: str, op: str, bytes: u64, ops: u64, seconds: f64, errors: u64) needs { std.sys.Stdio } {
+    let j = Json.new()
+    j.open()
+    j.str("label", label)
+    j.str("op", op)
+    j.u64("bytes", bytes)
+    j.u64("ops", ops)
+    j.f64("seconds", seconds, 6)
+    j.f64("mb_per_s", if seconds > 0.0 { bytes.to_f64() / 1e6 / seconds } else { 0.0 }, 6)
+    j.f64("ops_per_s", if seconds > 0.0 { ops.to_f64() / seconds } else { 0.0 }, 6)
+    j.u64("errors", errors)
+    j.close()
+    out(j.take())
+}
+
+priv fn secs_since(t0: u64) -> f64 needs { std.sys.Clock } { (now_ns() - t0).to_f64() / 1e9 }
+
+priv fn fuse_read_all(fd: std.os.Fd, want: u64) -> (u64, u64) needs { std.sys.Fs } {
+    let buf = std.bytes.Bytes.with_capacity(262144)
+    let got: u64 = 0
+    let sum: u64 = 0
+    loop {
+        let n = std.sys.Fs.read_some(fd, mut buf) catch { std.sys.IoError { .. } => break }
+        if n == 0 { break }
+        for b in buf.view_of() { sum = sum.wrapping_add(b.to_u64()) }
+        got += n
+        buf.clear()
+        if got >= want { break }
+    }
+    (got, sum)
+}
+
+pub fn fuse_main(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
+    if has_help(args) {
+        out("usage: bench fuse DIR [flags]   (DIR is usually a FUSE mountpoint)")
+        out("  -dir DIR          mountpoint directory (or positional)")
+        out("  -size-mb 64       sequential file size in MiB")
+        out("  -count 1024       random/small/readdir/rename/unlink operation count")
+        out("  -label ''         label copied to the output")
+        out("  -no-drop          do not drop OS caches before the cold read")
+        return 0
+    }
+    let f = parse_flags(args, ["no-drop", "help"])
+    let dir = if !f.positional.is_empty() { f.positional[0].clone() } else { f.str("dir", f.str("mount", ".")) }
+    let size_mb = f.u64("size-mb", 64)
+    let count = f.u64("count", 1024)
+    let label = f.str("label", "")
+    let no_drop = f.bool("no-drop", false)
+    let size = size_mb * 1048576
+    let made = try { std.sys.Fs.make_dir_all(dir)?; true } catch { std.sys.IoError { .. } => false }
+    if !made {
+        err_line("fuse: cannot use directory $dir")
+        return 1
+    }
+    let chunk = loadgen_body(3, 262144)
+    let seq_path = join_path(dir, "bench-seq")
+    let seq2_path = join_path(dir, "bench-seq2")
+    let small_path = join_path(dir, "bench-small")
+    let errors_total: u64 = 0
+
+    // Sequential write.
+    let phase_errors: u64 = 0
+    let t0 = now_ns()
+    let wfd = std.sys.Fs.open(seq_path, .Truncate) catch {
+        std.sys.IoError { .. } => {
+            phase_errors = 1
+            std.os.from_raw(-1)
+        }
+    }
+    if phase_errors == 0 {
+        let off: u64 = 0
+        while off < size {
+            let n = std.num.min(262144, size - off)
+            let r = try { std.sys.Fs.write_all(wfd, chunk[..n])?; true } catch { std.sys.IoError { .. } => false }
+            if !r { phase_errors = 1; break }
+            off += n
+        }
+        let synced = try { std.sys.Fs.sync(wfd, .Ordered)?; true } catch { std.sys.IoError { .. } => false }
+        let _ = synced
+        std.sys.Fs.close_quiet(wfd)
+    } else {
+        std.sys.Fs.close_quiet(wfd)
+    }
+    fuse_emit(label, "seq-write", size, 1, secs_since(t0), phase_errors)
+    errors_total += phase_errors
+    t0 = now_ns()
+    let _ = t0
+
+    // Sequential read (verify byte sum against the chunk pattern).
+    phase_errors = 0
+    t0 = now_ns()
+    let rfd = std.sys.Fs.open(seq_path, .Read) catch {
+        std.sys.IoError { .. } => {
+            phase_errors = 1
+            std.os.from_raw(-1)
+        }
+    }
+    if phase_errors == 0 {
+        let (got, sum) = fuse_read_all(rfd, size)
+        let want_sum: u64 = 0
+        let off = 0
+        while off < size {
+            let n = std.num.min(262144, size - off)
+            for b in chunk[..n] { want_sum = want_sum.wrapping_add(b.to_u64()) }
+            off += n
+        }
+        if got != size || sum != want_sum { phase_errors = 1 }
+        std.sys.Fs.close_quiet(rfd)
+    } else {
+        std.sys.Fs.close_quiet(rfd)
+    }
+    fuse_emit(label, "seq-read", size, 1, secs_since(t0), phase_errors)
+    errors_total += phase_errors
+
+    // Random 16 KiB reads.
+    phase_errors = 0
+    t0 = now_ns()
+    let rfd2 = std.sys.Fs.open(seq_path, .Read) catch {
+        std.sys.IoError { .. } => {
+            phase_errors = 1
+            std.os.from_raw(-1)
+        }
+    }
+    if phase_errors == 0 {
+        let r = Rng.seeded(9)
+        let blocks = std.num.max(1, size / 16384)
+        let done_ops: u64 = 0
+        while done_ops < count {
+            let off = r.below(blocks) * 16384
+            let n = std.num.min(16384, size - off)
+            let data = std.sys.Fs.read_exact_at(rfd2, off, n) catch { std.sys.IoError { .. } => [] }
+            if data.len() != n { phase_errors = 1; break }
+            let base = off % 262144
+            if data.view_of() != chunk[base..base + n] { phase_errors = 1; break }
+            done_ops += 1
+        }
+        std.sys.Fs.close_quiet(rfd2)
+    } else {
+        std.sys.Fs.close_quiet(rfd2)
+    }
+    fuse_emit(label, "random-16k-read", count * 16384, count, secs_since(t0), phase_errors)
+    errors_total += phase_errors
+
+    // Small 4 KiB writes.
+    phase_errors = 0
+    t0 = now_ns()
+    let sfd = std.sys.Fs.open(small_path, .Truncate) catch {
+        std.sys.IoError { .. } => {
+            phase_errors = 1
+            std.os.from_raw(-1)
+        }
+    }
+    if phase_errors == 0 {
+        let done_ops: u64 = 0
+        while done_ops < count {
+            let r = try { std.sys.Fs.write_all(sfd, chunk[..4096])?; true } catch { std.sys.IoError { .. } => false }
+            if !r { phase_errors = 1; break }
+            done_ops += 1
+        }
+        std.sys.Fs.close_quiet(sfd)
+    } else {
+        std.sys.Fs.close_quiet(sfd)
+    }
+    fuse_emit(label, "small-4k-write", count * 4096, count, secs_since(t0), phase_errors)
+    errors_total += phase_errors
+
+    // Cold read: drop caches (best effort), then read the sequential file again.
+    if !no_drop { let _d = drop_caches() }
+    phase_errors = 0
+    t0 = now_ns()
+    let rfd3 = std.sys.Fs.open(seq_path, .Read) catch {
+        std.sys.IoError { .. } => {
+            phase_errors = 1
+            std.os.from_raw(-1)
+        }
+    }
+    if phase_errors == 0 {
+        let (got, _sum) = fuse_read_all(rfd3, size)
+        if got != size { phase_errors = 1 }
+        std.sys.Fs.close_quiet(rfd3)
+    } else {
+        std.sys.Fs.close_quiet(rfd3)
+    }
+    fuse_emit(label, "cold-read", size, 1, secs_since(t0), phase_errors)
+    errors_total += phase_errors
+
+    // Readdir.
+    phase_errors = 0
+    t0 = now_ns()
+    let repeats = std.num.max(1, count / 16)
+    let entries_total: u64 = 0
+    let rep: u64 = 0
+    while rep < repeats {
+        let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => [] }
+        if entries.is_empty() && phase_errors == 0 {
+            let exists = file_exists(dir)
+            if !exists { phase_errors = 1 }
+        }
+        entries_total += entries.len()
+        rep += 1
+    }
+    fuse_emit(label, "readdir", entries_total, repeats, secs_since(t0), phase_errors)
+    errors_total += phase_errors
+
+    // Rename back and forth.
+    phase_errors = 0
+    t0 = now_ns()
+    let renames: u64 = 0
+    while renames < count {
+        let r = if renames % 2 == 0 {
+            try { std.sys.Fs.rename(seq_path, seq2_path)?; true } catch { std.sys.IoError { .. } => false }
+        } else {
+            try { std.sys.Fs.rename(seq2_path, seq_path)?; true } catch { std.sys.IoError { .. } => false }
+        }
+        if !r { phase_errors = 1; break }
+        renames += 1
+    }
+    fuse_emit(label, "rename", 0, renames, secs_since(t0), phase_errors)
+    errors_total += phase_errors
+
+    // Unlink: create count small files, then time removing them.
+    let created: Vec<str> = []
+    let ci: u64 = 0
+    while ci < count {
+        let p = join_path(dir, "bench-tmp-$ci")
+        let ok = try { std.sys.Fs.write(p, [])?; true } catch { std.sys.IoError { .. } => false }
+        if !ok { phase_errors = 1; break }
+        created.push(p)
+        ci += 1
+    }
+    phase_errors = 0
+    t0 = now_ns()
+    let removed: u64 = 0
+    for p in created {
+        let r = try { std.sys.Fs.remove(p)?; true } catch { std.sys.IoError { .. } => false }
+        if !r { phase_errors = 1; break }
+        removed += 1
+    }
+    fuse_emit(label, "unlink", 0, removed, secs_since(t0), phase_errors)
+    errors_total += phase_errors
+
+    let _del1 = try { std.sys.Fs.remove(seq_path)?; true } catch { std.sys.IoError { .. } => false }
+    let _del2 = try { std.sys.Fs.remove(seq2_path)?; true } catch { std.sys.IoError { .. } => false }
+    let _del3 = try { std.sys.Fs.remove(small_path)?; true } catch { std.sys.IoError { .. } => false }
+    if errors_total > 0 { 1 } else { 0 }
+}
