@@ -1,0 +1,45 @@
+namespace tools.logo
+
+const CARD: str = "#0f141c"
+const BORDER: str = "#2b3545"
+const RED: str = "#e63946"
+const WHITE: str = "#eef2f7"
+const BLUE: str = "#3b82f6"
+const INK: str = "#f8fafc"
+
+// The mark: a stack of three storage layers, drawn in a 128 x 128 box.
+const MARK: str = r##"<path fill="#e63946" d="M64 19L108 43L64 67L20 43Z"/>
+<path fill="#eef2f7" d="M20 51L64 75L108 51V64L64 88L20 64Z"/>
+<path fill="#3b82f6" d="M20 72L64 96L108 72V85L64 109L20 85Z"/>"##
+
+// Letters are 60 high. B is filled; S and 3 are strokes of the same weight.
+const B: str = r##"M0 0H27C38 0 44.5 6.500 44.5 15.500C44.5 21.500 41.500 26 36.500 28.500C43 30.500 47 36 47 43.500C47 53.500 39.500 60 28 60H0ZM12.500 12V23.500H26C30 23.500 32 21.200 32 17.750S30 12 26 12ZM12.500 35V48H27C31.800 48 34.500 45.500 34.500 41.500S31.800 35 27 35Z"##
+const S: str = r##"M39.500 13.500C36 8.500 30 6 23 6C13.500 6 7 10.500 7 17.500C7 24.500 13 27.300 23.500 29.700C34.500 32.200 40 35.500 40 42.500C40 49.500 33 54 23 54C15.500 54 9 51 5 45.500"##
+const THREE: str = r##"M5.500 13.500C9 8.800 14.500 6 22 6C31 6 37 10.700 37 17.700C37 24.700 31 29.500 21.500 29.500H14M21.500 29.500C32 29.500 38.500 34.500 38.500 42C38.500 49.200 32 54 22 54C14.500 54 8.500 51.500 4.500 46.500"##
+
+priv fn stroke(d: str, x: u64, colour: str) -> str {
+    "<path transform=\"translate($x 30)\" fill=\"none\" stroke=\"$colour\" stroke-width=\"12\" d=\"$d\"/>"
+}
+
+priv fn svg(width: u64, height: u64, radius: u64, body: str) -> str {
+    "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 $width $height\" width=\"$width\" height=\"$height\" role=\"img\" aria-label=\"BS3\">\n<rect x=\"1\" y=\"1\" width=\"${width - 2}\" height=\"${height - 2}\" rx=\"$radius\" fill=\"$CARD\" stroke=\"$BORDER\" stroke-width=\"2\"/>\n$body\n</svg>\n"
+}
+
+pub fn write(root: str) -> Result<(), str> needs { std.sys.Fs } {
+    let lines: Vec<str> = [
+        "<g transform=\"translate(29.500 4.960) scale(0.86)\">\n$MARK\n</g>",
+        "<path transform=\"translate(148 30)\" fill=\"$INK\" fill-rule=\"evenodd\" d=\"$B\"/>",
+        stroke(S, 208, INK),
+        stroke(THREE, 268, RED),
+    ]
+    let logo = svg(360, 120, 22, std.text.join(lines, "\n"))
+    let icon = svg(128, 128, 26, MARK)
+    let paths: [str; 2] = [std.path.join(root, "logo/logo.svg"), std.path.join(root, "src/console/site/icon.svg")]
+    let contents: [str; 2] = [logo, icon]
+    for i in 0..2 {
+        try { std.sys.Fs.write(paths[i], std.bytes.of_str(contents[i]))? } catch {
+            std.sys.IoError { kind, .. } => return .Err("can't write ${paths[i]}: $kind"),
+        }
+    }
+    .Ok(())
+}

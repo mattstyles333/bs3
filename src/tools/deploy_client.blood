@@ -1,0 +1,453 @@
+namespace tools.deploy_client
+
+const BUCKET: str = "deploy"
+const PART_BYTES: u64 = 8_388_608
+const BIG_BYTES: u64 = 20_971_520
+const RANGE_FROM: u64 = 8_388_000
+const RANGE_TO: u64 = 8_389_001
+const RESPONSE_MAX: u64 = 67_108_864
+
+struct Failure { why: str, status: u16 }
+
+struct Client { base: str, host: str, keys: auth.Keys }
+
+priv fn names() -> Vec<str> {
+    let list: Vec<str> = [
+        "plain", "a/b/c", "a//b", "a/", "with space", "plus+plus", "per%cent", "%2F", "a%2Fb", "q?x=1&y=2",
+        "hash#x", "é/ü/漢字", "semi;colon", "(paren)!*'", "tilde~", "a/./b", "a/../b", "back\\slash", "quo\"te",
+    ]
+    list.push(std.text.repeat("x", 1000))
+    list
+}
+
+priv fn wall_ms() -> u64 needs { std.sys.Clock } {
+    (std.sys.Clock.wall().ns / 1_000_000).to_u64()
+}
+
+priv fn digest(bytes: [u8]) -> str { std.enc.hex_str(std.crypto.sha256(bytes)) }
+
+priv fn is_ok(status: u16) -> bool { status >= 200 && status < 300 }
+
+priv fn say(text: str) -> Result<(), Failure> needs { std.sys.Stdio } {
+    try { std.sys.Stdio.write_out(text)?; .Ok(()) } catch {
+        std.sys.IoError { kind, .. } => .Err(Failure { why: "can't write to stdout: $kind", status: 0 }),
+    }
+}
+
+priv fn between(text: str, open: str, close: str) -> str {
+    let at = text.find(open) ?? { return "" }
+    let from = at + open.len()
+    let end = text.find_from(close, from) ?? { return "" }
+    text[from..end].clone()
+}
+
+priv fn unescape_xml(value: str) -> str {
+    let t = value.replace("&quot;", "\"")
+    t = t.replace("&#34;", "\"")
+    t = t.replace("&lt;", "<")
+    t = t.replace("&gt;", ">")
+    t = t.replace("&apos;", "'")
+    t = t.replace("&#39;", "'")
+    t = t.replace("&#13;", "\r")
+    t.replace("&amp;", "&")
+}
+
+priv fn encode(value: str, slash: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(value.len() + 16)
+    for i in 0..value.len() {
+        let c = value.byte(i)
+        let plain = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '.' || c == '_' || c == '~' || (slash && c == '/')
+        if plain { out.push_byte(c) } else {
+            out.push_byte('%')
+            out.push_byte(std.enc.hex_digit_upper((c >> 4).to_u64()))
+            out.push_byte(std.enc.hex_digit_upper((c & 15).to_u64()))
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn object_path(key: str) -> str { "/$BUCKET/${encode(key, true)}" }
+
+priv fn split_url(url: str) -> Result<(str, str), Failure> {
+    let base = if url.ends_with("/") { url[..url.len() - 1].clone() } else { url.clone() }
+    let idx = try { base.find("://")? } catch { std.NotFound { .. } => return .Err(Failure { why: "the URL must start with http:// or https://", status: 0 }) }
+    let scheme_end = idx + 3
+    let host_end = base.find_from("/", scheme_end) ?? { base.len() }
+    if host_end <= scheme_end { return .Err(Failure { why: "the URL has no host", status: 0 }) }
+    .Ok((base.clone(), base[scheme_end..host_end].clone()))
+}
+
+priv fn http_failure(r: http.ClientResponse) -> Failure {
+    let text = std.text.from_utf8_lossy(r.body.view_of())
+    let code = between(text, "<Code>", "</Code>")
+    let msg = between(text, "<Message>", "</Message>")
+    let why = if !code.is_empty() {
+        if !msg.is_empty() { "$code: $msg" } else { code }
+    } else if !text.trim().is_empty() { text.trim().clone() } else { "HTTP status ${r.status}" }
+    Failure { why, status: r.status }
+}
+
+priv fn send(c: Client, method: str, path: str, query: str, headers: Vec<(str, str)>, move body: Vec<u8>) -> Result<http.ClientResponse, Failure> needs { http.Client, std.sys.Clock } {
+    let head = base.Head {
+        method: method.clone(),
+        path: path.clone(),
+        query: query.clone(),
+        headers: [("host", c.host.clone())],
+        length: .Some(body.len()),
+        peer: "",
+        tls: c.base.starts_with("https://"),
+    }
+    for h in headers { head.headers.push(h.clone()) }
+    auth.sign(mut head, c.keys, digest(body), base.Now { mono: 0, wall: wall_ms() })
+    let full = if query.is_empty() { "${c.base}${path}" } else { "${c.base}${path}?${query}" }
+    let m: http.Method = match method {
+        "GET" => .Get,
+        "HEAD" => .Head,
+        "PUT" => .Put,
+        "POST" => .Post,
+        "DELETE" => .Delete,
+        _ => return .Err(Failure { why: "unsupported method $method", status: 0 }),
+    }
+    let timeout = http.ClientTimeout { connect_ms: 5_000, headers_ms: 30_000, total_ms: 300_000, idle_ms: 30_000 }
+    let req = http.ClientRequest.new(m, full).with_timeout(timeout).with_max_response_bytes(RESPONSE_MAX)
+    for h in head.headers {
+        if h.0 == "host" { continue }
+        req = try { req.with_header(h.0, h.1)? } catch { _ => return .Err(Failure { why: "a header can't be sent", status: 0 }) }
+    }
+    let has_body = !body.is_empty() || method == "PUT" || method == "POST"
+    let req = if has_body { req.with_bytes_body(body) } else { req }
+    try { .Ok(http.Client.execute(req)?) } catch {
+        e => .Err(Failure { why: e.describe(), status: 0 }),
+    }
+}
+
+priv fn create_bucket(c: Client) -> Result<(), Failure> needs { http.Client, std.sys.Clock } {
+    let r = send(c, "PUT", "/$BUCKET", "", [], [])?
+    if !is_ok(r.status) { return .Err(http_failure(r)) }
+    .Ok(())
+}
+
+priv fn random_bytes(n: u64) -> Result<Vec<u8>, Failure> needs { std.sys.Random } {
+    try { .Ok(std.sys.Random.bytes(n)?) } catch {
+        std.os.Errno { code } => .Err(Failure { why: "no random bytes: errno $code", status: 0 }),
+    }
+}
+
+priv fn write_objects(c: Client, notes: str) -> Result<u64, Failure> needs { std.sys.Host, http.Client } {
+    create_bucket(c)?
+    let done: Vec<(str, str)> = []
+    let list = names()
+    for i in 0..list.len() {
+        let n = list[i].clone()
+        let body = random_bytes(1000 * i)?
+        let hash = digest(body)
+        let headers: Vec<(str, str)> = [("content-type", "text/x-test"), ("x-amz-meta-n", "$i")]
+        let r = send(c, "PUT", object_path(n), "", headers, body)?
+        if r.status >= 400 && r.status < 500 {
+            let cut = n.floor_char_boundary(std.num.min(n.len(), 30))
+            let shown = n[..cut].clone()
+            say("  refused '$shown': ${http_failure(r).why}\n")?
+            continue
+        }
+        if !is_ok(r.status) { return .Err(http_failure(r)) }
+        done.push((n, hash))
+    }
+
+    let big = random_bytes(BIG_BYTES)?
+    let start = send(c, "POST", "/$BUCKET/big", "uploads", [], [])?
+    if !is_ok(start.status) { return .Err(http_failure(start)) }
+    let start_text = std.text.from_utf8_lossy(start.body.view_of())
+    let upload_id = between(start_text, "<UploadId>", "</UploadId>")
+    if upload_id.is_empty() { return .Err(Failure { why: "the multipart upload has no UploadId", status: 0 }) }
+
+    let etags: Vec<str> = []
+    for k in 0..3 {
+        let from = k * PART_BYTES
+        let to = std.num.min(from + PART_BYTES, big.len())
+        let part_body = big[from..to].to_vec()
+        let query = "partNumber=${k + 1}&uploadId=${encode(upload_id, false)}"
+        let r = send(c, "PUT", "/$BUCKET/big", query, [], part_body)?
+        if !is_ok(r.status) { return .Err(http_failure(r)) }
+        let .Some(etag) = r.header("etag") else { return .Err(Failure { why: "part ${k + 1} had no ETag", status: 0 }) }
+        etags.push(etag)
+    }
+    let xml = std.bytes.Bytes.new()
+    xml.push_str("<CompleteMultipartUpload>")
+    for i in 0..etags.len() {
+        xml.push_str("<Part><PartNumber>")
+        xml.push_u64(i + 1)
+        xml.push_str("</PartNumber><ETag>")
+        xml.push_str(etags[i])
+        xml.push_str("</ETag></Part>")
+    }
+    xml.push_str("</CompleteMultipartUpload>")
+    let complete_query = "uploadId=${encode(upload_id, false)}"
+    let completed = send(c, "POST", "/$BUCKET/big", complete_query, [("content-type", "application/xml")], std.bytes.Bytes.into_vec(move xml))?
+    if !is_ok(completed.status) { return .Err(http_failure(completed)) }
+
+    let range = send(c, "GET", "/$BUCKET/big", "", [("range", "bytes=8388000-8389000")], [])?
+    if !is_ok(range.status) { return .Err(http_failure(range)) }
+    if range.body.view_of() != big[RANGE_FROM..RANGE_TO] { return .Err(Failure { why: "the ranged read differs", status: 0 }) }
+    done.push(("big", digest(big)))
+
+    let out = std.bytes.Bytes.with_capacity(4096)
+    out.push_byte('{')
+    for i in 0..done.len() {
+        if i > 0 { out.push_byte(',') }
+        std.json.push_str(mut out, done[i].0)
+        out.push_byte(':')
+        std.json.push_str(mut out, done[i].1)
+    }
+    out.push_byte('}')
+    let json = out.to_str() ?? ""
+    try { std.sys.Fs.write(notes, std.bytes.of_str(json))? } catch {
+        std.sys.IoError { kind, .. } => return .Err(Failure { why: "can't write $notes: $kind", status: 0 }),
+    }
+    say("wrote ${done.len()} objects\n")?
+    .Ok(done.len())
+}
+
+priv fn read_text(path: str) -> Result<str, Failure> needs { std.sys.Fs } {
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { kind, .. } => return .Err(Failure { why: "can't read $path: $kind", status: 0 }),
+        std.Malformed { .. } => return .Err(Failure { why: "$path isn't UTF-8 text", status: 0 }),
+    }
+    .Ok(text)
+}
+
+priv fn parse_done(data: [u8]) -> Result<Vec<(str, str)>, Failure> {
+    try {
+        let out: Vec<(str, str)> = []
+        let c = std.json.Cursor.new(data)
+        while c.next_field()? is .Some(f) {
+            out.push((f.key_str()?, f.value.as_str()?))
+        }
+        .Ok(move out)
+    } catch {
+        std.json.Bad { .. } => .Err(Failure { why: "the notes file isn't a JSON object of strings", status: 0 }),
+    }
+}
+
+priv fn split_ws(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let at: u64 = 0
+    while at < text.len() {
+        while at < text.len() && std.text.is_ascii_space(text.byte(at)) { at += 1 }
+        if at >= text.len() { break }
+        let from = at
+        while at < text.len() && !std.text.is_ascii_space(text.byte(at)) { at += 1 }
+        out.push(text[from..at].clone())
+    }
+    out
+}
+
+priv fn scan_keys(body: str, mut out: Vec<str>) {
+    let from: u64 = 0
+    while from < body.len() {
+        let open = body.find_from("<Key>", from) ?? { break }
+        let after = open + "<Key>".len()
+        let close = body.find_from("</Key>", after) ?? { break }
+        let raw = body[after..close].clone()
+        out.push(unescape_xml(raw))
+        from = close + "</Key>".len()
+    }
+}
+
+priv fn list_keys(c: Client) -> Result<Vec<str>, Failure> needs { http.Client, std.sys.Clock } {
+    let all: Vec<str> = []
+    let token = ""
+    let more = true
+    while more {
+        let query = if token.is_empty() { "list-type=2" } else { "list-type=2&continuation-token=${encode(token, false)}" }
+        let r = send(c, "GET", "/$BUCKET", query, [], [])?
+        if !is_ok(r.status) { return .Err(http_failure(r)) }
+        let body = std.text.from_utf8_lossy(r.body.view_of())
+        scan_keys(body, mut all)
+        more = between(body, "<IsTruncated>", "</IsTruncated>") == "true"
+        if more {
+            token = between(body, "<NextContinuationToken>", "</NextContinuationToken>")
+            if token.is_empty() { return .Err(Failure { why: "the listing is truncated without a next token", status: 0 }) }
+        }
+    }
+    .Ok(all)
+}
+
+priv fn has_key(all: Vec<str>, key: str) -> bool {
+    for k in all { if k == key { return true } }
+    false
+}
+
+priv fn get_matches(c: Client, key: str) -> Result<bool, Failure> needs { http.Client, std.sys.Clock } {
+    let r = send(c, "GET", object_path(key), "", [], [])?
+    if !is_ok(r.status) { return .Ok(false) }
+    let want = std.bytes.of_str(key)
+    .Ok(r.body.view_of() == want.view_of())
+}
+
+priv fn check_load(c: Client, keys: Vec<str>) -> Result<(), Failure> needs { http.Client, std.sys.Clock, std.tasks.Tasks } {
+    if keys.is_empty() { return .Ok(()) }
+    let next = std.sync.Atomic.new(0u64)
+    let bad = std.sync.Atomic.new(0u64)
+    std.tasks.parallel_for(8) { _worker =>
+        let i = next.fetch_add(1, .SeqCst)
+        while i < keys.len() {
+            let k = keys[i].clone()
+            let ok = match get_matches(c, k) {
+                .Ok(yes) => yes,
+                .Err(_) => false,
+            }
+            if !ok { let _ = bad.fetch_add(1, .SeqCst) }
+            i = next.fetch_add(1, .SeqCst)
+        }
+    }
+    let failed = bad.load(.SeqCst)
+    let _ = std.sync.Atomic.into_inner(move next)
+    let _ = std.sync.Atomic.into_inner(move bad)
+    if failed > 0 { return .Err(Failure { why: "$failed confirmed writes from under load are missing or wrong", status: 0 }) }
+    .Ok(())
+}
+
+priv fn verify_objects(c: Client, notes: str) -> Result<u64, Failure> needs { std.sys.Host, http.Client, std.tasks.Tasks } {
+    let data = try { std.sys.Fs.read(notes)? } catch {
+        std.sys.IoError { kind, .. } => return .Err(Failure { why: "can't read $notes: $kind", status: 0 }),
+    }
+    let done = parse_done(data)?
+    for (n, want) in done {
+        let r = send(c, "GET", object_path(n), "", [], [])?
+        if !is_ok(r.status) { return .Err(Failure { why: "$n: ${http_failure(r).why}", status: 0 }) }
+        if digest(r.body) != want { return .Err(Failure { why: "$n: sha256 differs", status: 0 }) }
+    }
+    let listed = list_keys(c)?
+    for (n, _) in done {
+        if !has_key(listed, n) { return .Err(Failure { why: "$n is missing from ListObjectsV2", status: 0 }) }
+    }
+    let load_path = "${notes}.load"
+    let has_load = try { std.sys.Fs.exists(load_path)? } catch {
+        std.sys.IoError { kind, .. } => return .Err(Failure { why: "can't check $load_path: $kind", status: 0 }),
+    }
+    if has_load {
+        let text = read_text(load_path)?
+        let kept = split_ws(text)
+        check_load(c, kept)?
+        say("found all ${kept.len()} confirmed writes from under load\n")?
+    }
+    say("found all ${done.len()} objects\n")?
+    .Ok(done.len())
+}
+
+priv fn load_objects(c: Client, notes: str) -> Result<u64, Failure> needs { std.sys.Host, http.Client } {
+    let load_path = "${notes}.load"
+    let has_limit = false
+    let limit_ms: f64 = 0.0
+    match std.sys.Env.var("LOAD_SECONDS") {
+        .Some(v) => {
+            has_limit = true
+            let parsed = try { std.num.parse_f64(v)? } catch {
+                std.Malformed { .. } => return .Err(Failure { why: "LOAD_SECONDS isn't a number", status: 0 }),
+            }
+            limit_ms = parsed * 1000.0
+        }
+        .None => {}
+    }
+    let end_ms = wall_ms() + limit_ms.to_u64()
+    let fd = try { std.sys.Fs.open(load_path, .Append)? } catch {
+        std.sys.IoError { kind, .. } => return .Err(Failure { why: "can't open $load_path: $kind", status: 0 }),
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let pid = std.sys.Process.pid()
+    let i: u64 = 0
+    let done: u64 = 0
+    let failed: u64 = 0
+    let last_ms = wall_ms()
+    let longest_ms: u64 = 0
+    while true {
+        let k = "load-$pid-$i"
+        let put = send(c, "PUT", object_path(k), "", [], std.bytes.of_str(k))
+        let ok = match put {
+            .Ok(r) => is_ok(r.status),
+            .Err(_) => false,
+        }
+        if !ok {
+            failed += 1
+            if wall_ms() >= end_ms {
+                say("load ended after $done confirmed writes: ClientError\n")?
+                break
+            }
+            i += 1
+            continue
+        }
+        try { std.sys.Fs.write_all(fd, std.bytes.of_str("$k\n"))? } catch {
+            std.sys.IoError { kind, .. } => return .Err(Failure { why: "can't append to $load_path: $kind", status: 0 }),
+        }
+        done += 1
+        let now = wall_ms()
+        let gap = now - last_ms
+        if gap > longest_ms { longest_ms = gap }
+        last_ms = now
+        if has_limit && now >= end_ms {
+            let tenths = (longest_ms + 50) / 100
+            say("$done confirmed writes, $failed errors, longest pause ${tenths / 10}.${tenths % 10} s\n")?
+            break
+        }
+        i += 1
+    }
+    .Ok(done)
+}
+
+priv fn run_mode(c: Client, what: str, notes: str) -> u8 needs { std.sys.Host, http.Client, std.tasks.Tasks } {
+    let result = if what == "write" {
+        write_objects(c, notes)
+    } else if what == "verify" {
+        verify_objects(c, notes)
+    } else {
+        load_objects(c, notes)
+    }
+    match result {
+        .Ok(_) => 0,
+        .Err(e) => {
+            std.sys.Stdio.eprintln("deploy-client: ${e.why}")
+            1
+        }
+    }
+}
+
+pub fn client_config() -> http.ClientReactorConfig {
+    let c = http.ClientReactorConfig.default()
+    c = http.ClientReactorConfig.with_allow_http(c, true)
+    http.ClientReactorConfig.with_allow_private_ips(c, true)
+}
+
+pub fn main(args: [str]) -> u8 needs { std.sys.Host, std.sys.TlsRoots.TestControl, http.Client, std.tasks.Tasks } {
+    if args.len() != 4 {
+        std.sys.Stdio.eprintln("usage: tools deploy-client URL CA (write|verify|load) FILE")
+        return 2
+    }
+    let url = args[0].clone()
+    let ca = args[1].clone()
+    let what = args[2].clone()
+    let notes = args[3].clone()
+    if what != "write" && what != "verify" && what != "load" {
+        std.sys.Stdio.eprintln("deploy-client: the command must be write, verify or load")
+        return 2
+    }
+    let access = match std.sys.Env.var("AWS_ACCESS_KEY_ID") {
+        .Some(x) => x,
+        .None => { std.sys.Stdio.eprintln("deploy-client: set AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY"); return 1 },
+    }
+    let secret = match std.sys.Env.var("AWS_SECRET_ACCESS_KEY") {
+        .Some(x) => x,
+        .None => { std.sys.Stdio.eprintln("deploy-client: set AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY"); return 1 },
+    }
+    let (base, host) = match split_url(url) {
+        .Ok(x) => x,
+        .Err(e) => { std.sys.Stdio.eprintln("deploy-client: ${e.why}"); return 1 },
+    }
+    let c = Client { base, host, keys: auth.Keys { access, secret, token: "", aws_region: "us-east-1" } }
+    if c.base.starts_with("https://") && ca != "-" {
+        let pem = try { std.sys.Fs.read(ca)? } catch {
+            std.sys.IoError { kind, .. } => { std.sys.Stdio.eprintln("deploy-client: can't read CA $ca: $kind"); return 1 },
+        }
+        std.sys.TlsRoots.Test.set_pem(pem)
+    }
+    run_mode(c, what, notes)
+}

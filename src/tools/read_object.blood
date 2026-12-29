@@ -1,0 +1,175 @@
+namespace tools.read_object
+
+priv const CHUNK: u64 = 65_536
+priv const BLOCK: u64 = 65_552
+
+priv struct Error { why: str }
+
+// RFC 5869 HKDF-SHA256, built from std.crypto's HMAC.
+priv fn hkdf(salt: [u8], secret: [u8], info: [u8], n: u64) -> Vec<u8> {
+    let prk = std.crypto.hmac_sha256(salt, secret)
+    let out = std.bytes.Bytes.with_capacity(n + 32)
+    let prev: Vec<u8> = []
+    let counter: u64 = 1
+    while out.len() < n {
+        let h = std.crypto.HmacSha256.new(prk)
+        h.update(prev.view_of())
+        h.update(info)
+        let ctr: [u8; 1] = [counter.to_u8()]
+        h.update(ctr)
+        let block = h.finish()
+        out.push_bytes(block)
+        prev = block.to_vec()
+        counter += 1
+    }
+    out.truncate(n)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn get_u32_le(bytes: [u8], at: u64) -> u32 {
+    let n: u64 = 0
+    for i in 0..4 { n = n | bytes[at + i].to_u64() << (8 * i) }
+    n.to_u32()
+}
+
+priv fn data_key(secret: [u8], envelope: [u8]) -> Vec<u8> fails { Error } {
+    if envelope.len() < 6 || envelope[0..4] != b"s0E\x01" { fail Error { why: "bad envelope" } }
+    if coding.crc32(0, envelope[..envelope.len() - 4]) != get_u32_le(envelope, envelope.len() - 4) { fail Error { why: "bad envelope crc" } }
+    let at = 6 + envelope[5].to_u64()
+    if at + 116 > envelope.len() { fail Error { why: "short envelope" } }
+    let salt = envelope[at + 20..at + 36]
+    let check = envelope[at + 36..at + 68]
+    let sealed = envelope[at + 68..at + 116]
+    let both = hkdf(salt, secret, b"s0 wrap v1", 64)
+    if !std.crypto.ct_eq(both[32..64], check) { fail Error { why: "another key" } }
+    let out = std.bytes.Bytes.with_capacity(32)
+    let nonce: [u8; 12] = [0; 12]
+    try { std.crypto.aes_gcm_open(both[0..32], nonce, envelope[..at + 68], sealed, mut out)? } catch { _ => fail Error { why: "the data key won't open" } }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn nonce_for(i: u64, last: bool) -> [u8; 12] {
+    let nonce: [u8; 12] = [0; 12]
+    for j in 0..8 { nonce[3 + j] = ((i >> (8 * (7 - j))) & 255).to_u8() }
+    nonce[11] = if last { 1 } else { 0 }
+    nonce
+}
+
+priv fn body(key: [u8], stored: [u8]) -> Vec<u8> fails { Error } {
+    let out = std.bytes.Bytes.with_capacity(stored.len())
+    let n = (stored.len() + BLOCK - 1) / BLOCK
+    for i in 0..n {
+        let from = i * BLOCK
+        let to = std.num.min(from + BLOCK, stored.len())
+        let nonce = nonce_for(i, i + 1 == n)
+        try { std.crypto.aes_gcm_open(key, nonce, [], stored[from..to], mut out)? } catch { _ => fail Error { why: "a body block won't open" } }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn part_key(data: [u8], part: [u8]) -> Vec<u8> fails { Error } {
+    if part.len() < 24 || part[0..4] != b"s0P\x01" { fail Error { why: "bad part envelope" } }
+    if coding.crc32(0, part[..part.len() - 4]) != get_u32_le(part, part.len() - 4) { fail Error { why: "bad part envelope crc" } }
+    let info = std.bytes.Bytes.with_capacity(14)
+    info.push_str("s0 part v1")
+    info.push_bytes(part[4..8])
+    hkdf(part[8..24], data, info.view_of(), 32)
+}
+
+pub fn read(secret: [u8], envelope: [u8], stored: [u8], part: Option<Vec<u8>>) -> Vec<u8> fails { Error } {
+    let k = data_key(secret, envelope)?
+    match part {
+        .None => body(hkdf([], k, b"s0 body v1", 32), stored)?,
+        .Some(env) => {
+            let pk = part_key(k, env)?
+            body(pk, stored)?
+        }
+    }
+}
+
+priv fn noise(seed: u64, n: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(n + 32)
+    let i: u64 = 0
+    while out.len() < n {
+        out.push_bytes(std.crypto.sha256(std.bytes.of_str("$seed $i")))
+        i += 1
+    }
+    out.truncate(n)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn between(text: str, open: str, close: str) -> str {
+    let at = text.find(open) ?? { return "" }
+    let from = at + open.len()
+    let end = text.find_from(close, from) ?? { return "" }
+    text[from..end].clone()
+}
+
+priv fn hex_of(bytes: [u8]) -> str { std.enc.hex_str(bytes) }
+
+priv fn example() -> Result<(), Error> needs { std.sys.Fs, std.sys.Stdio } {
+    try {
+        let check = hkdf([], b"\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b", [], 42)
+        if std.enc.hex_str(check) != "8da4e775a563c18f715f802a063c5a31b8a11f5c5ee1879ec3454e5f3c738d2d9d201395faa4b61a96c8" {
+            fail Error { why: "HKDF test case 3 differs" }
+        }
+        let text = std.sys.Fs.read_text("src/crypt/crypt_tests.blood")?
+        let golden = between(text, "GOLDEN: str = \"", "\"")
+        let parts = golden.split(" ")
+        if parts.len() != 5 { fail Error { why: "the GOLDEN example isn't five fields" } }
+        let envelope = std.enc.hex_decode_vec(parts[0])?
+        let stored = std.enc.hex_decode_vec(parts[1])?
+        let part = std.enc.hex_decode_vec(parts[2])?
+        let tail = parts[3].clone()
+        let digest = parts[4].clone()
+        let secret: Vec<u8> = []
+        for b in 32..64 { secret.push(b.to_u8()) }
+        let plain = read(secret, envelope, stored, .None)?
+        let hello: Vec<u8> = b"hello, s0"
+        if plain.view_of() != hello.view_of() { fail Error { why: "whole-object example differs" } }
+        let k = data_key(secret, envelope)?
+        let pk = part_key(k, part)?
+        let ours = std.bytes.Bytes.with_capacity(CHUNK + 40)
+        let plain65 = noise(4, CHUNK + 5)
+        std.crypto.aes_gcm_seal(pk, nonce_for(0, false), [], plain65[..CHUNK], mut ours)?
+        std.crypto.aes_gcm_seal(pk, nonce_for(1, true), [], plain65[CHUNK..], mut ours)?
+        let ours_vec = std.bytes.Bytes.into_vec(move ours)
+        if hex_of(ours_vec[CHUNK..]) != tail { fail Error { why: "part tail differs" } }
+        if hex_of(std.crypto.sha256(ours_vec)) != digest { fail Error { why: "part sha256 differs" } }
+        let back = read(secret, envelope, ours_vec, .Some(part))?
+        if back.view_of() != plain65.view_of() { fail Error { why: "part round trip differs" } }
+        std.sys.Stdio.write_out("ok: both examples agree\n")?
+        .Ok(())
+    } catch {
+        Error { why } => .Err(Error { why }),
+        std.sys.IoError { kind, path } => .Err(Error { why: "can't read $path: $kind" }),
+        std.Malformed { .. } => .Err(Error { why: "bad hex or text" }),
+        _ => .Err(Error { why: "can't seal the part" }),
+    }
+}
+
+pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if args.is_empty() {
+        return match example() {
+            .Ok(_) => 0,
+            .Err(e) => { std.sys.Stdio.eprintln("read-object: ${e.why}"); 1 },
+        }
+    }
+    if args.len() != 3 && args.len() != 4 {
+        std.sys.Stdio.eprintln("usage: read-object SECRET ENVELOPE STORED [PART_ENVELOPE]")
+        return 2
+    }
+    let out = try {
+        let secret = std.enc.hex_decode_vec(args[0])?
+        let envelope = std.enc.hex_decode_vec(args[1])?
+        let stored = std.enc.hex_decode_vec(args[2])?
+        let part: Option<Vec<u8>> = if args.len() == 4 { .Some(std.enc.hex_decode_vec(args[3])?) } else { .None }
+        read(secret, envelope, stored, part)?
+    } catch {
+        std.Malformed { .. } => { std.sys.Stdio.eprintln("read-object: bad hex"); return 2 },
+        Error { why } => { std.sys.Stdio.eprintln("read-object: $why"); return 1 },
+    }
+    try { std.sys.Stdio.write_out("${hex_of(out)}\n")?; 0 } catch {
+        std.sys.IoError { .. } => 1,
+    }
+}

@@ -15,7 +15,20 @@ finish() {
 trap finish EXIT
 say() { echo "== $*"; }
 k() { docker exec -i "$m" kubectl "$@"; }
-client() { AWS_ACCESS_KEY_ID=testroot AWS_SECRET_ACCESS_KEY=testroot-secret python3 test/client.py "https://localhost:$port" "$work/ca.crt" "$1" "$work/notes"; }
+tools() {
+    if [ -n "${BS3_TOOLS:-}" ]; then printf '%s\n' "$BS3_TOOLS"; return; fi
+    local bin="../.blood/tools"
+    if [ ! -x "$bin" ]; then
+        mkdir -p ../.blood
+        PATH="$HOME/.blood/bin:$PATH" blood build tools.main --release -o "$bin" >&2
+    fi
+    printf '%s\n' "$bin"
+}
+client() {
+    local bin
+    bin="$(tools)"
+    AWS_ACCESS_KEY_ID=testroot AWS_SECRET_ACCESS_KEY=testroot-secret "$bin" deploy-client "https://localhost:$port" "$work/ca.crt" "$1" "$work/notes"
+}
 ready() { for _ in $(seq 180); do k wait --for=condition=Ready pod/s0-0 --timeout=1s >/dev/null 2>&1 && return; sleep 0.5; done; echo "the pod isn't ready" >&2; return 1; }
 uid() { k get pod s0-0 -o 'jsonpath={.metadata.uid}/{.status.containerStatuses[0].restartCount}'; }
 

@@ -10,7 +10,20 @@ finish() { status=$?; [ "$status" = 0 ] || { dc exec -T s0-2 s0-entrypoint statu
 trap finish EXIT
 say() { echo "== $*"; }
 healthy() { for m in "$@"; do for _ in $(seq 300); do [ "$(docker inspect -f '{{.State.Health.Status}}' "$(dc ps -q "$m")" 2>/dev/null)" = healthy ] && continue 2; sleep 0.2; done; echo "$m isn't healthy" >&2; return 1; done; }
-client() { python3 test/client.py "https://localhost:1945$1" "$work/ca.crt" "$2" "$work/notes"; }
+tools() {
+    if [ -n "${BS3_TOOLS:-}" ]; then printf '%s\n' "$BS3_TOOLS"; return; fi
+    local bin="../.blood/tools"
+    if [ ! -x "$bin" ]; then
+        mkdir -p ../.blood
+        PATH="$HOME/.blood/bin:$PATH" blood build tools.main --release -o "$bin" >&2
+    fi
+    printf '%s\n' "$bin"
+}
+client() {
+    local bin
+    bin="$(tools)"
+    "$bin" deploy-client "https://localhost:1945$1" "$work/ca.crt" "$2" "$work/notes"
+}
 safe() {
     for _ in $(seq 120); do dc exec -T "$1" s0-entrypoint status > "$work/status" || true; grep -q '^OK' "$work/status" && grep -q 'any one machine may be lost' "$work/status" && break; sleep 0.5; done
     head -1 "$work/status"; grep -E '^(machines|protection)' "$work/status"
