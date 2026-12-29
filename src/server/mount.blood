@@ -73,6 +73,9 @@ priv layer Files(v: bs3fs.Vfs): fuse.Handler needs { base.Outbound, std.sys.Cloc
         fuse.StatfsOut { blocks: s.blocks, bfree: s.bfree, bavail: s.bavail, files: s.files, ffree: s.ffree, bsize: s.bsize, namelen: s.namelen, frsize: s.frsize }
     }
     fn forget(ino: u64, nlookup: u64) { bs3fs.Vfs.forget(v, ino, nlookup) }
+    fn syncfs() fails { fuse.FuseErr } {
+        try { bs3fs.Vfs.drain(v)? } catch { bs3fs.FsErr { errno } => fail fuse.FuseErr { errno } }
+    }
     fn destroy() {
         if (try bs3fs.Vfs.drain(v)) is .Err(e) {
             std.sys.Stdio.eprintln("bs3: error draining async operations on unmount (errno ${e.errno})")

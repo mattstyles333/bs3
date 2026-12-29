@@ -113,6 +113,8 @@ pub shareable service Handler {
     fn rename(parent: u64, name: str, newparent: u64, newname: str, flags: u32) fails { FuseErr }
     fn statfs(ino: u64) -> StatfsOut fails { FuseErr }
     fn forget(ino: u64, nlookup: u64)
-    /// Called before replying to `OP_DESTROY` so `umount(2)` waits for durability.
+    fn syncfs() fails { FuseErr }
+    /// Called before replying to `OP_DESTROY`. Note: Linux only sends `OP_DESTROY` on `fuseblk` mounts;
+    /// normal `fuse` mounts disconnect via `ENODEV` and drain before the process exits.
     fn destroy()
 }

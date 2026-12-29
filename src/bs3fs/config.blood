@@ -39,7 +39,7 @@ usage: bs3 mount [options] BUCKET[/PREFIX] MOUNTPOINT
   --read-only, -r     refuse every change
   --allow-other       let other users of this machine see the mount
   --plain-http        allow http:// to another machine, only on a private network
-  --async             write behind on close and batch deletes (fsync/rename/umount wait)
+  --async             write behind on close and batch deletes (fsync/fsyncdir/syncfs wait; wait for process exit after umount)
 
 Keys come from BS3_ACCESS_KEY and BS3_SECRET_KEY (or S0_..., or MINIO_ROOT_USER and MINIO_ROOT_PASSWORD),
 a session token from BS3_SESSION_TOKEN or S0_SESSION_TOKEN.

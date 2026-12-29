@@ -38,10 +38,14 @@ struct Meta {
     polling: bool
     /// Full object keys deleted locally whose batched S3 DELETE has not finished yet (refcounted).
     tombstones: Map<str, u64>
+    /// Bumped whenever listings are invalidated so late LIST answers never repopulate stale caches.
+    list_epoch: u64
+    /// Bumped whenever a delete or rename removes/moves a key so late STAT answers never resurrect it.
+    delete_epoch: u64
 }
 
 fn Meta.new(cache_mb: u64) -> Meta {
-    let m = Meta { nodes: Map.new(), names: Map.new(), handles: Map.new(), dirs: Map.new(), listings: Map.new(), blocks: Blocks.new(cache_mb), loading: Map.new(), last_ino: ROOT, last_fh: 0, last_gen: 0, last_write_gen: 0, cursor: 0, polled_ms: 0, synced_ms: 0, polling: false, tombstones: Map.new() }
+    let m = Meta { nodes: Map.new(), names: Map.new(), handles: Map.new(), dirs: Map.new(), listings: Map.new(), blocks: Blocks.new(cache_mb), loading: Map.new(), last_ino: ROOT, last_fh: 0, last_gen: 0, last_write_gen: 0, cursor: 0, polled_ms: 0, synced_ms: 0, polling: false, tombstones: Map.new(), list_epoch: 0, delete_epoch: 0 }
     m.nodes.insert(ROOT, Node { key: "", dir: true, size: 0, mtime_ms: 0, etag: "", at_ms: 0, lookups: 1, local: false, gen: 0, write_gen: 0 })
     m.names.insert("", ROOT)
     m
@@ -90,12 +94,6 @@ fn Meta.writing(m: Meta, ino: u64) -> bool {
     false
 }
 
-fn Meta.writers(m: Meta, ino: u64) -> u64 {
-    let n: u64 = 0
-    for k in m.handles.keys_view() { if m.handles.get_view(k) is .Some(h) && h.ino == ino && h.write { n += 1 } }
-    n
-}
-
 fn Meta.counted(mut m: Meta, ino: u64) {
     if m.nodes.lookup(ino) is .Some(n) { n.lookups += 1; m.nodes.insert(ino, move n) }
 }
@@ -106,6 +104,7 @@ fn Meta.put_node(mut m: Meta, ino: u64, move n: Node) {
 
 /// Forgets the listings of every directory above `key`: a change can make or remove any of them.
 fn Meta.touched(mut m: Meta, key: str) {
+    m.list_epoch += 1
     let at = key.clone()
     loop {
         at = parent_of(at)
@@ -139,6 +138,8 @@ fn Meta.moved(mut m: Meta, from: str, to: str) {
         m.names.insert(move key, x.1)
     }
     m.listings.clear()
+    m.list_epoch += 1
+    m.delete_epoch += 1
 }
 
 fn Meta.changed(mut m: Meta, prefix: str, c: Changes) {
@@ -146,6 +147,7 @@ fn Meta.changed(mut m: Meta, prefix: str, c: Changes) {
     m.cursor = if c.reset { c.cursor } else { std.num.max(m.cursor, c.cursor) }
     if c.reset {
         m.listings.clear()
+        m.list_epoch += 1
         let all: Vec<u64> = []
         for k in m.nodes.keys_view() { all.push(k) }
         for ino in all { m.expire(ino) }

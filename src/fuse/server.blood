@@ -124,6 +124,10 @@ priv fn answer(node: u64, req: Request, body: [u8], mut out: std.bytes.Bytes) ->
             Handler.fsyncdir(node)?
             Reply.Data
         }
+        .Syncfs => {
+            Handler.syncfs()?
+            Reply.Data
+        }
         .Statfs => {
             let s = Handler.statfs(node)?
             encode_statfs(s, mut out)

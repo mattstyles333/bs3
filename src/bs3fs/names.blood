@@ -15,15 +15,34 @@ pub fn Vfs.unlink(v: Vfs, parent: u64, name: str) needs { base.Outbound, std.sys
     if v.config.async_writes {
         v.gates[ino % GATES].with { mut _g =>
             v.wait_inode(ino)
-            let (gone, others) = v.delete_async_held(parent, ino, n)
-            v.del_state.with { mut d => d.queue.push(DelItem { key: gone, dir: if others { "" } else { parent_of(n.key) } }) }
+            let cur = v.meta.with { mut m =>
+                let p = m.node(parent)?
+                let expected = child_of(p.key, name)?
+                let c = m.node(ino)?
+                if c.dir { fail FsErr { errno: EISDIR } }
+                if c.key != expected || !m.named(ino, c.key) { fail FsErr { errno: ENOENT } }
+                c
+            }
+            let (gone, others) = v.delete_async_held(parent, ino, cur)
+            v.del_state.with { mut d => d.queue.push(DelItem { key: gone, dir: if others { "" } else { parent_of(cur.key) } }) }
             let _ = v.delete_pending.fetch_add(1, .AcqRel)
             let _ = v.del_wake.try_send(1)
         }
         return
     }
-    let others = v.gates[ino % GATES].with { mut _g => v.delete_held(parent, ino, n)? }
-    if !others { v.keep_dir(parent_of(n.key))? }
+    let parent_dir = v.gates[ino % GATES].with { mut _g =>
+        let cur = v.meta.with { mut m =>
+            let p = m.node(parent)?
+            let expected = child_of(p.key, name)?
+            let c = m.node(ino)?
+            if c.dir { fail FsErr { errno: EISDIR } }
+            if c.key != expected || !m.named(ino, c.key) { fail FsErr { errno: ENOENT } }
+            c
+        }
+        let others = v.delete_held(parent, ino, cur)?
+        if others { "" } else { parent_of(cur.key) }
+    }
+    if !parent_dir.is_empty() { v.keep_dir(parent_dir)? }
 }
 
 /// Async unlink under inode gate: discards staged data, removes name, adds tombstone.
@@ -39,6 +58,7 @@ fn Vfs.delete_async_held(v: Vfs, parent: u64, ino: u64, n: Node) -> (str, bool) 
             for x in l.items { if x.key != gone { left.push(Item { key: x.key.clone(), dir: x.dir, size: x.size, mtime_ms: x.mtime_ms, etag: x.etag.clone() }) } }
         }
         m.unnamed(n.key)
+        m.delete_epoch += 1
         let c = m.tombstones.lookup(gone) ?? 0
         m.tombstones.insert(gone.clone(), c + 1)
         if m.nodes.lookup(ino) is .Some(x) {
@@ -49,6 +69,10 @@ fn Vfs.delete_async_held(v: Vfs, parent: u64, ino: u64, n: Node) -> (str, bool) 
         let others = !left.is_empty()
         if others { m.listings.insert(parent, Listing { items: move left, at_ms: at }) }
         others || m.sibling(n.key, now, ttl)
+    }
+    v.async_state.with { mut a =>
+        let _ = a.errors.remove(ino)
+        let _ = a.failed_keys.remove(n.key)
     }
     if v.take(ino) is .Some(s) { v.discard(ino, move s) }
     (gone, others)
@@ -69,10 +93,15 @@ fn Vfs.delete_held(v: Vfs, parent: u64, ino: u64, n: Node) -> bool needs { base.
             for x in l.items { if x.key != gone { left.push(Item { key: x.key.clone(), dir: x.dir, size: x.size, mtime_ms: x.mtime_ms, etag: x.etag.clone() }) } }
         }
         m.unnamed(n.key)
+        m.delete_epoch += 1
         let others = !left.is_empty()
         // The listing stays as old as it was, less the name that went.
         if others { m.listings.insert(parent, Listing { items: move left, at_ms: at }) }
         others || m.sibling(n.key, now, ttl)
+    }
+    v.async_state.with { mut a =>
+        let _ = a.errors.remove(ino)
+        let _ = a.failed_keys.remove(n.key)
     }
     if v.take(ino) is .Some(s) { v.discard(ino, move s) }
     others
@@ -95,8 +124,14 @@ pub fn Vfs.mkdir(v: Vfs, parent: u64, name: str, mode: u32) -> FsEntry needs { b
     v.writable()?
     let key = child_of(v.node(parent)?.key, name)?
     if v.config.async_writes {
+        v.check_fenced(v.dir_prefix(key), false)?
+        v.check_fenced(v.full(key), false)?
         let tomb = v.meta.with { mut m => m.tombstones.contains(v.dir_prefix(key)) || m.tombstones.contains(v.full(key)) }
-        if tomb { v.drain_deletes()? }
+        if tomb {
+            v.drain_deletes()?
+            v.check_fenced(v.dir_prefix(key), false)?
+            v.check_fenced(v.full(key), false)?
+        }
     }
     if v.find(parent, name)?.is_some() { fail FsErr { errno: EEXIST } }
     let _ = v.backend.put(v.dir_prefix(key), [])?
@@ -180,6 +215,8 @@ fn Vfs.move_held(v: Vfs, gate: u64, ino: u64, there_ino: u64, n: Node, to: str, 
         return
     }
     let below = "${n.key}/"
+    let from = if n.dir { v.dir_prefix(n.key) } else { v.full(n.key) }
+    let dest = if n.dir { v.dir_prefix(to) } else { v.full(to) }
     if v.config.async_writes {
         if n.dir { v.wait_all_commits() }
         else {
@@ -187,18 +224,18 @@ fn Vfs.move_held(v: Vfs, gate: u64, ino: u64, there_ino: u64, n: Node, to: str, 
             if there_ino != 0 { v.wait_inode(there_ino) }
         }
         v.drain_deletes()?
-        let prior_err = v.meta.with { mut m =>
-            let check: Vec<u64> = [ino]
+        v.check_fenced(dest, n.dir)?
+        if !n.dir { v.check_fenced(v.dir_prefix(to), false)? }
+        // Peek (do NOT consume) failed PUT errors so retrying rename keeps failing until rewritten.
+        let prior_err = v.async_state.with { mut a =>
+            if a.errors.lookup(ino) is .Some(e) && e != 0 { return e }
+            if a.failed_keys.lookup(n.key) is .Some(e) && e != 0 { return e }
             if n.dir {
-                for id in m.nodes.keys_view() {
-                    if m.nodes.lookup(id) is .Some(c) && c.key.starts_with(below) { check.push(id) }
+                for k in a.failed_keys.keys_view() {
+                    if k.starts_with(below) { return a.failed_keys.lookup(k) ?? EIO }
                 }
             }
-            v.async_state.with { mut a =>
-                for id in check {
-                    if a.errors.remove(id) is .Some(e) && e != 0 { break e }
-                } else { 0 }
-            }
+            0
         }
         if prior_err != 0 { fail FsErr { errno: prior_err } }
     }
@@ -213,8 +250,6 @@ fn Vfs.move_held(v: Vfs, gate: u64, ino: u64, there_ino: u64, n: Node, to: str, 
         if v.node(id)?.key == to { replaced.push(id); continue }
         if v.take(id) is .Some(s) { v.commit_into(id, move s, false)? }
     }
-    let from = if n.dir { v.dir_prefix(n.key) } else { v.full(n.key) }
-    let dest = if n.dir { v.dir_prefix(to) } else { v.full(to) }
     let done = v.backend.native && v.backend.rename_native(from, dest, Move { prefix: n.dir, overwrite })?
     if !done {
         if n.dir { v.copy_tree(from, dest)? } else {
@@ -223,6 +258,19 @@ fn Vfs.move_held(v: Vfs, gate: u64, ino: u64, there_ino: u64, n: Node, to: str, 
         }
     }
     for id in replaced { if v.take(id) is .Some(s) { v.discard(id, move s) } }
+    if v.config.async_writes {
+        v.async_state.with { mut a =>
+            let _ = a.failed_keys.remove(to)
+            if n.dir {
+                let under = "$to/"
+                let drop: Vec<str> = []
+                for k in a.failed_keys.keys_view() {
+                    if k.starts_with(under) { drop.push(k.clone()) }
+                }
+                for k in drop { let _ = a.failed_keys.remove(k) }
+            }
+        }
+    }
     v.meta.with { mut m =>
         m.moved(n.key, to)
         m.expire(ino)
