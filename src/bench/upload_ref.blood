@@ -123,7 +123,36 @@ priv fn uplift_serve_conn(move conn: HttpConn, cfg: UplCfg) needs { std.sys.Fs, 
     let _ = stripes_seen
 }
 
-pub fn upload_ref_main(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net, std.tasks.Tasks } {
+priv struct UplWorkerArg {
+    accept_mu: std.sync.Shared<std.sync.Mutex<i32>>
+    stop: std.sync.Shared<std.sync.Atomic<u64>>
+    cfg: UplCfg
+}
+
+priv fn uplift_worker_entry(move a: UplWorkerArg) needs { std.sys.Fs, std.sys.Net } {
+    loop {
+        if (std.sync.Shared.with(a.stop) { s => s.load(.SeqCst) }) != 0 { break }
+        let accepted: Option<i32> = std.sync.Shared.with_mutex(a.accept_mu) { mut lfd =>
+            if lfd < 0 { .None } else {
+                let l = std.os.from_raw(lfd)
+                let res: Option<i32> = try { .Some(std.os.into_raw(std.sys.Net.accept(l)?)) } catch { std.sys.IoError { .. } => .None }
+                lfd = std.os.into_raw(move l)
+                res
+            }
+        }
+        match accepted {
+            .Some(cfd) => {
+                let conn = HttpConn { fd: cfd, buf: std.bytes.Bytes.with_capacity(8192) }
+                uplift_serve_conn(move conn, a.cfg)
+            }
+            .None => continue,
+        }
+    }
+    std.sync.Shared.release_mutex(move a.accept_mu)
+    std.sync.Shared.release_atomic(move a.stop)
+}
+
+pub fn upload_ref_main(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Threads } {
     if has_help(args) {
         out("usage: bench upload-ref PORT REACTORS DIR")
         out("       bench upload-ref -port PORT -dir DIR [-reactors N]")
@@ -160,28 +189,29 @@ pub fn upload_ref_main(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Env, st
             return 1
         }
     }
-    let accept_mu = std.sync.Mutex.new(std.os.into_raw(move listener))
-    let stop = std.sync.Atomic.new(0u64)
-    std.tasks.parallel_for(n_workers) { _ =>
-        loop {
-            if stop.load(.SeqCst) != 0 { break }
-            let accepted: Option<i32> = accept_mu.with { lfd =>
-                let l = std.os.from_raw(lfd)
-                let res: Option<i32> = try { .Some(std.os.into_raw(std.sys.Net.accept(l)?)) } catch { std.sys.IoError { .. } => .None }
-                let _ = std.os.into_raw(move l)
-                res
-            }
-            match accepted {
-                .Some(cfd) => {
-                    let conn = HttpConn { fd: cfd, buf: std.bytes.Bytes.with_capacity(8192) }
-                    uplift_serve_conn(move conn, cfg)
-                }
-                .None => continue,
+    let accept_mu = std.sync.Shared.new_mutex<i32>(std.os.into_raw(move listener))
+    let stop = std.sync.Shared.new_atomic<u64>(0u64)
+    let threads: Vec<std.sys.Thread<()>> = Vec.new_linear<std.sys.Thread<()>>()
+    for _ in 0..n_workers {
+        let arg = UplWorkerArg {
+            accept_mu: accept_mu.share(),
+            stop: stop.share(),
+            cfg: UplCfg { dir: cfg.dir.clone(), fault: cfg.fault, nodisk: cfg.nodisk },
+        }
+        match std.sys.Thread.spawn(arg, .{ stack_bytes: .Some(2 * 1024 * 1024) }, { move a => uplift_worker_entry(move a) }) {
+            .Ok(t) => threads.push_linear(t),
+            .Err(e) => {
+                let ea = e.arg
+                std.sync.Shared.release_mutex(move ea.accept_mu)
+                std.sync.Shared.release_atomic(move ea.stop)
             }
         }
     }
-    let _ = std.sync.Atomic.into_inner(move stop)
-    let lfd = std.sync.Mutex.into_inner(move accept_mu)
-    std.sys.Net.close_quiet(std.os.from_raw(lfd))
+    threads.drain_with { move t => { let _ = std.sys.Thread.join(move t) } }
+    let lfd: i32 = -1
+    let _ = std.sync.Shared.with_mutex(accept_mu) { mut fd => { lfd = fd; fd = -1 } }
+    if lfd >= 0 { std.sys.Net.close_quiet(std.os.from_raw(lfd)) }
+    std.sync.Shared.release_mutex(move accept_mu)
+    std.sync.Shared.release_atomic(move stop)
     0
 }
