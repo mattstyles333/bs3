@@ -59,6 +59,44 @@ pub fn Backend.delete(b: Backend, key: str) needs { base.Outbound, std.sys.Clock
     if r.status != 404 { expect_ok(r)? }
 }
 
+fn push_xml_escaped(mut out: std.bytes.Bytes, s: str) {
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == '&' { out.push_str("&amp;") }
+        else if c == '<' { out.push_str("&lt;") }
+        else if c == '>' { out.push_str("&gt;") }
+        else if c == '"' { out.push_str("&quot;") }
+        else if c == '\'' { out.push_str("&apos;") }
+        else { out.push_byte(c) }
+    }
+}
+
+/// Deletes up to many keys using S3 `DeleteObjects` in chunks of 1,000.
+pub fn Backend.delete_many(b: Backend, keys: Vec<str>) needs { base.Outbound, std.sys.Clock } fails { FsErr } {
+    if keys.is_empty() { return }
+    if keys.len() == 1 { b.delete(keys[0])?; return }
+    let at: u64 = 0
+    while at < keys.len() {
+        let end = std.num.min(at + 1000, keys.len())
+        let x = std.bytes.Bytes.with_capacity((end - at) * 48 + 64)
+        x.push_str("<Delete><Quiet>true</Quiet>")
+        for i in at..end {
+            x.push_str("<Object><Key>")
+            push_xml_escaped(mut x, keys[i])
+            x.push_str("</Key></Object>")
+        }
+        x.push_str("</Delete>")
+        let body = std.bytes.Bytes.into_vec(move x)
+        let md5 = std.enc.base64_str(std.crypto.md5(body.view_of()), .Standard)
+        let r = b.send("POST", b.bucket_path(), [("delete", "")], [("content-md5", md5), ("content-type", "application/xml")], move body)?
+        let doc = expect_result(r, "DeleteResult")?
+        for n in doc.kids {
+            if n.name == "Error" { fail FsErr { errno: EIO } }
+        }
+        at = end
+    }
+}
+
 /// S3 may answer 200 and put the error in the body.
 fn expect_result(r: base.HttpReply, name: str) -> bucket.Node fails { FsErr } {
     expect_ok(r)?

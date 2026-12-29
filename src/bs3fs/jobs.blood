@@ -1,18 +1,63 @@
 namespace bs3fs
 
 /// How many threads run `Vfs.work`.
-pub const BACKGROUND: u64 = 11
+pub const BACKGROUND: u64 = 20
 /// How many of them read ahead and look at the change feed.
 const READERS: u64 = 3
+/// How many of them upload multipart parts (`v.jobs`).
+const UPLOADERS: u64 = 8
+/// How many of them run async commits (`v.async_jobs`), separate from `v.jobs` so multipart commits
+/// never deadlock waiting for part-upload workers.
+const COMMITTERS: u64 = 8
 
 /// How long a waiter sleeps between looks, at most.
 const TICK_NS: u64 = 1_000_000
+/// Coalesce window for batched deletes when queue is small and not draining.
+const DEL_COALESCE_NS: u64 = 3_000_000
+const DEL_IDLE_NS: u64 = 10_000_000
 
 /// Work done beside the FUSE workers: a part to upload, a window to read ahead, or a look at the change feed.
 @derive(Copy, Eq)
 enum Work { Put, Ahead, Poll }
 
 struct Job { work: Work, ticket: u64, key: str, id: str, number: u64, body: Vec<u8>, block: BlockKey, from: u64, len: u64 }
+
+/// An async file commit handed off by `close()` when `--async` is enabled.
+struct CommitJob {
+    ino: u64
+    gen: u64
+    key: str
+    stage: Stage
+}
+
+/// Kept readable in RAM while an async commit is in flight so read-your-own-writes is immediate.
+struct AsyncCommit {
+    tail: Vec<u8>
+    charged: u64
+    has_full: bool
+}
+
+struct AsyncState {
+    in_flight: Map<u64, AsyncCommit>
+    errors: Map<u64, i32>
+    last_error: i32
+}
+
+fn AsyncState.new() -> AsyncState {
+    AsyncState { in_flight: Map.new(), errors: Map.new(), last_error: 0 }
+}
+
+struct DelItem { key: str, dir: str }
+
+struct DelState {
+    queue: Vec<DelItem>
+    draining: bool
+    stopped: bool
+}
+
+fn DelState.new() -> DelState {
+    DelState { queue: [], draining: false, stopped: false }
+}
 
 /// The block of a job that reads none.
 const NO_BLOCK: BlockKey = BlockKey { ino: 0, gen: 0, index: 0, small: false }
@@ -22,17 +67,187 @@ struct Done { etag: str, errno: i32 }
 
 /// Runs background work until `Vfs.stop`. `seat` is `0..BACKGROUND`.
 pub fn Vfs.work(v: Vfs, seat: u64) needs { base.Outbound, std.sys.Clock } {
-    loop {
-        let next = if seat < READERS { try v.reads.recv() } else { try v.jobs.recv() }
-        let .Ok(job) = next else { return }
-        v.run_job(move job)
+    if seat < READERS {
+        loop {
+            let .Ok(job) = (try v.reads.recv()) else { return }
+            v.run_job(move job)
+        }
+    } else if seat < READERS + UPLOADERS {
+        loop {
+            let .Ok(job) = (try v.jobs.recv()) else { return }
+            v.run_job(move job)
+        }
+    } else if seat < READERS + UPLOADERS + COMMITTERS {
+        loop {
+            let .Ok(cj) = (try v.async_jobs.recv()) else { return }
+            v.run_commit(move cj)
+        }
+    } else {
+        v.delete_loop()
     }
 }
 
 /// Ends the workers, once nothing more will be queued.
 pub fn Vfs.stop(v: Vfs) {
+    v.del_state.with { mut d => d.stopped = true; d.draining = true }
+    let _ = v.del_wake.try_send(1)
     std.sync.Channel.close(v.jobs)
+    std.sync.Channel.close(v.async_jobs)
     std.sync.Channel.close(v.reads)
+    std.sync.Channel.close(v.del_wake)
+}
+
+fn Vfs.run_commit(v: Vfs, move cj: CommitJob) needs { base.Outbound, std.sys.Clock } {
+    let CommitJob { ino, gen, key, stage } = cj
+    let s = stage
+    let size = s.size()
+    let done = try v.commit(mut s, true)
+    v.drain_parts(mut s)
+    if done is .Err(_) && !s.id.is_empty() { let _ = v.backend.abort_upload(s.key, s.id) }
+    if s.charged > 0 { let _ = v.buffered.fetch_sub(s.charged, .AcqRel) }
+    match done {
+        .Ok((etag, _)) => {
+            let now = wall_ms()
+            v.meta.with { mut m =>
+                if m.nodes.lookup(ino) is .Some(x) && x.gen == gen {
+                    x.size = size
+                    x.etag = etag.clone()
+                    x.local = false
+                    x.at_ms = now
+                    x.gen = m.new_gen()
+                    m.nodes.insert(ino, move x)
+                }
+                m.touched(key)
+            }
+        }
+        .Err(e) => {
+            v.meta.with { mut m =>
+                if m.nodes.lookup(ino) is .Some(x) && x.gen == gen {
+                    x.local = false
+                    m.nodes.insert(ino, move x)
+                }
+            }
+            v.async_state.with { mut a =>
+                a.errors.insert(ino, e.errno)
+                if a.last_error == 0 { a.last_error = e.errno }
+            }
+        }
+    }
+    let removed = v.async_state.with { mut a => a.in_flight.remove(ino) }
+    if removed is .Some(c) && c.charged > 0 {
+        let _ = v.buffered.fetch_sub(c.charged, .AcqRel)
+    }
+    let _ = v.commit_pending.fetch_sub(1, .AcqRel)
+    let _ = v.ticks.try_send(ino)
+}
+
+fn Vfs.delete_loop(v: Vfs) needs { base.Outbound, std.sys.Clock } {
+    loop {
+        let (len, draining, stopped) = v.del_state.with { mut d => (d.queue.len(), d.draining, d.stopped) }
+        if len == 0 {
+            if stopped { return }
+            if draining {
+                v.del_state.with { mut d => d.draining = false }
+                let _ = v.ticks.try_send(0)
+            }
+            let _ = v.del_wake.recv_timeout(DEL_IDLE_NS)
+            continue
+        }
+        if len < 128 && !draining && !stopped {
+            let _ = v.del_wake.recv_timeout(DEL_COALESCE_NS)
+        }
+        let batch: Vec<DelItem> = v.del_state.with { mut d =>
+            let take = std.num.min(d.queue.len(), 1000)
+            let out: Vec<DelItem> = Vec.with_capacity(take)
+            let rest: Vec<DelItem> = Vec.with_capacity(d.queue.len() - take)
+            for i in 0..d.queue.len() {
+                if i < take { out.push(DelItem { key: d.queue[i].key.clone(), dir: d.queue[i].dir.clone() }) }
+                else { rest.push(DelItem { key: d.queue[i].key.clone(), dir: d.queue[i].dir.clone() }) }
+            }
+            d.queue = move rest
+            out
+        }
+        if batch.is_empty() { continue }
+        let count = batch.len()
+        let keys: Vec<str> = Vec.with_capacity(count)
+        let dirs: Map<str, bool> = Map.new()
+        for item in batch {
+            keys.push(item.key.clone())
+            if !item.dir.is_empty() { dirs.insert(item.dir.clone(), true) }
+        }
+        if (try v.backend.delete_many(keys)) is .Err(e) {
+            v.async_state.with { mut a => if a.last_error == 0 { a.last_error = e.errno } }
+        }
+        for d in dirs.keys_view() {
+            let has_live = v.meta.with { mut m =>
+                let below = "$d/"
+                for k in m.names.keys_view() {
+                    if k.starts_with(below) { break true }
+                } else { false }
+            }
+            if !has_live {
+                if (try v.keep_dir(d)) is .Err(e) {
+                    v.async_state.with { mut a => if a.last_error == 0 { a.last_error = e.errno } }
+                }
+            }
+        }
+        v.meta.with { mut m =>
+            for k in keys {
+                if m.tombstones.lookup(k) is .Some(c) {
+                    if c <= 1 { let _ = m.tombstones.remove(k) }
+                    else { m.tombstones.insert(k.clone(), c - 1) }
+                }
+            }
+        }
+        let _ = v.delete_pending.fetch_sub(count, .AcqRel)
+        let _ = v.ticks.try_send(0)
+    }
+}
+
+/// Waits until any in-flight async commit for `ino` finishes. Never holds a gate.
+fn Vfs.wait_commit(v: Vfs, ino: u64) {
+    if !v.config.async_writes { return }
+    loop {
+        let busy = v.async_state.with { mut a => a.in_flight.contains(ino) }
+        if !busy { return }
+        v.tick()
+    }
+}
+
+/// Waits until all in-flight async commits finish.
+fn Vfs.wait_all_commits(v: Vfs) {
+    if !v.config.async_writes { return }
+    while v.commit_pending.load(.Acquire) > 0 { v.tick() }
+}
+
+/// Wakes the deleter in drain mode and waits until all queued and in-flight deletes finish.
+fn Vfs.drain_deletes(v: Vfs) {
+    if !v.config.async_writes { return }
+    if v.delete_pending.load(.Acquire) == 0 { return }
+    v.del_state.with { mut d => d.draining = true }
+    let _ = v.del_wake.try_send(1)
+    while v.delete_pending.load(.Acquire) > 0 {
+        let _ = v.del_wake.try_send(1)
+        v.tick()
+    }
+}
+
+/// Flushes all pending async commits and batched deletes, returning any recorded error.
+pub fn Vfs.drain(v: Vfs) fails { FsErr } {
+    if !v.config.async_writes { return }
+    v.wait_all_commits()
+    v.drain_deletes()
+    let err = v.async_state.with { mut a =>
+        let e = a.last_error
+        a.last_error = 0
+        e
+    }
+    if err != 0 { fail FsErr { errno: err } }
+}
+
+fn Vfs.take_async_err(v: Vfs, ino: u64) fails { FsErr } {
+    let err = v.async_state.with { mut a => a.errors.remove(ino) ?? 0 }
+    if err != 0 { fail FsErr { errno: err } }
 }
 
 fn Vfs.run_job(v: Vfs, move job: Job) needs { base.Outbound, std.sys.Clock } {

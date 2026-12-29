@@ -47,6 +47,12 @@ priv layer Files(v: bs3fs.Vfs): fuse.Handler needs { base.Outbound, std.sys.Cloc
     fn flush(ino: u64, fh: u64) fails { fuse.FuseErr } {
         try { bs3fs.Vfs.flush(v, ino, fh)? } catch { bs3fs.FsErr { errno } => fail fuse.FuseErr { errno } }
     }
+    fn fsync(ino: u64, fh: u64) fails { fuse.FuseErr } {
+        try { bs3fs.Vfs.fsync(v, ino, fh)? } catch { bs3fs.FsErr { errno } => fail fuse.FuseErr { errno } }
+    }
+    fn fsyncdir(ino: u64) fails { fuse.FuseErr } {
+        try { bs3fs.Vfs.fsyncdir(v, ino)? } catch { bs3fs.FsErr { errno } => fail fuse.FuseErr { errno } }
+    }
     fn release(ino: u64, fh: u64) fails { fuse.FuseErr } {
         try { bs3fs.Vfs.release(v, ino, fh)? } catch { bs3fs.FsErr { errno } => fail fuse.FuseErr { errno } }
     }
@@ -104,6 +110,9 @@ priv fn run_mount(args: [str]) -> u8 needs { fuse.Scm, std.tasks.Tasks, std.sys.
             scope {
                 let background = fork { work_from(v, 0) }
                 code = serve_files(v, opts)
+                if (try bs3fs.Vfs.drain(v)) is .Err(e) {
+                    std.sys.Stdio.eprintln("bs3: error draining async operations (errno ${e.errno})")
+                }
                 bs3fs.Vfs.stop(v)
                 std.tasks.Task.join_ok(move background)
             }

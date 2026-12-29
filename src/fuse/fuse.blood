@@ -103,8 +103,9 @@ pub shareable service Handler {
     /// Fewer than `size` bytes means the end of the file.
     fn read(ino: u64, fh: u64, offset: u64, size: u32) -> Vec<u8> fails { FuseErr }
     fn write(ino: u64, fh: u64, offset: u64, data: [u8]) -> u32 fails { FuseErr }
-    /// Also answers `fsync`.
     fn flush(ino: u64, fh: u64) fails { FuseErr }
+    fn fsync(ino: u64, fh: u64) fails { FuseErr }
+    fn fsyncdir(ino: u64) fails { FuseErr }
     fn release(ino: u64, fh: u64) fails { FuseErr }
     fn unlink(parent: u64, name: str) fails { FuseErr }
     fn mkdir(parent: u64, name: str, mode: u32) -> EntryOut fails { FuseErr }

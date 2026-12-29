@@ -19,6 +19,8 @@ pub struct Vfs {
     /// Part uploads and reads ahead, for the threads in `work`: apart, so that a read never waits
     /// behind the parts.
     jobs: std.sync.Channel<Job>
+    /// Async whole-file commits (`--async`), apart from `jobs` so multipart commits never starve `Work.Put`.
+    async_jobs: std.sync.Channel<CommitJob>
     reads: std.sync.Channel<Job>
     /// The bytes of the parts on their way.
     uploading: std.sync.Atomic<u64>
@@ -28,6 +30,13 @@ pub struct Vfs {
     tickets: std.sync.Atomic<u64>
     /// The bytes held in write buffers and in parts on their way.
     buffered: std.sync.Atomic<u64>
+    /// In-flight async commits and recorded async errors.
+    async_state: std.sync.Mutex<AsyncState>
+    commit_pending: std.sync.Atomic<u64>
+    /// Coalesced delete queue for `--async`.
+    del_state: std.sync.Mutex<DelState>
+    del_wake: std.sync.Channel<u64>
+    delete_pending: std.sync.Atomic<u64>
 }
 
 /// Asks the server which protocol it speaks, unless the mode says it.
@@ -51,17 +60,21 @@ pub fn Vfs.new(c: MountConfig) -> Vfs needs { base.Outbound, std.sys.Clock } fai
     }
     let gates: Vec<std.sync.Mutex<u64>> = []
     for i in 0..GATES { gates.push(std.sync.Mutex.new(i)) }
-    Vfs { config: c.clone(), backend, meta: std.sync.Mutex.new(move meta), writes: std.sync.Mutex.new<Map<u64, Stage>>(Map.new()), gates, jobs: std.sync.Channel.new(0), reads: std.sync.Channel.new(0), uploading: std.sync.Atomic.new(0u64), done: std.sync.Mutex.new<Map<u64, Done>>(Map.new()), ticks: std.sync.Channel.new(64), tickets: std.sync.Atomic.new(1u64), buffered: std.sync.Atomic.new(0u64) }
+    Vfs { config: c.clone(), backend, meta: std.sync.Mutex.new(move meta), writes: std.sync.Mutex.new<Map<u64, Stage>>(Map.new()), gates, jobs: std.sync.Channel.new(0), async_jobs: std.sync.Channel.new(1024), reads: std.sync.Channel.new(0), uploading: std.sync.Atomic.new(0u64), done: std.sync.Mutex.new<Map<u64, Done>>(Map.new()), ticks: std.sync.Channel.new(64), tickets: std.sync.Atomic.new(1u64), buffered: std.sync.Atomic.new(0u64), async_state: std.sync.Mutex.new(AsyncState.new()), commit_pending: std.sync.Atomic.new(0u64), del_state: std.sync.Mutex.new(DelState.new()), del_wake: std.sync.Channel.new(8), delete_pending: std.sync.Atomic.new(0u64) }
 }
 
 pub fn Vfs.close(move v: Vfs) {
-    let Vfs { config: _, backend, meta, writes, gates, jobs, reads, uploading: _, done, ticks, tickets: _, buffered: _ } = v
+    let Vfs { config: _, backend, meta, writes, gates, jobs, async_jobs, reads, uploading: _, done, ticks, tickets: _, buffered: _, async_state, commit_pending: _, del_state, del_wake, delete_pending: _ } = v
     std.Vec.drain_with(move gates) { move m => let _ = std.sync.Mutex.into_inner(move m) }
     backend.close()
     std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move async_jobs)
     std.sync.Channel.release(move reads)
     std.sync.Channel.release(move ticks)
+    std.sync.Channel.release(move del_wake)
     let _ = std.sync.Mutex.into_inner(move done)
+    let _ = std.sync.Mutex.into_inner(move async_state)
+    let _ = std.sync.Mutex.into_inner(move del_state)
     let _ = std.sync.Mutex.into_inner(move meta)
     let _ = std.sync.Mutex.into_inner(move writes)
 }
@@ -141,6 +154,7 @@ fn Vfs.fresh(v: Vfs, ino: u64, force: bool) -> Node needs { base.Outbound, std.s
     v.poll()
     let n = v.node(ino)?
     let now = wall_ms()
+    if v.config.async_writes && (v.meta.with { mut m => m.tombstones.contains(v.full(n.key)) }) { fail FsErr { errno: ENOENT } }
     if ino == ROOT || n.local || n.dir || (!force && now < n.at_ms + v.config.attr_ttl_s * 1000) { return n }
     let named = v.meta.with { mut m => m.named(ino, n.key) }
     if !named { return n }
@@ -177,25 +191,28 @@ fn Vfs.find(v: Vfs, parent: u64, name: str) -> Option<u64> needs { base.Outbound
     let p = v.node(parent)?
     if !p.dir { fail FsErr { errno: ENOTDIR } }
     let key = child_of(p.key, name)?
+    let full = v.full(key)
     let now = wall_ms()
     let ttl = v.config.attr_ttl_s * 1000
-    let (known, listed) = v.meta.with { mut m =>
+    let (tomb, known, listed) = v.meta.with { mut m =>
+        if v.config.async_writes && m.tombstones.contains(full) { return (true, Option<u64>.None, true) }
         let known: Option<u64> = .None
         let listed = false
         if m.names.lookup(key) is .Some(ino) && m.nodes.lookup(ino) is .Some(n) && (n.local || now < n.at_ms + ttl) { known = .Some(ino) }
         else if m.listings.get_view(parent) is .Some(l) && now < l.at_ms + ttl {
             listed = true
-            let full = v.full(key)
             for x in l.items { if x.key == full || (x.dir && x.key == "$full/") {
                 known = .Some(m.intern(key, x, l.at_ms))
                 if !x.dir { break }
             } }
         }
-        (known, listed)
+        (false, known, listed)
     }
+    if tomb { return .None }
     if known.is_some() || listed { return known }
     let found = v.stat(key)?
     v.meta.with { mut m =>
+        if v.config.async_writes && m.tombstones.contains(full) { return .None }
         if found is .Some(x) { return .Some(m.intern(key, x, now)) }
         if m.names.lookup(key) is .Some(ino) && m.nodes.lookup(ino) is .Some(n) && n.local { return .Some(ino) }
         let _ = m.names.remove(key)
@@ -285,6 +302,13 @@ fn Vfs.names_in(v: Vfs, ino: u64) -> Vec<Item> needs { base.Outbound, std.sys.Cl
         by_name.insert(move name, Item { ..x.clone() })
     }
     v.meta.with { mut m =>
+        if v.config.async_writes && !m.tombstones.is_empty() {
+            let dead: Vec<str> = []
+            for name in by_name.keys_view() {
+                if by_name.lookup(name) is .Some(x) && m.tombstones.contains(x.key) { dead.push(name.clone()) }
+            }
+            for name in dead { let _ = by_name.remove(name) }
+        }
         for id in m.nodes.keys_view() {
             let .Some(c) = m.nodes.lookup(id) else { continue }
             if !c.local || !m.named(id, c.key) || parent_of(c.key) != n.key { continue }
@@ -355,7 +379,10 @@ fn Vfs.handle(v: Vfs, ino: u64, write: bool) -> u64 {
 
 pub fn Vfs.open(v: Vfs, ino: u64, flags: u32) -> FsOpen needs { base.Outbound, std.sys.Clock } fails { FsErr } {
     let write = (flags & 3) != 0 || (flags & 512) != 0
-    if write { v.writable()? }
+    if write {
+        v.writable()?
+        v.wait_commit(ino)
+    }
     // A writer rebuilds the object from what it believes is there, so it asks the server.
     let n = v.fresh(ino, write)?
     if n.dir { fail FsErr { errno: EISDIR } }
@@ -365,13 +392,17 @@ pub fn Vfs.open(v: Vfs, ino: u64, flags: u32) -> FsOpen needs { base.Outbound, s
 
 pub fn Vfs.create(v: Vfs, parent: u64, name: str, mode: u32, flags: u32) -> (FsEntry, FsOpen) needs { base.Outbound, std.sys.Clock } fails { FsErr } {
     v.writable()?
+    let key = child_of(v.node(parent)?.key, name)?
+    if v.config.async_writes {
+        let tomb = v.meta.with { mut m => m.tombstones.contains(v.full(key)) }
+        if tomb { v.drain_deletes() }
+    }
     let found = v.find(parent, name)?
     if found is .Some(ino) {
         if (flags & 128) != 0 { fail FsErr { errno: EEXIST } }
         let open = v.open(ino, flags)?
         return (v.hand_out(ino)?, open)
     }
-    let key = child_of(v.node(parent)?.key, name)?
     let now = wall_ms()
     let ino = v.meta.with { mut m =>
         let ino = m.intern(key, Item { key: "", dir: false, size: 0, mtime_ms: now, etag: "" }, now)
@@ -387,9 +418,31 @@ pub fn Vfs.create(v: Vfs, parent: u64, name: str, mode: u32, flags: u32) -> (FsE
 pub fn Vfs.read(v: Vfs, ino: u64, fh: u64, offset: u64, size: u32) -> Vec<u8> needs { base.Outbound, std.sys.Clock } fails { FsErr } {
     let n = v.node(ino)?
     if n.local {
-        let buffered: Option<Vec<u8>> = v.gates[ino % GATES].with { mut _g => v.read_staged(ino, offset, size.to_u64())? }
-        if buffered is .Some(b) { return b }
-        n = v.node(ino)?
+        if v.config.async_writes {
+            let need_wait = false
+            let fast: Option<Vec<u8>> = v.async_state.with { mut a =>
+                if a.in_flight.get_view(ino) is .Some(c) {
+                    if c.has_full {
+                        let from = std.num.min(offset, c.tail.len())
+                        let end = std.num.min(from + size.to_u64(), c.tail.len())
+                        .Some(base.copy_of(c.tail[from..end]))
+                    } else {
+                        need_wait = true
+                        .None
+                    }
+                } else { .None }
+            }
+            if fast is .Some(b) { return b }
+            if need_wait {
+                v.wait_commit(ino)
+                n = v.node(ino)?
+            }
+        }
+        if n.local {
+            let buffered: Option<Vec<u8>> = v.gates[ino % GATES].with { mut _g => v.read_staged(ino, offset, size.to_u64())? }
+            if buffered is .Some(b) { return b }
+            n = v.node(ino)?
+        }
     }
     v.read_remote(ino, fh, n, offset, size.to_u64())?
 }
@@ -608,6 +661,7 @@ fn Vfs.discard(v: Vfs, ino: u64, move s: Stage) needs { base.Outbound, std.sys.C
 }
 
 fn Vfs.truncate(v: Vfs, ino: u64, size: u64, now_too: bool) needs { base.Outbound, std.sys.Clock } fails { FsErr } {
+    v.wait_commit(ino)
     v.gates[ino % GATES].with { mut _g => v.truncate_held(ino, size, now_too)? }
 }
 
@@ -638,6 +692,7 @@ pub fn Vfs.write(v: Vfs, ino: u64, fh: u64, offset: u64, data: [u8]) -> u32 need
     v.writable()?
     let open = v.meta.with { mut m => if m.handles.lookup(fh) is .Some(h) { h.write && h.ino == ino } else { false } }
     if !open { fail FsErr { errno: EBADF } }
+    v.wait_commit(ino)
     v.gates[ino % GATES].with { mut _g => v.write_held(ino, offset, data)? }
     data.len().to_u32()
 }
@@ -710,7 +765,30 @@ fn Vfs.fill(v: Vfs, mut s: Stage, at: u64, data: [u8]) needs { base.Outbound, st
 }
 
 pub fn Vfs.flush(v: Vfs, ino: u64, fh: u64) needs { base.Outbound, std.sys.Clock } fails { FsErr } {
+    if v.config.async_writes {
+        v.take_async_err(ino)?
+        return
+    }
     v.gates[ino % GATES].with { mut _g => if v.take(ino) is .Some(s) { v.commit_into(ino, move s, false)? } }
+}
+
+pub fn Vfs.fsync(v: Vfs, ino: u64, fh: u64) needs { base.Outbound, std.sys.Clock } fails { FsErr } {
+    if !v.config.async_writes {
+        v.flush(ino, fh)?
+        return
+    }
+    v.wait_commit(ino)
+    v.gates[ino % GATES].with { mut _g =>
+        if v.take(ino) is .Some(s) {
+            if s.dirty { v.commit_into(ino, move s, false)? }
+            else { v.keep(ino, move s) }
+        }
+    }
+    v.take_async_err(ino)?
+}
+
+pub fn Vfs.fsyncdir(v: Vfs, ino: u64) fails { FsErr } {
+    if v.config.async_writes { v.drain()? }
 }
 
 /// The last writer to close a file writes what is left and frees the buffer.
@@ -725,6 +803,53 @@ fn Vfs.release_held(v: Vfs, ino: u64, fh: u64) needs { base.Outbound, std.sys.Cl
     }
     if others { return }
     let .Some(s) = v.take(ino) else { return }
+    if v.config.async_writes && s.dirty {
+        let n = v.node(ino)?
+        let named = v.meta.with { mut m => m.named(ino, n.key) }
+        if !named {
+            v.discard(ino, move s)
+            return
+        }
+        if s.failed != 0 {
+            let errno = s.failed
+            v.async_state.with { mut a =>
+                a.errors.insert(ino, errno)
+                if a.last_error == 0 { a.last_error = errno }
+            }
+            v.discard(ino, move s)
+            fail FsErr { errno }
+        }
+        if s.id.is_empty() { s.key = v.full(n.key) }
+        let has_full = s.id.is_empty() && s.tail_start == 0 && s.tail.len() <= PART
+        let size = s.size()
+        let charged = s.charged
+        let tail_copy: Vec<u8> = if has_full { s.tail.clone() } else { [] }
+        s.charged = 0
+        let gen = v.meta.with { mut m =>
+            let g: u64 = 0
+            if m.nodes.lookup(ino) is .Some(x) {
+                g = m.new_gen()
+                x.size = size
+                x.mtime_ms = wall_ms()
+                x.local = true
+                x.gen = g
+                m.nodes.insert(ino, move x)
+            }
+            g
+        }
+        v.async_state.with { mut a =>
+            a.in_flight.insert(ino, AsyncCommit { tail: move tail_copy, charged, has_full })
+        }
+        let _ = v.commit_pending.fetch_add(1, .AcqRel)
+        let cj = CommitJob { ino, gen, key: n.key.clone(), stage: move s }
+        if v.async_jobs.send(move cj) is .Err(_) {
+            let _ = v.commit_pending.fetch_sub(1, .AcqRel)
+            let _ = v.async_state.with { mut a => a.in_flight.remove(ino) }
+            if charged > 0 { let _ = v.buffered.fetch_sub(charged, .AcqRel) }
+            fail FsErr { errno: EIO }
+        }
+        return
+    }
     let done = try v.commit_into(ino, move s, true)
     if v.take(ino) is .Some(left) {
         if left.dirty { v.discard(ino, move left) } else { v.drop_stage(move left) }

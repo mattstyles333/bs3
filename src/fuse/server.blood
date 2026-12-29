@@ -104,8 +104,12 @@ priv fn answer(node: u64, req: Request, body: [u8], mut out: std.bytes.Bytes) ->
             encode_written(written, mut out)
             .Data
         }
-        .Flush { fh } | .Fsync { fh } => {
+        .Flush { fh } => {
             Handler.flush(node, fh)?
+            Reply.Data
+        }
+        .Fsync { fh } => {
+            Handler.fsync(node, fh)?
             Reply.Data
         }
         .Release { fh } => {
@@ -116,7 +120,10 @@ priv fn answer(node: u64, req: Request, body: [u8], mut out: std.bytes.Bytes) ->
             Handler.releasedir(node, fh)?
             Reply.Data
         }
-        .Fsyncdir => .Data,
+        .Fsyncdir => {
+            Handler.fsyncdir(node)?
+            Reply.Data
+        }
         .Statfs => {
             let s = Handler.statfs(node)?
             encode_statfs(s, mut out)

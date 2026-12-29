@@ -34,10 +34,12 @@ struct Meta {
     synced_ms: u64
     /// A question to the change feed is queued or on its way.
     polling: bool
+    /// Full object keys deleted locally whose batched S3 DELETE has not finished yet (refcounted).
+    tombstones: Map<str, u64>
 }
 
 fn Meta.new(cache_mb: u64) -> Meta {
-    let m = Meta { nodes: Map.new(), names: Map.new(), handles: Map.new(), dirs: Map.new(), listings: Map.new(), blocks: Blocks.new(cache_mb), loading: Map.new(), last_ino: ROOT, last_fh: 0, last_gen: 0, cursor: 0, polled_ms: 0, synced_ms: 0, polling: false }
+    let m = Meta { nodes: Map.new(), names: Map.new(), handles: Map.new(), dirs: Map.new(), listings: Map.new(), blocks: Blocks.new(cache_mb), loading: Map.new(), last_ino: ROOT, last_fh: 0, last_gen: 0, cursor: 0, polled_ms: 0, synced_ms: 0, polling: false, tombstones: Map.new() }
     m.nodes.insert(ROOT, Node { key: "", dir: true, size: 0, mtime_ms: 0, etag: "", at_ms: 0, lookups: 1, local: false, gen: 0 })
     m.names.insert("", ROOT)
     m
