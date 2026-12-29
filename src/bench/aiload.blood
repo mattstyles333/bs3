@@ -264,7 +264,7 @@ priv fn ai_get(mut c: Client, o: Op, pattern: [u8]) -> ExecOut needs { std.sys.N
     let out = ExecOut { err: "", mismatch: false, ttfb_us: 0, bytes: o.len.to_u64() }
     let left = head.length
     while left > 0 {
-        let chunk = http_take(mut c.conn, 262144) catch {
+        let chunk = http_take(mut c.conn, std.num.min(left, 262144)) catch {
             Prob { why } => return exec_err(why),
         }
         if chunk.is_empty() {
@@ -610,8 +610,9 @@ pub fn aiload_main(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys
     let created = client_do(mut boot_c, "PUT", "/aibench", "", [], false)
     match created {
         .Ok(pair) => {
-            let _b = client_read_body(mut boot_c, pair.0) catch { Prob { .. } => [] }
-            let _ = _b
+            if pair.0.status / 100 != 2 && pair.0.status != 409 {
+                err_line(status_err(pair.0, pair.1, "PUT", "/aibench"))
+            }
         }
         .Err(e) => err_line("create bucket: ${e.why}"),
     }
