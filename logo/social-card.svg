@@ -85,10 +85,10 @@
 
   <!-- Three evergreen stat pills -->
   <g transform="translate(92 464)">
-    <!-- Pill 1: 8.2 MiB Binary -->
+    <!-- Pill 1: 8.3 MiB Binary -->
     <rect x="0" y="0" width="182" height="46" rx="23" fill="#151d29" stroke="#2b3545" stroke-width="1.5"/>
     <circle cx="24" cy="23" r="5" fill="#e63946"/>
-    <text x="39" y="28.5" font-family="Liberation Mono, DejaVu Sans Mono, monospace" font-size="15.5" font-weight="700" fill="#f8fafc">8.2 MiB Binary</text>
+    <text x="39" y="28.5" font-family="Liberation Mono, DejaVu Sans Mono, monospace" font-size="15.5" font-weight="700" fill="#f8fafc">8.3 MiB Binary</text>
 
     <!-- Pill 2: Written in Blood -->
     <rect x="198" y="0" width="200" height="46" rx="23" fill="#151d29" stroke="#2b3545" stroke-width="1.5"/>

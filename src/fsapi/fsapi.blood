@@ -7,7 +7,7 @@ pub const MAX_BATCH: u64 = 256
 pub const MAX_RENAME_KEYS: u32 = 1000
 pub const MAX_LIST: u32 = 1000
 pub const MAX_CHANGES: u32 = 8192
-pub const RELEASE: str = "0.3.0"
+pub const RELEASE: str = "0.4.0"
 pub const CONTENT_TYPE: str = "application/json"
 
 pub struct Stat { pub bucket: str, pub keys: Vec<Vec<u8>> }

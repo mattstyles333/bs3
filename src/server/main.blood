@@ -1,7 +1,7 @@
 namespace server
 
 /// A release that raises `control.LEVEL` gets a new number too: all machines on one release turn the new formats on.
-pub const RELEASE: str = "0.3.0"
+pub const RELEASE: str = "0.4.0"
 
 priv const LOST: str = "s0: this machine's Raft log is gone. It doesn't vote and serves no clients, but its disks still do.\ns0: if most other voters still work, it gets a new vote by itself. If they have lost theirs too: s0 restore --dry-run looks at what is there, and s0 restore brings it back"
 
