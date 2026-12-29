@@ -1,0 +1,12 @@
+Package {
+    name: "speed"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "gc" }
+        Dep { name: "lifecycle" }
+        Dep { name: "meta" }
+        Dep { name: "migrate", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Env, .Stdio, .Tty] }
+        Dep { name: "repair" }
+        Dep { name: "wire", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Env, .Stdio, .Tty] }
+    ]
+}

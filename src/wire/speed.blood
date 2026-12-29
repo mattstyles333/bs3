@@ -113,6 +113,6 @@ priv fn run() needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, 
     t.b.w.stop(mut t.b.poll)
 }
 
-pub fn main() -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Stdio } {
+pub fn bench() -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Stdio } {
     try { run()?; 0 } catch { e => { std.sys.Stdio.eprintln("$e"); 1 } }
 }

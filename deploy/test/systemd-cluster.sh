@@ -20,7 +20,20 @@ finish() {
 trap finish EXIT
 say() { echo "== $*"; }
 root() { on "$1" sh -c "set -a; . /etc/s0/root.env; exec s0 ${*:2}"; }
-client() { AWS_ACCESS_KEY_ID="$key" AWS_SECRET_ACCESS_KEY="$secret" python3 test/client.py "https://10.88.79.1$1:9443" "$work/ca.crt" "$2" "$work/notes"; }
+tools() {
+    if [ -n "${BS3_TOOLS:-}" ]; then printf '%s\n' "$BS3_TOOLS"; return; fi
+    local bin="../.blood/tools"
+    if [ ! -x "$bin" ]; then
+        mkdir -p ../.blood
+        PATH="$HOME/.blood/bin:$PATH" blood build tools.main --release -o "$bin" >&2
+    fi
+    printf '%s\n' "$bin"
+}
+client() {
+    local bin
+    bin="$(tools)"
+    AWS_ACCESS_KEY_ID="$key" AWS_SECRET_ACCESS_KEY="$secret" "$bin" deploy-client "https://10.88.79.1$1:9443" "$work/ca.crt" "$2" "$work/notes"
+}
 safe() { grep -q '^OK' "$work/status" && grep -q 'any one machine may be lost' "$work/status" && ! grep -q '^moving' "$work/status"; }
 ready() { for i in "$@"; do for _ in $(seq 150); do on "$i" s0 health ready >/dev/null 2>&1 && on "$i" bash -c '(exec 3<>/dev/tcp/127.0.0.1/9443)' 2>/dev/null && continue 2; sleep 0.2; done; echo "machine $i isn't ready" >&2; return 1; done; }
 disks() { on "$1" sh -c 'for i in 1 2; do mount -o loop /disks/$i.img /mnt/disk$i; done'; }

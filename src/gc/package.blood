@@ -1,7 +1,6 @@
 Package {
     name: "gc"
     version: "0.1.0"
-    entry: "gc.speed.main"
     deps: [
         Dep { name: "base" }
         Dep { name: "place" }

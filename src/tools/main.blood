@@ -1,0 +1,30 @@
+namespace tools
+
+priv fn usage() needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("usage: tools <logo [ROOT] | deploy-client URL CA (write|verify|load) FILE | read-object [SECRET ENVELOPE STORED [PART_ENVELOPE]]>")
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let args = std.os.args()
+    if args.is_empty() {
+        usage()
+        return 2
+    }
+    if args[0] == "logo" {
+        let root = if args.len() >= 2 { args[1].clone() } else { "." }
+        return match logo.write(root) {
+            .Ok(_) => 0,
+            .Err(why) => { std.sys.Stdio.eprintln("logo: $why"); 1 },
+        }
+    }
+    if args[0] == "read-object" {
+        return read_object.run(args[1..])
+    }
+    if args[0] == "deploy-client" {
+        return provide { std.sys.TlsRoots.Test, http.DnsLookup, std.tasks.PoolTasks, http.Client.Reactor(deploy_client.client_config()) } {
+            deploy_client.main(args[1..])
+        }
+    }
+    usage()
+    2
+}

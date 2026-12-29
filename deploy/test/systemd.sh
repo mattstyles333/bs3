@@ -1,5 +1,5 @@
 #!/bin/bash
-# Needs Docker, loop devices, python3 with boto3, and a package from build.sh.
+# Needs Docker, loop devices, Blood, and a package from build.sh.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 # shellcheck disable=SC2012
@@ -23,7 +23,20 @@ refused() {
     grep -q -- "$want" "$work/said" || { echo "refused with other words: $*" >&2; cat "$work/said" >&2; exit 1; }
     echo "refused: $(tail -1 "$work/said")"
 }
-client() { AWS_ACCESS_KEY_ID="$key" AWS_SECRET_ACCESS_KEY="$secret" python3 test/client.py https://localhost:$port "$work/ca.crt" "$1" "$work/notes"; }
+tools() {
+    if [ -n "${BS3_TOOLS:-}" ]; then printf '%s\n' "$BS3_TOOLS"; return; fi
+    local bin="../.blood/tools"
+    if [ ! -x "$bin" ]; then
+        mkdir -p ../.blood
+        PATH="$HOME/.blood/bin:$PATH" blood build tools.main --release -o "$bin" >&2
+    fi
+    printf '%s\n' "$bin"
+}
+client() {
+    local bin
+    bin="$(tools)"
+    AWS_ACCESS_KEY_ID="$key" AWS_SECRET_ACCESS_KEY="$secret" "$bin" deploy-client "https://localhost:$port" "$work/ca.crt" "$1" "$work/notes"
+}
 booted() { for _ in $(seq 150); do case "$(on systemctl is-system-running 2>/dev/null)" in running | degraded) return ;; esac; sleep 0.2; done; echo "systemd didn't start" >&2; return 1; }
 mount_disks() { for i in "$@"; do on mount -o loop "/disks/$i.img" "/mnt/disk$i"; done; }
 

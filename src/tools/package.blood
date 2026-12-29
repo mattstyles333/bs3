@@ -1,0 +1,11 @@
+Package {
+    name: "tools"
+    version: "0.1.0"
+    entry: "tools.main"
+    deps: [
+        Dep { name: "base" }
+        Dep { name: "auth" }
+        Dep { name: "coding" }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty] }
+    ]
+}
