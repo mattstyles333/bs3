@@ -58,7 +58,7 @@ fn Vfs.delete_async_held(v: Vfs, parent: u64, ino: u64, n: Node) -> (str, bool) 
             for x in l.items { if x.key != gone { left.push(Item { key: x.key.clone(), dir: x.dir, size: x.size, mtime_ms: x.mtime_ms, etag: x.etag.clone() }) } }
         }
         m.unnamed(n.key)
-        m.delete_epoch += 1
+        m.mark_deleted(gone)
         let c = m.tombstones.lookup(gone) ?? 0
         m.tombstones.insert(gone.clone(), c + 1)
         if m.nodes.lookup(ino) is .Some(x) {
@@ -93,7 +93,7 @@ fn Vfs.delete_held(v: Vfs, parent: u64, ino: u64, n: Node) -> bool needs { base.
             for x in l.items { if x.key != gone { left.push(Item { key: x.key.clone(), dir: x.dir, size: x.size, mtime_ms: x.mtime_ms, etag: x.etag.clone() }) } }
         }
         m.unnamed(n.key)
-        m.delete_epoch += 1
+        m.mark_deleted(gone)
         let others = !left.is_empty()
         // The listing stays as old as it was, less the name that went.
         if others { m.listings.insert(parent, Listing { items: move left, at_ms: at }) }
@@ -222,6 +222,8 @@ fn Vfs.move_held(v: Vfs, gate: u64, ino: u64, there_ino: u64, n: Node, to: str, 
         else {
             v.wait_inode(ino)
             if there_ino != 0 { v.wait_inode(there_ino) }
+            let cur_there = v.meta.with { mut m => m.names.lookup(to) ?? 0 }
+            if cur_there != 0 && cur_there != there_ino { v.wait_inode(cur_there) }
         }
         v.drain_deletes()?
         v.check_fenced(dest, n.dir)?

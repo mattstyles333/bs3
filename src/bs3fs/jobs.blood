@@ -260,8 +260,8 @@ fn Vfs.finish_deleted_batch(v: Vfs, keys: Vec<str>, dirs: Map<str, bool>) needs 
         }
     }
     v.meta.with { mut m =>
-        m.delete_epoch += 1
         for k in keys {
+            m.mark_deleted(k)
             if m.tombstones.lookup(k) is .Some(c) {
                 if c <= 1 { let _ = m.tombstones.remove(k) }
                 else { m.tombstones.insert(k.clone(), c - 1) }
