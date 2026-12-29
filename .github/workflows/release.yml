@@ -59,10 +59,19 @@ jobs:
         run: |
           set -euo pipefail
           OWNER="${GITHUB_REPOSITORY_OWNER,,}"
-          docker tag "bs3:$VERSION" "ghcr.io/${OWNER}/bs3:$VERSION"
-          docker tag "bs3:$VERSION" "ghcr.io/${OWNER}/bs3:latest"
-          docker push "ghcr.io/${OWNER}/bs3:$VERSION"
-          docker push "ghcr.io/${OWNER}/bs3:latest"
+          IMAGE="ghcr.io/${OWNER}/bs3"
+          docker build -t "${IMAGE}:${VERSION}" - <<EOF
+          FROM bs3:${VERSION}
+          LABEL org.opencontainers.image.source="https://github.com/${GITHUB_REPOSITORY}" \
+                org.opencontainers.image.licenses="Apache-2.0" \
+                org.opencontainers.image.title="BS3" \
+                org.opencontainers.image.version="${VERSION}"
+          EOF
+          docker push "${IMAGE}:${VERSION}"
+          if [[ "$VERSION" != *-* ]]; then
+            docker tag "${IMAGE}:${VERSION}" "${IMAGE}:latest"
+            docker push "${IMAGE}:latest"
+          fi
       - name: Stage release assets
         shell: bash
         run: |
@@ -83,7 +92,11 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
+          release_flag="--latest"
+          if [[ "$VERSION" == *-* ]]; then
+            release_flag="--prerelease"
+          fi
           gh release create "$GITHUB_REF_NAME" release-assets/* \
             --title "BS3 $GITHUB_REF_NAME" \
             --generate-notes \
-            --latest
+            "$release_flag"
