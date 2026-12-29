@@ -96,6 +96,23 @@ fn xml_safe_key(s: str) -> bool {
 const DELETE_BATCH_MAX_KEYS: u64 = 1000
 const DELETE_BATCH_MAX_BYTES: u64 = 1_500_000
 
+/// True only for S3 errors that guarantee the server rejected the DELETE without executing it.
+fn is_definitive_delete_rejection(code: str) -> bool {
+    code == "AccessDenied"
+        || code == "InvalidArgument"
+        || code == "InvalidRequest"
+        || code == "MalformedXML"
+        || code == "MethodNotAllowed"
+        || code == "NotImplemented"
+        || code == "SignatureDoesNotMatch"
+        || code == "InvalidAccessKeyId"
+        || code == "ExpiredToken"
+        || code == "AccountProblem"
+        || code == "AllAccessDisabled"
+        || code == "NoSuchBucket"
+        || code == "KeyTooLongError"
+}
+
 /// Per-key outcome of `delete_many`, so partial successes are never replayed.
 pub struct DeleteOutcome {
     pub deleted: Vec<str>
@@ -185,13 +202,19 @@ pub fn Backend.delete_many(b: Backend, keys: Vec<str>) -> DeleteOutcome needs { 
                                 for k in chunk { out.uncertain.push(k.clone()) }
                                 if out.errno == 0 { out.errno = EIO }
                             } else {
-                                let err_keys: Map<str, i32> = Map.new()
+                                let rej_keys: Map<str, i32> = Map.new()
+                                let unc_keys: Map<str, i32> = Map.new()
                                 let malformed = for n in doc.kids {
                                     if n.name == "Error" {
                                         let ek = n.get_text("Key") ?? ""
                                         if ek.is_empty() { break true }
                                         let code = n.get_text("Code") ?? ""
-                                        err_keys.insert(move ek, if code == "AccessDenied" { EACCES } else { EIO })
+                                        let errno = if code == "AccessDenied" { EACCES } else { EIO }
+                                        if is_definitive_delete_rejection(code) {
+                                            rej_keys.insert(move ek, errno)
+                                        } else {
+                                            unc_keys.insert(move ek, errno)
+                                        }
                                     }
                                 } else { false }
                                 if malformed {
@@ -199,7 +222,10 @@ pub fn Backend.delete_many(b: Backend, keys: Vec<str>) -> DeleteOutcome needs { 
                                     if out.errno == 0 { out.errno = EIO }
                                 } else {
                                     for k in chunk {
-                                        if err_keys.lookup(k) is .Some(e) {
+                                        if unc_keys.lookup(k) is .Some(e) {
+                                            out.uncertain.push(k.clone())
+                                            if out.errno == 0 { out.errno = e }
+                                        } else if rej_keys.lookup(k) is .Some(e) {
                                             out.rejected.push(k.clone())
                                             if out.errno == 0 { out.errno = e }
                                         } else {

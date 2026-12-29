@@ -40,8 +40,6 @@ pub struct Vfs {
     drain_failed: std.sync.Atomic<bool>
     /// Serializes `drain_deletes` so concurrent callers wait on any active retry.
     drain_mu: std.sync.Mutex<u64>
-    /// Fast path: true once any DELETE has had an uncertain/timed-out outcome.
-    fenced_any: std.sync.Atomic<bool>
 }
 
 /// Asks the server which protocol it speaks, unless the mode says it.
@@ -65,11 +63,11 @@ pub fn Vfs.new(c: MountConfig) -> Vfs needs { base.Outbound, std.sys.Clock } fai
     }
     let gates: Vec<std.sync.Mutex<u64>> = []
     for i in 0..GATES { gates.push(std.sync.Mutex.new(i)) }
-    Vfs { config: c.clone(), backend, meta: std.sync.Mutex.new(move meta), writes: std.sync.Mutex.new<Map<u64, Stage>>(Map.new()), gates, jobs: std.sync.Channel.new(0), async_jobs: std.sync.Channel.new(1024), reads: std.sync.Channel.new(0), uploading: std.sync.Atomic.new(0u64), done: std.sync.Mutex.new<Map<u64, Done>>(Map.new()), ticks: std.sync.Channel.new(64), tickets: std.sync.Atomic.new(1u64), buffered: std.sync.Atomic.new(0u64), async_state: std.sync.Mutex.new(AsyncState.new()), commit_pending: std.sync.Atomic.new(0u64), del_state: std.sync.Mutex.new(DelState.new()), del_wake: std.sync.Channel.new(8), delete_pending: std.sync.Atomic.new(0u64), drain_failed: std.sync.Atomic.new(false), drain_mu: std.sync.Mutex.new(0u64), fenced_any: std.sync.Atomic.new(false) }
+    Vfs { config: c.clone(), backend, meta: std.sync.Mutex.new(move meta), writes: std.sync.Mutex.new<Map<u64, Stage>>(Map.new()), gates, jobs: std.sync.Channel.new(0), async_jobs: std.sync.Channel.new(1024), reads: std.sync.Channel.new(0), uploading: std.sync.Atomic.new(0u64), done: std.sync.Mutex.new<Map<u64, Done>>(Map.new()), ticks: std.sync.Channel.new(64), tickets: std.sync.Atomic.new(1u64), buffered: std.sync.Atomic.new(0u64), async_state: std.sync.Mutex.new(AsyncState.new()), commit_pending: std.sync.Atomic.new(0u64), del_state: std.sync.Mutex.new(DelState.new()), del_wake: std.sync.Channel.new(8), delete_pending: std.sync.Atomic.new(0u64), drain_failed: std.sync.Atomic.new(false), drain_mu: std.sync.Mutex.new(0u64) }
 }
 
 pub fn Vfs.close(move v: Vfs) {
-    let Vfs { config: _, backend, meta, writes, gates, jobs, async_jobs, reads, uploading: _, done, ticks, tickets: _, buffered: _, async_state, commit_pending: _, del_state, del_wake, delete_pending: _, drain_failed: _, drain_mu, fenced_any: _ } = v
+    let Vfs { config: _, backend, meta, writes, gates, jobs, async_jobs, reads, uploading: _, done, ticks, tickets: _, buffered: _, async_state, commit_pending: _, del_state, del_wake, delete_pending: _, drain_failed: _, drain_mu } = v
     std.Vec.drain_with(move gates) { move m => let _ = std.sync.Mutex.into_inner(move m) }
     backend.close()
     std.sync.Channel.release(move jobs)
@@ -162,22 +160,30 @@ fn Vfs.fresh(v: Vfs, ino: u64, force: bool) -> Node needs { base.Outbound, std.s
     let now = wall_ms()
     if v.config.async_writes && (v.meta.with { mut m => m.tombstones.contains(v.full(n.key)) }) { fail FsErr { errno: ENOENT } }
     if ino == ROOT || n.local || n.dir || (!force && now < n.at_ms + v.config.attr_ttl_s * 1000) { return n }
-    let (named, del_epoch, reset_epoch) = v.meta.with { mut m => (m.named(ino, n.key), m.delete_epoch, m.delete_reset_epoch) }
-    if !named { return n }
-    let found = v.stat(n.key)?
-    v.meta.with { mut m =>
-        if v.config.async_writes && m.was_deleted_since(v.full(n.key), del_epoch, reset_epoch) {
-            if m.tombstones.contains(v.full(n.key)) || !m.named(ino, n.key) { fail FsErr { errno: ENOENT } }
-            return m.node(ino)?
+    let attempt: u64 = 0
+    loop {
+        let (named, del_epoch, reset_epoch) = v.meta.with { mut m => (m.named(ino, n.key), m.delete_epoch, m.delete_reset_epoch) }
+        if !named { return n }
+        let found = v.stat(n.key)?
+        let retry = false
+        let res: Option<Node> = v.meta.with { mut m =>
+            if v.config.async_writes && m.was_deleted_since(v.full(n.key), del_epoch, reset_epoch) {
+                if m.tombstones.contains(v.full(n.key)) || !m.named(ino, n.key) { fail FsErr { errno: ENOENT } }
+                if !force { return .Some(m.node(ino)?) }
+                if attempt < 8 { retry = true; return .None }
+                fail FsErr { errno: EIO }
+            }
+            let cur = m.node(ino)?
+            if cur.local || cur.key != n.key { return .Some(cur) }
+            if found is .Some(x) && !x.dir {
+                let _ = m.intern(n.key, x, now)
+                return .Some(m.node(ino)?)
+            }
+            m.unnamed(n.key)
+            fail FsErr { errno: ENOENT }
         }
-        let cur = m.node(ino)?
-        if cur.local || cur.key != n.key { return cur }
-        if found is .Some(x) && !x.dir {
-            let _ = m.intern(n.key, x, now)
-            return m.node(ino)?
-        }
-        m.unnamed(n.key)
-        fail FsErr { errno: ENOENT }
+        if retry { attempt += 1; continue }
+        if res is .Some(x) { return x }
     }
 }
 
@@ -226,8 +232,9 @@ fn Vfs.find(v: Vfs, parent: u64, name: str) -> Option<u64> needs { base.Outbound
         let retry = false
         let out: Option<u64> = v.meta.with { mut m =>
             if v.config.async_writes && m.was_deleted_since(full, del_epoch, reset_epoch) {
-                if !m.tombstones.contains(full) && attempt < 4 { retry = true }
-                return .None
+                if m.tombstones.contains(full) { return .None }
+                if attempt < 8 { retry = true; return .None }
+                fail FsErr { errno: EIO }
             }
             if found is .Some(x) { return .Some(m.intern(key, x, now)) }
             if m.names.lookup(key) is .Some(ino) && m.nodes.lookup(ino) is .Some(n) && n.local { return .Some(ino) }
@@ -369,8 +376,9 @@ pub fn Vfs.readdir(v: Vfs, ino: u64, fh: u64, offset: u64, plus: bool, max_entri
     let n = v.node(ino)?
     let held = v.meta.with { mut m => m.dirs.contains(fh) }
     if offset == 0 || !held {
+        let (del_epoch, reset_epoch) = v.meta.with { mut m => (m.delete_epoch, m.delete_reset_epoch) }
         let items = v.names_in(ino)?
-        v.meta.with { mut m => m.dirs.insert(fh, move items) }
+        v.meta.with { mut m => m.dirs.insert(fh, DirSnap { items: move items, del_epoch, reset_epoch }) }
     }
     let now = wall_ms()
     v.meta.with { mut m =>
@@ -381,14 +389,20 @@ pub fn Vfs.readdir(v: Vfs, ino: u64, fh: u64, offset: u64, plus: bool, max_entri
             out.push(FsDirEntry { ino: if at == 0 { ino } else { up }, offset: at + 1, kind: 4, name: if at == 0 { "." } else { ".." }, attr: .None })
             at += 1
         }
-        let count = if m.dirs.get_view(fh) is .Some(d) { d.len() } else { 0 }
+        let (count, snap_del_epoch, snap_reset_epoch) = if m.dirs.get_view(fh) is .Some(d) { (d.items.len(), d.del_epoch, d.reset_epoch) } else { (0u64, 0u64, 0u64) }
+        let reset_changed = v.config.async_writes && m.delete_reset_epoch != snap_reset_epoch
         while at >= 2 && at - 2 < count && out.len() < max_entries {
-            let .Some(all) = m.dirs.get_view(fh) else { break }
-            let .Some(x) = all.get_cloned(at - 2) else { break }
+            let .Some(d) = m.dirs.get_view(fh) else { break }
+            let .Some(x) = d.items.get_cloned(at - 2) else { break }
             let key = if n.key.is_empty() { x.key.clone() } else { "${n.key}/${x.key}" }
+            let full = v.full(key)
+            if v.config.async_writes && (m.tombstones.contains(full) || (m.deleted_at.lookup(full) ?? 0) > snap_del_epoch) {
+                at += 1
+                continue
+            }
             let child = m.names.lookup(key) ?? UNKNOWN_INO
             let attr: Option<FsAttr> = .None
-            if plus {
+            if plus && !reset_changed {
                 child = m.intern(key, x, now)
                 m.counted(child)
                 if m.nodes.lookup(child) is .Some(c) { attr = .Some(v.attr(child, c)) }
@@ -426,28 +440,39 @@ pub fn Vfs.open(v: Vfs, ino: u64, flags: u32) -> FsOpen needs { base.Outbound, s
 pub fn Vfs.create(v: Vfs, parent: u64, name: str, mode: u32, flags: u32) -> (FsEntry, FsOpen) needs { base.Outbound, std.sys.Clock } fails { FsErr } {
     v.writable()?
     let key = child_of(v.node(parent)?.key, name)?
-    if v.config.async_writes {
-        v.check_fenced(v.full(key), false)?
-        v.check_fenced(v.dir_prefix(key), false)?
-        let tomb = v.meta.with { mut m => m.tombstones.contains(v.full(key)) }
-        if tomb {
-            v.drain_deletes()?
-            v.check_fenced(v.full(key), false)?
-            v.check_fenced(v.dir_prefix(key), false)?
+    let full = v.full(key)
+    let dir_p = v.dir_prefix(key)
+    let ino: u64 = loop {
+        if v.config.async_writes {
+            let tomb = v.meta.with { mut m =>
+                if m.is_fenced(full, false) || m.is_fenced(dir_p, false) { fail FsErr { errno: EIO } }
+                m.tombstones.contains(full)
+            }
+            if tomb {
+                v.drain_deletes()?
+                continue
+            }
         }
-    }
-    let found = v.find(parent, name)?
-    if found is .Some(ino) {
-        if (flags & 128) != 0 { fail FsErr { errno: EEXIST } }
-        let open = v.open(ino, flags)?
-        return (v.hand_out(ino)?, open)
-    }
-    let now = wall_ms()
-    let ino = v.meta.with { mut m =>
-        let ino = m.intern(key, Item { key: "", dir: false, size: 0, mtime_ms: now, etag: "" }, now)
-        if m.nodes.lookup(ino) is .Some(n) { n.local = true; n.write_gen = m.new_write_gen(); m.nodes.insert(ino, move n) }
-        m.touched(key)
-        ino
+        let found = v.find(parent, name)?
+        if found is .Some(existing) {
+            if (flags & 128) != 0 { fail FsErr { errno: EEXIST } }
+            let open = v.open(existing, flags)?
+            return (v.hand_out(existing)?, open)
+        }
+        let now = wall_ms()
+        let res: Option<u64> = v.meta.with { mut m =>
+            if v.config.async_writes {
+                if m.is_fenced(full, false) || m.is_fenced(dir_p, false) { fail FsErr { errno: EIO } }
+                if m.tombstones.contains(full) { return .None }
+            }
+            let id = m.intern(key, Item { key: "", dir: false, size: 0, mtime_ms: now, etag: "" }, now)
+            let _ = m.deleted_at.remove(full)
+            if m.nodes.lookup(id) is .Some(n) { n.local = true; n.write_gen = m.new_write_gen(); m.nodes.insert(id, move n) }
+            m.touched(key)
+            .Some(id)
+        }
+        if res is .Some(id) { break id }
+        v.drain_deletes()?
     }
     v.gates[ino % GATES].with { mut _g => v.keep(ino, Stage.empty(true)) }
     let fh = v.handle(ino, true)
@@ -622,6 +647,13 @@ fn Vfs.read_ahead(v: Vfs, key: str, last: BlockKey, size: u64) {
 fn Vfs.take_stage(v: Vfs, ino: u64, offset: u64) -> Stage needs { base.Outbound, std.sys.Clock } fails { FsErr } {
     if v.take(ino) is .Some(s) { return move s }
     let n = v.node(ino)?
+    if v.config.async_writes {
+        let prior = v.async_state.with { mut a =>
+            let kerr = a.failed_keys.lookup(n.key) ?? 0
+            if kerr != 0 { kerr } else { a.errors.lookup(ino) ?? 0 }
+        }
+        if prior != 0 { fail FsErr { errno: prior } }
+    }
     if n.size >= PART && offset >= n.size { return v.backend.resume(v.full(n.key), n.size)? }
     let s = Stage.empty(false)
     if n.size > 0 {

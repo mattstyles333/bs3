@@ -53,16 +53,16 @@ struct DelItem { key: str, dir: str }
 
 struct DelState {
     queue: Vec<DelItem>
-    /// Keys whose batched DELETE failed; tombstones stay active until a retry succeeds.
+    /// Keys whose batched DELETE was definitively rejected; safe to retry while tombstones stay active.
     failed: Vec<DelItem>
-    /// Full object keys whose DELETE had an uncertain/timed-out outcome. Never cleared for mount lifetime.
-    fenced: Map<str, bool>
+    /// Sticky errno set once any DELETE has an uncertain outcome; never cleared for mount lifetime.
+    uncertain_errno: i32
     draining: bool
     stopped: bool
 }
 
 fn DelState.new() -> DelState {
-    DelState { queue: [], failed: [], fenced: Map.new(), draining: false, stopped: false }
+    DelState { queue: [], failed: [], uncertain_errno: 0, draining: false, stopped: false }
 }
 
 /// Number of background workers needed for this mount config.
@@ -201,8 +201,8 @@ fn Vfs.delete_loop(v: Vfs) needs { base.Outbound, std.sys.Clock } {
     }
 }
 
-/// Applies per-key `DeleteOutcome`: finishes confirmed deletes, keeps rejected/uncertain in `d.failed`,
-/// and permanently fences uncertain keys so recreated replacements cannot be deleted by a late request.
+/// Applies per-key `DeleteOutcome`: finishes confirmed deletes, queues only definitively-rejected keys
+/// in `d.failed` for retry, and permanently fences uncertain keys in `v.meta` without ever replaying them.
 fn Vfs.apply_delete_outcome(v: Vfs, out: DeleteOutcome, dir_by_key: Map<str, str>) needs { base.Outbound, std.sys.Clock } {
     if !out.deleted.is_empty() {
         let dirs: Map<str, bool> = Map.new()
@@ -213,35 +213,24 @@ fn Vfs.apply_delete_outcome(v: Vfs, out: DeleteOutcome, dir_by_key: Map<str, str
     }
     if !out.rejected.is_empty() || !out.uncertain.is_empty() {
         let errno = if out.errno != 0 { out.errno } else { EIO }
-        v.async_state.with { mut a => if a.last_error == 0 { a.last_error = errno } }
-        let fence_any = !out.uncertain.is_empty()
+        if !out.uncertain.is_empty() {
+            v.meta.with { mut m =>
+                for k in out.uncertain {
+                    m.fenced.insert(k.clone(), true)
+                }
+            }
+        }
         v.del_state.with { mut d =>
             for k in out.rejected {
                 let dir = dir_by_key.lookup(k) ?? ""
                 d.failed.push(DelItem { key: k.clone(), dir })
             }
-            for k in out.uncertain {
-                let dir = dir_by_key.lookup(k) ?? ""
-                d.failed.push(DelItem { key: k.clone(), dir })
-                d.fenced.insert(k.clone(), true)
+            if !out.uncertain.is_empty() && d.uncertain_errno == 0 {
+                d.uncertain_errno = errno
             }
         }
-        if fence_any { v.fenced_any.store(true, .Release) }
+        v.async_state.with { mut a => if a.last_error == 0 { a.last_error = errno } }
     }
-}
-
-/// Fails with `EIO` if `full` (or, for directories, any key under prefix `full`) has a permanently fenced uncertain delete.
-fn Vfs.check_fenced(v: Vfs, full: str, is_dir: bool) fails { FsErr } {
-    if !v.fenced_any.load(.Acquire) { return }
-    let hit = v.del_state.with { mut d =>
-        if d.fenced.contains(full) { return true }
-        if is_dir {
-            for k in d.fenced.keys_view() {
-                if k.starts_with(full) { break true }
-            } else { false }
-        } else { false }
-    }
-    if hit { fail FsErr { errno: EIO } }
 }
 
 /// Runs `keep_dir` for emptied dirs, clears tombstones, and invalidates affected listings after a confirmed delete.
@@ -290,7 +279,7 @@ fn Vfs.wait_all_commits(v: Vfs) {
 }
 
 /// Serialized under `v.drain_mu`: wakes deleter in drain mode, waits until queued/in-flight deletes finish,
-/// and retries only unconfirmed keys. Confirmed-deleted keys are never replayed; uncertain keys remain fenced.
+/// retries only definitively-rejected keys, and fails closed if any uncertain delete has occurred.
 fn Vfs.drain_deletes(v: Vfs) needs { base.Outbound, std.sys.Clock } fails { FsErr } {
     if !v.config.async_writes { return }
     v.drain_mu.with { mut _dm =>
@@ -303,18 +292,21 @@ fn Vfs.drain_deletes(v: Vfs) needs { base.Outbound, std.sys.Clock } fails { FsEr
             }
         }
         let failed: Vec<DelItem> = v.del_state.with { mut d => std.mem.replace(mut d.failed, []) }
-        if failed.is_empty() { return }
-        let keys: Vec<str> = Vec.with_capacity(failed.len())
-        let dir_by_key: Map<str, str> = Map.new()
-        for item in failed {
-            keys.push(item.key.clone())
-            if !item.dir.is_empty() { dir_by_key.insert(item.key.clone(), item.dir.clone()) }
+        if !failed.is_empty() {
+            let keys: Vec<str> = Vec.with_capacity(failed.len())
+            let dir_by_key: Map<str, str> = Map.new()
+            for item in failed {
+                keys.push(item.key.clone())
+                if !item.dir.is_empty() { dir_by_key.insert(item.key.clone(), item.dir.clone()) }
+            }
+            let out = v.backend.delete_many(keys)
+            let still_failed = !out.rejected.is_empty() || !out.uncertain.is_empty()
+            let errno = if out.errno != 0 { out.errno } else { EIO }
+            v.apply_delete_outcome(out, dir_by_key)
+            if still_failed { fail FsErr { errno } }
         }
-        let out = v.backend.delete_many(keys)
-        let still_failed = !out.rejected.is_empty() || !out.uncertain.is_empty()
-        let errno = if out.errno != 0 { out.errno } else { EIO }
-        v.apply_delete_outcome(out, dir_by_key)
-        if still_failed { fail FsErr { errno } }
+        let unc = v.del_state.with { mut d => d.uncertain_errno }
+        if unc != 0 { fail FsErr { errno: unc } }
     }
 }
 

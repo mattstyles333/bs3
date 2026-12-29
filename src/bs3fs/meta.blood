@@ -13,13 +13,15 @@ struct Handle { ino: u64, write: bool, next: u64, streak: u64 }
 
 struct Listing { items: Vec<Item>, at_ms: u64 }
 
+struct DirSnap { items: Vec<Item>, del_epoch: u64, reset_epoch: u64 }
+
 /// Everything the workers share, except the write buffers. Never held during a request to the server.
 struct Meta {
     nodes: Map<u64, Node>
     names: Map<str, u64>
     handles: Map<u64, Handle>
     /// Open directories: what `readdir` returns for one handle stays the same while it is read.
-    dirs: Map<u64, Vec<Item>>
+    dirs: Map<u64, DirSnap>
     listings: Map<u64, Listing>
     blocks: Blocks
     /// The windows on their way, by cache key, with the inode.
@@ -38,6 +40,8 @@ struct Meta {
     polling: bool
     /// Full object keys deleted locally whose batched S3 DELETE has not finished yet (refcounted).
     tombstones: Map<str, u64>
+    /// Full object keys whose DELETE had an uncertain outcome. Stored alongside tombstones/names for atomic checks.
+    fenced: Map<str, bool>
     /// Bumped whenever listings are invalidated so late LIST answers never repopulate stale caches.
     list_epoch: u64
     /// Bumped whenever a delete or rename removes/moves a key so late STAT answers never resurrect it.
@@ -49,7 +53,7 @@ struct Meta {
 }
 
 fn Meta.new(cache_mb: u64) -> Meta {
-    let m = Meta { nodes: Map.new(), names: Map.new(), handles: Map.new(), dirs: Map.new(), listings: Map.new(), blocks: Blocks.new(cache_mb), loading: Map.new(), last_ino: ROOT, last_fh: 0, last_gen: 0, last_write_gen: 0, cursor: 0, polled_ms: 0, synced_ms: 0, polling: false, tombstones: Map.new(), list_epoch: 0, delete_epoch: 0, deleted_at: Map.new(), delete_reset_epoch: 0 }
+    let m = Meta { nodes: Map.new(), names: Map.new(), handles: Map.new(), dirs: Map.new(), listings: Map.new(), blocks: Blocks.new(cache_mb), loading: Map.new(), last_ino: ROOT, last_fh: 0, last_gen: 0, last_write_gen: 0, cursor: 0, polled_ms: 0, synced_ms: 0, polling: false, tombstones: Map.new(), fenced: Map.new(), list_epoch: 0, delete_epoch: 0, deleted_at: Map.new(), delete_reset_epoch: 0 }
     m.nodes.insert(ROOT, Node { key: "", dir: true, size: 0, mtime_ms: 0, etag: "", at_ms: 0, lookups: 1, local: false, gen: 0, write_gen: 0 })
     m.names.insert("", ROOT)
     m
@@ -136,6 +140,17 @@ fn Meta.was_deleted_since(m: Meta, full: str, del_epoch: u64, reset_epoch: u64) 
     if m.tombstones.contains(full) { return true }
     if m.delete_reset_epoch != reset_epoch { return true }
     if m.deleted_at.lookup(full) is .Some(at) && at > del_epoch { return true }
+    false
+}
+
+fn Meta.is_fenced(m: Meta, full: str, is_dir: bool) -> bool {
+    if m.fenced.is_empty() { return false }
+    if m.fenced.contains(full) { return true }
+    if is_dir {
+        for k in m.fenced.keys_view() {
+            if k.starts_with(full) { return true }
+        }
+    }
     false
 }
 
