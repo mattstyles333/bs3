@@ -95,7 +95,7 @@ fn ensure_venv(repo: str, cache: str) -> str needs { std.sys.Host } fails { Fail
 
 fn ceph_suite(cache: str) -> str needs { std.sys.Host } fails { Failure } {
     let home = "$cache/ceph"
-    let suite = "$home/src/tname/rgw/s3-tests"
+    let suite = "$home/src/test/rgw/s3-tests"
     let there = try { std.sys.Fs.exists("$suite/pytest.ini")? } catch { std.sys.IoError { .. } => false }
     if there { return suite }
     say("fetching the Ceph suite")
@@ -104,7 +104,7 @@ fn ceph_suite(cache: str) -> str needs { std.sys.Host } fails { Failure } {
     let steps: Vec<Vec<str>> = [
         ["init", "-q"],
         ["remote", "add", "origin", "https://github.com/ceph/ceph"],
-        ["sparse-checkout", "set", "src/tname/rgw/s3-tests"],
+        ["sparse-checkout", "set", "src/test/rgw/s3-tests"],
         ["fetch", "-q", "--depth", "1", "--filter=blob:none", "origin", CEPH_COMMIT],
         ["checkout", "-q", "FETCH_HEAD"],
     ]
@@ -271,7 +271,7 @@ pub fn run_s3(server: Server, servers: Servers, out: str, only: str, accept: boo
         if hay.contains(want) { chosen.push((move tname, move area)) }
     }
     if chosen.is_empty() {
-        say("s3: no required tname matches \"$only\"")
+        say("s3: no required test matches \"$only\"")
         return false
     }
     s3_runs(server, servers, suite, repo, python, chosen, out, accept)
