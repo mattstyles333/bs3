@@ -27,6 +27,10 @@ pub fn s3_signature(key: [u8; 32], stamp: str, scope: str, canonical: str) -> st
     std.enc.hex_32(std.crypto.hmac_sha256(key, text))
 }
 
+priv fn hex_upper(n: u64) -> u8 {
+    if n < 10 { (48 + n).to_u8() } else { (55 + n).to_u8() }
+}
+
 pub fn pct_encode(s: str) -> str {
     let out = std.bytes.Bytes.with_capacity(s.len() + 8)
     for i in 0..s.len() {
@@ -76,7 +80,7 @@ pub fn s3_dial(addr: str) -> HttpConn needs { std.sys.Net } fails { Prob } {
     HttpConn { fd: std.os.into_raw(move fd), buf: std.bytes.Bytes.with_capacity(4096) }
 }
 
-pub struct RespHead { pub status: u32, pub length: u64, pub etag: str }
+pub struct RespHead { pub status: u32, pub length: u64, pub etag: str, pub chunked: bool }
 
 pub struct HttpConn { pub fd: i32, pub buf: std.bytes.Bytes }
 
@@ -122,6 +126,7 @@ pub fn http_read_head(mut c: HttpConn) -> RespHead needs { std.sys.Net } fails {
     if status == 0 { fail Prob { why: "bad status code" } }
     let length: u64 = 0
     let etag: str = ""
+    let chunked = false
     for i in 1..lines.len() {
         let line = lines[i]
         if line.is_empty() { continue }
@@ -135,14 +140,98 @@ pub fn http_read_head(mut c: HttpConn) -> RespHead needs { std.sys.Net } fails {
                 value[1..value.len() - 1].clone()
             } else { value.clone() }
         } else if name == "transfer-encoding" {
-            if std.text.ascii_lower_str(value).contains("chunked") { fail Prob { why: "chunked response not supported" } }
+            if std.text.ascii_lower_str(value).contains("chunked") { chunked = true }
         }
     }
     c.buf.consume(end)
-    RespHead { status, length, etag }
+    RespHead { status, length, etag, chunked }
+}
+
+priv fn find_crlf(b: [u8]) -> Option<u64> {
+    if b.len() < 2 { return .None }
+    let i: u64 = 1
+    while i < b.len() {
+        if b[i] == '\n' && b[i - 1] == '\r' { return .Some(i - 1) }
+        i += 1
+    }
+    .None
+}
+
+priv fn http_read_crlf_line(mut c: HttpConn) -> str needs { std.sys.Net } fails { Prob } {
+    let at: u64 = 0
+    loop {
+        if find_crlf(c.buf.view_of()) is .Some(pos) { at = pos; break }
+        if c.buf.len() > 16_384 { fail Prob { why: "chunk line too large" } }
+        let n = http_fill(mut c, 8192)?
+        if n == 0 { fail Prob { why: "chunked answer ended early" } }
+    }
+    let line = std.text.from_utf8_lossy(c.buf.view_range(0, at))
+    c.buf.consume(at + 2)
+    line
+}
+
+priv fn parse_hex_u64(s: str) -> Option<u64> {
+    let trimmed = s.trim()
+    if trimmed.is_empty() { return .None }
+    let acc: u64 = 0
+    for i in 0..trimmed.len() {
+        let ch = trimmed.byte(i)
+        let d: u64 = if ch >= '0' && ch <= '9' {
+            (ch - '0').to_u64()
+        } else if ch >= 'a' && ch <= 'f' {
+            (ch - 'a').to_u64() + 10
+        } else if ch >= 'A' && ch <= 'F' {
+            (ch - 'A').to_u64() + 10
+        } else {
+            return .None
+        }
+        if acc > (std.u64.MAX >> 4) { return .None }
+        acc = (acc << 4) | d
+    }
+    .Some(acc)
+}
+
+priv fn http_read_exact(mut c: HttpConn, mut out: std.bytes.Bytes, count: u64) needs { std.sys.Net } fails { Prob } {
+    let left = count
+    while left > 0 {
+        if c.buf.is_empty() {
+            let want = std.num.min(left, 65_536)
+            let n = http_fill(mut c, want)?
+            if n == 0 { fail Prob { why: "chunked answer ended early" } }
+        }
+        let take = std.num.min(c.buf.len(), left)
+        out.push_bytes(c.buf.view_range(0, take))
+        c.buf.consume(take)
+        left -= take
+    }
+}
+
+priv fn http_read_chunked(mut c: HttpConn) -> Vec<u8> needs { std.sys.Net } fails { Prob } {
+    let out = std.bytes.Bytes.new()
+    loop {
+        let raw_line = http_read_crlf_line(mut c)?
+        let semi = std.text.find(raw_line, ";") catch { std.NotFound { .. } => raw_line.len() }
+        let size = match parse_hex_u64(raw_line[..semi]) {
+            .Some(v) => v,
+            .None => fail Prob { why: "bad chunk size" },
+        }
+        if size == 0 {
+            // Consume optional trailer headers until the terminating empty line.
+            loop {
+                let trailer = http_read_crlf_line(mut c)?
+                if trailer.is_empty() { break }
+            }
+            break
+        }
+        http_read_exact(mut c, mut out, size)?
+        let sep = http_read_crlf_line(mut c)?
+        if !sep.is_empty() { fail Prob { why: "bad chunk terminator" } }
+    }
+    std.bytes.Bytes.into_vec(move out)
 }
 
 pub fn http_read_body(mut c: HttpConn, resp: RespHead) -> Vec<u8> needs { std.sys.Net } fails { Prob } {
+    if resp.chunked { return http_read_chunked(mut c)? }
     let out = std.bytes.Bytes.with_capacity(resp.length)
     while out.len() < resp.length {
         if c.buf.is_empty() {

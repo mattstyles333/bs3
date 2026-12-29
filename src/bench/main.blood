@@ -22,7 +22,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
     if cmd == "aiload" { return provide { std.tasks.PoolTasks, Advise } { aiload_main(args[1..]) } }
     if cmd == "slow" { return provide { std.tasks.PoolTasks } { slow_main(args[1..]) } }
     if cmd == "fuse" { return fuse_main(args[1..]) }
-    if cmd == "upload-ref" { return upload_ref_main(args[1..]) }
+    if cmd == "upload-ref" { return provide { std.tasks.PoolTasks } { upload_ref_main(args[1..]) } }
     if cmd == "report" { return report_main(args[1..]) }
     if cmd == "chart" { return chart_main(args[1..]) }
     std.sys.Stdio.eprintln("bench: unknown command $cmd")

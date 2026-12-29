@@ -692,7 +692,7 @@ priv fn send_text(mut c: HttpConn, head: str, body: [u8]) needs { std.sys.Net } 
     let _ = ok
 }
 
-pub fn null_serve(addr: str) -> u8 needs { std.sys.Stdio, std.sys.Net } {
+pub fn null_serve(addr: str) -> u8 needs { std.sys.Stdio, std.sys.Net, std.tasks.Tasks } {
     let traces = generate(20261223, 20000)
     let sizes: Map<str, u64> = Map.new()
     for (_name, ops) in traces {
@@ -719,13 +719,30 @@ pub fn null_serve(addr: str) -> u8 needs { std.sys.Stdio, std.sys.Net } {
             return 1
         }
     }
-    loop (rc: u8 = 1) {
-        let fd = std.sys.Net.accept(listener) catch { std.sys.IoError { .. } => continue(rc) }
-        let conn = HttpConn { fd: std.os.into_raw(fd), buf: std.bytes.Bytes.with_capacity(8192) }
-        null_conn(move conn, sizes, pattern)
-        continue(rc)
-        break rc
+    let accept_mu = std.sync.Mutex.new(std.os.into_raw(move listener))
+    let stop = std.sync.Atomic.new(0u64)
+    std.tasks.parallel_for(16) { _ =>
+        loop {
+            if stop.load(.SeqCst) != 0 { break }
+            let accepted: Option<i32> = accept_mu.with { lfd =>
+                let l = std.os.from_raw(lfd)
+                let res: Option<i32> = try { .Some(std.os.into_raw(std.sys.Net.accept(l)?)) } catch { std.sys.IoError { .. } => .None }
+                let _ = std.os.into_raw(move l)
+                res
+            }
+            match accepted {
+                .Some(cfd) => {
+                    let conn = HttpConn { fd: cfd, buf: std.bytes.Bytes.with_capacity(8192) }
+                    null_conn(move conn, sizes, pattern)
+                }
+                .None => continue,
+            }
+        }
     }
+    let _ = std.sync.Atomic.into_inner(move stop)
+    let lfd = std.sync.Mutex.into_inner(move accept_mu)
+    std.sys.Net.close_quiet(std.os.from_raw(lfd))
+    0
 }
 
 priv fn null_conn(move conn: HttpConn, sizes: Map<str, u64>, pattern: [u8]) needs { std.sys.Net } {
