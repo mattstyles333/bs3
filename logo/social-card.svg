@@ -1,0 +1,103 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 640" width="1280" height="640" role="img" aria-label="BS3 — S3 Object Store + Built-in FUSE Mount">
+  <defs>
+    <pattern id="grid" width="48" height="48" patternUnits="userSpaceOnUse">
+      <path d="M 48 0 L 0 0 0 48" fill="none" stroke="#1b2433" stroke-width="1"/>
+    </pattern>
+    <radialGradient id="grid-fade" cx="68%" cy="48%" r="65%">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.75"/>
+      <stop offset="70%" stop-color="#ffffff" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#ffffff" stop-opacity="0"/>
+    </radialGradient>
+    <mask id="grid-mask">
+      <rect width="1280" height="640" fill="url(#grid-fade)"/>
+    </mask>
+    <radialGradient id="glow-blue" cx="79%" cy="62%" r="34%">
+      <stop offset="0%" stop-color="#3b82f6" stop-opacity="0.26"/>
+      <stop offset="60%" stop-color="#3b82f6" stop-opacity="0.06"/>
+      <stop offset="100%" stop-color="#3b82f6" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glow-red" cx="76%" cy="32%" r="30%">
+      <stop offset="0%" stop-color="#e63946" stop-opacity="0.24"/>
+      <stop offset="60%" stop-color="#e63946" stop-opacity="0.05"/>
+      <stop offset="100%" stop-color="#e63946" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="accent-bar" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#e63946"/>
+      <stop offset="48%" stop-color="#eef2f7"/>
+      <stop offset="100%" stop-color="#3b82f6"/>
+    </linearGradient>
+    <linearGradient id="ring-grad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#e63946" stop-opacity="0.35"/>
+      <stop offset="50%" stop-color="#2b3545" stop-opacity="0.5"/>
+      <stop offset="100%" stop-color="#3b82f6" stop-opacity="0.4"/>
+    </linearGradient>
+    <clipPath id="card-clip">
+      <rect x="24" y="24" width="1232" height="592" rx="28"/>
+    </clipPath>
+  </defs>
+
+  <!-- Base canvas -->
+  <rect width="1280" height="640" fill="#0f141c"/>
+
+  <!-- Subtle architectural grid -->
+  <rect width="1280" height="640" fill="url(#grid)" mask="url(#grid-mask)"/>
+
+  <!-- Ambient brand glows -->
+  <rect width="1280" height="640" fill="url(#glow-blue)"/>
+  <rect width="1280" height="640" fill="url(#glow-red)"/>
+
+  <!-- Framing border -->
+  <rect x="24" y="24" width="1232" height="592" rx="28" fill="none" stroke="#2b3545" stroke-width="2"/>
+  <rect x="24" y="24" width="1232" height="5" fill="url(#accent-bar)" clip-path="url(#card-clip)"/>
+
+  <!-- Subtle hero mark frame on right -->
+  <circle cx="990" cy="320" r="196" fill="#0f141c" fill-opacity="0.45" stroke="url(#ring-grad)" stroke-width="1.5"/>
+  <circle cx="990" cy="320" r="162" fill="none" stroke="#2b3545" stroke-width="1" stroke-dasharray="6 8" opacity="0.7"/>
+
+  <!-- Hero BS3 three-layer geometric mark (exact paths from logo/logo.svg) -->
+  <g transform="translate(804.4 134.4) scale(2.9)">
+    <path fill="#e63946" d="M64 19L108 43L64 67L20 43Z"/>
+    <path fill="#eef2f7" d="M20 51L64 75L108 51V64L64 88L20 64Z"/>
+    <path fill="#3b82f6" d="M20 72L64 96L108 72V85L64 109L20 85Z"/>
+  </g>
+
+  <!-- Left content column -->
+  <!-- Exact BS3 vector wordmark paths from logo/logo.svg -->
+  <g transform="translate(92 146)">
+    <!-- B -->
+    <path transform="translate(0 0) scale(2.05)" fill="#f8fafc" fill-rule="evenodd" d="M0 0H27C38 0 44.5 6.500 44.5 15.500C44.5 21.500 41.500 26 36.500 28.500C43 30.500 47 36 47 43.500C47 53.500 39.500 60 28 60H0ZM12.500 12V23.500H26C30 23.500 32 21.200 32 17.750S30 12 26 12ZM12.500 35V48H27C31.800 48 34.500 45.500 34.500 41.500S31.800 35 27 35Z"/>
+    <!-- S -->
+    <path transform="translate(123 0) scale(2.05)" fill="none" stroke="#f8fafc" stroke-width="12" d="M39.500 13.500C36 8.500 30 6 23 6C13.500 6 7 10.500 7 17.500C7 24.500 13 27.300 23.500 29.700C34.500 32.200 40 35.500 40 42.500C40 49.500 33 54 23 54C15.500 54 9 51 5 45.500"/>
+    <!-- 3 -->
+    <path transform="translate(246 0) scale(2.05)" fill="none" stroke="#e63946" stroke-width="12" d="M5.500 13.500C9 8.800 14.500 6 22 6C31 6 37 10.700 37 17.700C37 24.700 31 29.500 21.500 29.500H14M21.500 29.500C32 29.500 38.500 34.500 38.500 42C38.500 49.200 32 54 22 54C14.500 54 8.500 51.500 4.500 46.500"/>
+  </g>
+
+  <!-- Subtle rule under wordmark -->
+  <rect x="92" y="302" width="120" height="4" rx="2" fill="#e63946"/>
+  <rect x="220" y="302" width="52" height="4" rx="2" fill="#eef2f7"/>
+  <rect x="280" y="302" width="32" height="4" rx="2" fill="#3b82f6"/>
+
+  <!-- Primary tagline -->
+  <text x="92" y="368" font-family="Liberation Sans, DejaVu Sans, sans-serif" font-size="35" font-weight="700" fill="#f8fafc" letter-spacing="-0.5">S3 Object Store + Built-in FUSE Mount</text>
+
+  <!-- Supporting line -->
+  <text x="92" y="408" font-family="Liberation Sans, DejaVu Sans, sans-serif" font-size="22" font-weight="400" fill="#94a3b8">One binary for S3 storage, FUSE mounts, and static websites.</text>
+
+  <!-- Three evergreen stat pills -->
+  <g transform="translate(92 464)">
+    <!-- Pill 1: 8.2 MiB Binary -->
+    <rect x="0" y="0" width="182" height="46" rx="23" fill="#151d29" stroke="#2b3545" stroke-width="1.5"/>
+    <circle cx="24" cy="23" r="5" fill="#e63946"/>
+    <text x="39" y="28.5" font-family="Liberation Mono, DejaVu Sans Mono, monospace" font-size="15.5" font-weight="700" fill="#f8fafc">8.2 MiB Binary</text>
+
+    <!-- Pill 2: Written in Blood -->
+    <rect x="198" y="0" width="200" height="46" rx="23" fill="#151d29" stroke="#2b3545" stroke-width="1.5"/>
+    <circle cx="222" cy="23" r="5" fill="#eef2f7"/>
+    <text x="237" y="28.5" font-family="Liberation Mono, DejaVu Sans Mono, monospace" font-size="15.5" font-weight="700" fill="#f8fafc">Written in Blood</text>
+
+    <!-- Pill 3: Apache 2.0 -->
+    <rect x="414" y="0" width="146" height="46" rx="23" fill="#151d29" stroke="#2b3545" stroke-width="1.5"/>
+    <circle cx="438" cy="23" r="5" fill="#3b82f6"/>
+    <text x="453" y="28.5" font-family="Liberation Mono, DejaVu Sans Mono, monospace" font-size="15.5" font-weight="700" fill="#f8fafc">Apache 2.0</text>
+  </g>
+</svg>
