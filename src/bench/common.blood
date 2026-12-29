@@ -35,9 +35,8 @@ pub fn hex_u64(x: u64, width: u64) -> str {
 pub fn pad_u64(x: u64, width: u64) -> str {
     let digits = "$x"
     let out: str = ""
-    let missing = width - digits.len()
-    if missing > 0 {
-        for _ in 0..missing { out.push("0") }
+    if digits.len() < width {
+        for _ in 0..(width - digits.len()) { out.push("0") }
     }
     out.push(digits)
     out
@@ -51,9 +50,8 @@ pub fn pad_right(s: str, width: u64) -> str {
 
 pub fn pad_left(s: str, width: u64) -> str {
     let out: str = ""
-    let missing = width - s.len()
-    if missing > 0 {
-        for _ in 0..missing { out.push(" ") }
+    if s.len() < width {
+        for _ in 0..(width - s.len()) { out.push(" ") }
     }
     out.push(s)
     out
