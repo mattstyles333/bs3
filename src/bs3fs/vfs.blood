@@ -466,7 +466,6 @@ pub fn Vfs.create(v: Vfs, parent: u64, name: str, mode: u32, flags: u32) -> (FsE
                 if m.tombstones.contains(full) { return .None }
             }
             let id = m.intern(key, Item { key: "", dir: false, size: 0, mtime_ms: now, etag: "" }, now)
-            let _ = m.deleted_at.remove(full)
             if m.nodes.lookup(id) is .Some(n) { n.local = true; n.write_gen = m.new_write_gen(); m.nodes.insert(id, move n) }
             m.touched(key)
             .Some(id)

@@ -153,8 +153,6 @@ pub fn Vfs.mkdir(v: Vfs, parent: u64, name: str, mode: u32) -> FsEntry needs { b
     let now = wall_ms()
     let ino = v.meta.with { mut m =>
         let ino = m.intern(key, Item { key: "", dir: true, size: 0, mtime_ms: now, etag: "" }, now)
-        let _ = m.deleted_at.remove(dir_p)
-        let _ = m.deleted_at.remove(full)
         m.touched(key)
         ino
     }
@@ -292,7 +290,6 @@ fn Vfs.move_held(v: Vfs, gate: u64, ino: u64, there_ino: u64, n: Node, to: str, 
     }
     v.meta.with { mut m =>
         m.moved(n.key, to)
-        let _ = m.deleted_at.remove(dest)
         m.expire(ino)
     }
 }
