@@ -17,11 +17,11 @@ priv fn slow_quantile_ms(sorted_us: [u64], q: f64) -> f64 {
     sorted_us[at].to_f64() / 1000.0
 }
 
-priv fn slow_read_phase(cfg: SlowCfg, small: [u8], begin_ns: u64, stop_at_ns: u64, done: std.sync.Atomic<u64>, failures: std.sync.Atomic<u64>, noted: std.sync.Atomic<u64>, peak: std.sync.Atomic<u64>) -> Vec<u64> needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Clock } {
+priv fn slow_read_phase(cfg: SlowCfg, small: [u8], begin_ns: u64, stop_at_ns: u64, done: view std.sync.Shared<std.sync.Atomic<u64>>, failures: view std.sync.Shared<std.sync.Atomic<u64>>, noted: view std.sync.Shared<std.sync.Atomic<u64>>, peak: view std.sync.Shared<std.sync.Atomic<u64>>) -> Vec<u64> needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Clock } {
     let lags: Vec<u64> = []
     let cl = Client.new(S3Auth { host: cfg.addr.clone(), access: cfg.access.clone(), secret: cfg.secret.clone(), aws_region: "us-east-1" }) catch {
         Prob { why } => {
-            let _ = failures.fetch_add(1, .SeqCst)
+            std.sync.Shared.with(failures) { s => { let _ = s.fetch_add(1, .SeqCst) } }
             note_once(noted, why)
             return lags
         }
@@ -29,38 +29,40 @@ priv fn slow_read_phase(cfg: SlowCfg, small: [u8], begin_ns: u64, stop_at_ns: u6
     let c = cl
     let n: u64 = 0
     loop {
-        if done.load(.SeqCst) == 1 { break }
+        if (std.sync.Shared.with(done) { s => s.load(.SeqCst) }) == 1 { break }
         if stop_at_ns != std.u64.MAX && now_ns() >= stop_at_ns { break }
         if cfg.pid_text != "0" {
             let mb = proc_rss_mb(cfg.pid_text)
             let micro = (mb * 1000.0).to_u64()
-            let cur = peak.load(.SeqCst)
-            if micro > cur { peak.store(micro, .SeqCst) }
+            std.sync.Shared.with(peak) { s =>
+                let cur = s.load(.SeqCst)
+                if micro > cur { s.store(micro, .SeqCst) }
+            }
         }
         let due = begin_ns + n * 1_000_000_000 / cfg.reads_per_sec
         while now_ns() < due {
-            if done.load(.SeqCst) == 1 { break }
+            if (std.sync.Shared.with(done) { s => s.load(.SeqCst) }) == 1 { break }
             sleep_ms(1)
         }
-        if done.load(.SeqCst) == 1 { break }
+        if (std.sync.Shared.with(done) { s => s.load(.SeqCst) }) == 1 { break }
         let path = "/${cfg.bucket}/small"
         let none: Vec<u8> = []
         let res = client_do(mut c, "GET", path, "", none, false)
         let pair = match res {
             .Ok(p) => p,
             .Err(e) => {
-                let _ = failures.fetch_add(1, .SeqCst)
+                std.sync.Shared.with(failures) { s => { let _ = s.fetch_add(1, .SeqCst) } }
                 note_once(noted, e.why)
                 break
             }
         }
         if pair.0.status != 200 {
-            let _ = failures.fetch_add(1, .SeqCst)
+            std.sync.Shared.with(failures) { s => { let _ = s.fetch_add(1, .SeqCst) } }
             note_once(noted, "status ${pair.0.status} $path")
             break
         }
         if pair.1.view_of() != small {
-            let _ = failures.fetch_add(1, .SeqCst)
+            std.sync.Shared.with(failures) { s => { let _ = s.fetch_add(1, .SeqCst) } }
             note_once(noted, "wrong body")
             break
         }
@@ -72,11 +74,76 @@ priv fn slow_read_phase(cfg: SlowCfg, small: [u8], begin_ns: u64, stop_at_ns: u6
     lags
 }
 
-priv fn slow_upload(i: u64, conns: u64, cfg: SlowCfg, body: [u8], tag: str, failures: std.sync.Atomic<u64>, noted: std.sync.Atomic<u64>) needs { std.sys.Stdio, std.sys.Net, std.sys.Clock } {
+priv struct SlowUploadArg {
+    i: u64
+    conns: u64
+    cfg: SlowCfg
+    body: std.sync.Shared<Vec<u8>>
+    tag: str
+    failures: std.sync.Shared<std.sync.Atomic<u64>>
+    noted: std.sync.Shared<std.sync.Atomic<u64>>
+}
+
+priv fn slow_upload_entry(move a: SlowUploadArg) needs { std.sys.Stdio, std.sys.Net, std.sys.Clock } {
+    std.sync.Shared.with(a.body) { b =>
+        slow_upload(a.i, a.conns, a.cfg, b.view_of(), a.tag, a.failures, a.noted)
+    }
+    std.sync.Shared.release(move a.body)
+    std.sync.Shared.release_atomic(move a.failures)
+    std.sync.Shared.release_atomic(move a.noted)
+}
+
+priv struct SlowCoordArg {
+    conns: u64
+    cfg: SlowCfg
+    body: std.sync.Shared<Vec<u8>>
+    tag: str
+    uploads_failed: std.sync.Shared<std.sync.Atomic<u64>>
+    noted: std.sync.Shared<std.sync.Atomic<u64>>
+    done: std.sync.Shared<std.sync.Atomic<u64>>
+}
+
+priv fn slow_coord_entry(move a: SlowCoordArg) needs { std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Threads } {
+    let threads: Vec<std.sys.Thread<()>> = Vec.new_linear<std.sys.Thread<()>>()
+    for i in 0..a.conns {
+        let warg = SlowUploadArg {
+            i,
+            conns: a.conns,
+            cfg: SlowCfg {
+                addr: a.cfg.addr.clone(), bucket: a.cfg.bucket.clone(),
+                access: a.cfg.access.clone(), secret: a.cfg.secret.clone(),
+                rate: a.cfg.rate, reads_per_sec: a.cfg.reads_per_sec, pid_text: a.cfg.pid_text.clone(),
+            },
+            body: a.body.share(),
+            tag: a.tag.clone(),
+            failures: a.uploads_failed.share(),
+            noted: a.noted.share(),
+        }
+        match std.sys.Thread.spawn(warg, .{ stack_bytes: .Some(2 * 1024 * 1024) }, { move w => slow_upload_entry(move w) }) {
+            .Ok(t) => threads.push_linear(t),
+            .Err(e) => {
+                let ea = e.arg
+                std.sync.Shared.with(ea.failures) { s => { let _ = s.fetch_add(1, .SeqCst) } }
+                note_once(ea.noted, "spawn failed: ${e.error}")
+                std.sync.Shared.release(move ea.body)
+                std.sync.Shared.release_atomic(move ea.failures)
+                std.sync.Shared.release_atomic(move ea.noted)
+            }
+        }
+    }
+    threads.drain_with { move t => { let _ = std.sys.Thread.join(move t) } }
+    std.sync.Shared.with(a.done) { s => s.store(1, .SeqCst) }
+    std.sync.Shared.release(move a.body)
+    std.sync.Shared.release_atomic(move a.uploads_failed)
+    std.sync.Shared.release_atomic(move a.noted)
+    std.sync.Shared.release_atomic(move a.done)
+}
+
+priv fn slow_upload(i: u64, conns: u64, cfg: SlowCfg, body: [u8], tag: str, failures: view std.sync.Shared<std.sync.Atomic<u64>>, noted: view std.sync.Shared<std.sync.Atomic<u64>>) needs { std.sys.Stdio, std.sys.Net, std.sys.Clock } {
     if conns > 0 { sleep_ms(2000 * i / conns) }
     let cl = Client.new(S3Auth { host: cfg.addr.clone(), access: cfg.access.clone(), secret: cfg.secret.clone(), aws_region: "us-east-1" }) catch {
         Prob { why } => {
-            let _ = failures.fetch_add(1, .SeqCst)
+            std.sync.Shared.with(failures) { s => { let _ = s.fetch_add(1, .SeqCst) } }
             note_once(noted, why)
             return
         }
@@ -85,7 +152,7 @@ priv fn slow_upload(i: u64, conns: u64, cfg: SlowCfg, body: [u8], tag: str, fail
     let path = "/${cfg.bucket}/slow-$i"
     let head = client_send_head(mut c, Req { method: "PUT", path: path.clone(), query: "", hash: "UNSIGNED-PAYLOAD" }, .Some(body.len()), .None) catch {
         Prob { why } => {
-            let _ = failures.fetch_add(1, .SeqCst)
+            std.sync.Shared.with(failures) { s => { let _ = s.fetch_add(1, .SeqCst) } }
             note_once(noted, why)
             Client.close(move c)
             return
@@ -105,14 +172,14 @@ priv fn slow_upload(i: u64, conns: u64, cfg: SlowCfg, body: [u8], tag: str, fail
         while now_ns() < due { sleep_ms(1) }
     }
     if failed {
-        let _ = failures.fetch_add(1, .SeqCst)
+        std.sync.Shared.with(failures) { s => { let _ = s.fetch_add(1, .SeqCst) } }
         note_once(noted, "upload $path failed")
         Client.close(move c)
         return
     }
     let resp = client_finish(mut c) catch {
         Prob { why } => {
-            let _ = failures.fetch_add(1, .SeqCst)
+            std.sync.Shared.with(failures) { s => { let _ = s.fetch_add(1, .SeqCst) } }
             note_once(noted, why)
             Client.close(move c)
             return
@@ -121,13 +188,13 @@ priv fn slow_upload(i: u64, conns: u64, cfg: SlowCfg, body: [u8], tag: str, fail
     let body_resp = client_read_body(mut c, resp) catch { Prob { .. } => [] }
     let _ = body_resp
     if resp.status != 200 || resp.etag != tag {
-        let _ = failures.fetch_add(1, .SeqCst)
+        std.sync.Shared.with(failures) { s => { let _ = s.fetch_add(1, .SeqCst) } }
         note_once(noted, "wrong ETag ${resp.etag} for $path (status ${resp.status})")
     }
     Client.close(move c)
 }
 
-pub fn slow_main(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+pub fn slow_main(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Threads } {
     if has_help(args) {
         out("usage: bench slow [flags]")
         out("  -addr 127.0.0.1:9000   server host:port")
@@ -186,35 +253,56 @@ pub fn slow_main(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.
     }
     Client.close(move sc)
 
-    let failures = std.sync.Atomic.new(0u64)
-    let noted = std.sync.Atomic.new(0u64)
-    let done = std.sync.Atomic.new(0u64)
-    let peak = std.sync.Atomic.new(0u64)
+    let failures = std.sync.Shared.new_atomic<u64>(0u64)
+    let noted = std.sync.Shared.new_atomic<u64>(0u64)
+    let done = std.sync.Shared.new_atomic<u64>(0u64)
+    let peak = std.sync.Shared.new_atomic<u64>(0u64)
 
     let alone_begin = now_ns()
     let alone = slow_read_phase(cfg, small, alone_begin, alone_begin + 5_000_000_000, done, failures, noted, peak)
-    let uploads_failed = std.sync.Atomic.new(0u64)
+    let uploads_failed = std.sync.Shared.new_atomic<u64>(0u64)
+    let body_sh = std.sync.Shared.new<Vec<u8>>(body)
     let rss_before = proc_rss_mb(cfg.pid_text)
-    peak.store((rss_before * 1000.0).to_u64(), .SeqCst)
+    std.sync.Shared.with(peak) { s => s.store((rss_before * 1000.0).to_u64(), .SeqCst) }
+    let coord_arg = SlowCoordArg {
+        conns,
+        cfg: SlowCfg {
+            addr: cfg.addr.clone(), bucket: cfg.bucket.clone(),
+            access: cfg.access.clone(), secret: cfg.secret.clone(),
+            rate: cfg.rate, reads_per_sec: cfg.reads_per_sec, pid_text: cfg.pid_text.clone(),
+        },
+        body: body_sh.share(),
+        tag: tag.clone(),
+        uploads_failed: uploads_failed.share(),
+        noted: noted.share(),
+        done: done.share(),
+    }
+    let up_thread = std.sys.Thread.spawn(coord_arg, .{ stack_bytes: .Some(2 * 1024 * 1024) }, { move a => slow_coord_entry(move a) })
     let during: Vec<u64> = []
-    scope {
-        let up = fork {
-            std.tasks.parallel_for(conns) { i =>
-                slow_upload(i, conns, cfg, body, tag.clone(), uploads_failed, noted)
-            }
-            done.store(1, .SeqCst)
-            let marker: Vec<u64> = []
-            marker
+    match up_thread {
+        .Ok(t) => {
+            during = slow_read_phase(cfg, small, now_ns(), std.u64.MAX, done, failures, noted, peak)
+            let _ = std.sys.Thread.join(move t)
         }
-        let d = slow_read_phase(cfg, small, now_ns(), std.u64.MAX, done, failures, noted, peak)
-        let _joined = std.tasks.Task.join_ok(move up)
-        during = d.clone()
+        .Err(e) => {
+            let ea = e.arg
+            std.sync.Shared.with(ea.uploads_failed) { s => { let _ = s.fetch_add(1, .SeqCst) } }
+            note_once(ea.noted, "spawn failed: ${e.error}")
+            std.sync.Shared.with(ea.done) { s => s.store(1, .SeqCst) }
+            std.sync.Shared.release(move ea.body)
+            std.sync.Shared.release_atomic(move ea.uploads_failed)
+            std.sync.Shared.release_atomic(move ea.noted)
+            std.sync.Shared.release_atomic(move ea.done)
+        }
     }
     sleep_ms(300)
     let alone_sorted = alone
     alone_sorted.sort()
     let during_sorted = during
     during_sorted.sort()
+    let reads_failed_n = std.sync.Shared.with(failures) { s => s.load(.SeqCst) }
+    let peak_n = std.sync.Shared.with(peak) { s => s.load(.SeqCst) }
+    let uploads_failed_n = std.sync.Shared.with(uploads_failed) { s => s.load(.SeqCst) }
     let j = Json.new()
     j.open()
     j.f64("alone_p50_ms", slow_quantile_ms(alone_sorted, 0.5), 6)
@@ -222,17 +310,18 @@ pub fn slow_main(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.
     j.str("label", label)
     j.f64("p50_ms", slow_quantile_ms(during_sorted, 0.5), 6)
     j.f64("p99_ms", slow_quantile_ms(during_sorted, 0.99), 6)
-    j.u64("reads_failed", failures.load(.SeqCst))
+    j.u64("reads_failed", reads_failed_n)
     j.f64("rss_before_mb", rss_before, 6)
-    j.f64("rss_peak_mb", peak.load(.SeqCst).to_f64() / 1000.0, 6)
+    j.f64("rss_peak_mb", peak_n.to_f64() / 1000.0, 6)
     j.u64("uploads", conns)
-    j.u64("uploads_failed", uploads_failed.load(.SeqCst))
+    j.u64("uploads_failed", uploads_failed_n)
     j.close()
     out(j.take())
-    let _ = std.sync.Atomic.into_inner(move failures)
-    let _ = std.sync.Atomic.into_inner(move noted)
-    let _ = std.sync.Atomic.into_inner(move done)
-    let _ = std.sync.Atomic.into_inner(move peak)
-    let _ = std.sync.Atomic.into_inner(move uploads_failed)
+    std.sync.Shared.release(move body_sh)
+    std.sync.Shared.release_atomic(move failures)
+    std.sync.Shared.release_atomic(move noted)
+    std.sync.Shared.release_atomic(move done)
+    std.sync.Shared.release_atomic(move peak)
+    std.sync.Shared.release_atomic(move uploads_failed)
     0
 }

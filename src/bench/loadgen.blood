@@ -44,17 +44,51 @@ priv fn key_name(prefix: str, n: u64) -> str {
     out
 }
 
-priv fn note_once(flag: std.sync.Atomic<u64>, msg: str) needs { std.sys.Stdio } {
-    if flag.swap(1, .SeqCst) == 0 { err_line(msg) }
+priv fn note_once(flag: view std.sync.Shared<std.sync.Atomic<u64>>, msg: str) needs { std.sys.Stdio } {
+    if (std.sync.Shared.with(flag) { s => s.swap(1, .SeqCst) }) == 0 { err_line(msg) }
 }
 
 @overflow(wrap)
 priv fn worker_seed(seed: u64, w: u64) -> u64 { seed + w * 0x9e37_79b9_7f4a_7c15 }
 
-priv fn loadgen_worker(w: u64, cfg: LoadCfg, order: [u64], next: std.sync.Atomic<u64>, phase: std.sync.Atomic<u64>, errs: std.sync.Atomic<u64>, not_ok: std.sync.Atomic<u64>, bad: std.sync.Atomic<u64>, noted: std.sync.Atomic<u64>, lat: std.sync.Mutex<Vec<u64>>, acks: std.sync.Mutex<Vec<u64>>) needs { std.sys.Stdio, std.sys.Net, std.sys.Clock } {
+priv struct LoadWorkerArg {
+    w: u64
+    cfg: LoadCfg
+    order: std.sync.Shared<Vec<u64>>
+    next: std.sync.Shared<std.sync.Atomic<u64>>
+    phase: std.sync.Shared<std.sync.Atomic<u64>>
+    errs: std.sync.Shared<std.sync.Atomic<u64>>
+    not_ok: std.sync.Shared<std.sync.Atomic<u64>>
+    bad: std.sync.Shared<std.sync.Atomic<u64>>
+    noted: std.sync.Shared<std.sync.Atomic<u64>>
+    done: std.sync.Shared<std.sync.Atomic<u64>>
+    lat: std.sync.Shared<std.sync.Mutex<Vec<u64>>>
+    acks: std.sync.Shared<std.sync.Mutex<Vec<u64>>>
+}
+
+priv fn release_load_arg(move a: LoadWorkerArg) {
+    std.sync.Shared.release(move a.order)
+    std.sync.Shared.release_atomic(move a.next)
+    std.sync.Shared.release_atomic(move a.phase)
+    std.sync.Shared.release_atomic(move a.errs)
+    std.sync.Shared.release_atomic(move a.not_ok)
+    std.sync.Shared.release_atomic(move a.bad)
+    std.sync.Shared.release_atomic(move a.noted)
+    std.sync.Shared.release_atomic(move a.done)
+    std.sync.Shared.release_mutex(move a.lat)
+    std.sync.Shared.release_mutex(move a.acks)
+}
+
+priv fn loadgen_worker_entry(move a: LoadWorkerArg) needs { std.sys.Stdio, std.sys.Net, std.sys.Clock } {
+    loadgen_worker(a.w, a.cfg, a.order, a.next, a.phase, a.errs, a.not_ok, a.bad, a.noted, a.lat, a.acks)
+    std.sync.Shared.with(a.done) { s => { let _ = s.fetch_add(1, .SeqCst) } }
+    release_load_arg(move a)
+}
+
+priv fn loadgen_worker(w: u64, cfg: LoadCfg, order: view std.sync.Shared<Vec<u64>>, next: view std.sync.Shared<std.sync.Atomic<u64>>, phase: view std.sync.Shared<std.sync.Atomic<u64>>, errs: view std.sync.Shared<std.sync.Atomic<u64>>, not_ok: view std.sync.Shared<std.sync.Atomic<u64>>, bad: view std.sync.Shared<std.sync.Atomic<u64>>, noted: view std.sync.Shared<std.sync.Atomic<u64>>, lat: view std.sync.Shared<std.sync.Mutex<Vec<u64>>>, acks: view std.sync.Shared<std.sync.Mutex<Vec<u64>>>) needs { std.sys.Stdio, std.sys.Net, std.sys.Clock } {
     let cl = Client.new(S3Auth { host: cfg.addr.clone(), access: cfg.access.clone(), secret: cfg.secret.clone(), aws_region: cfg.region_name.clone() }) catch {
         Prob { why } => {
-            let _ = errs.fetch_add(1, .SeqCst)
+            std.sync.Shared.with(errs) { s => { let _ = s.fetch_add(1, .SeqCst) } }
             note_once(noted, "request failed: $why")
             return
         }
@@ -63,14 +97,19 @@ priv fn loadgen_worker(w: u64, cfg: LoadCfg, order: [u64], next: std.sync.Atomic
     let mine: Vec<u64> = []
     let my_acks: Vec<u64> = []
     loop {
-        if phase.load(.SeqCst) >= 2 { break }
+        if (std.sync.Shared.with(phase) { s => s.load(.SeqCst) }) >= 2 { break }
         let n: u64 = 0
         if cfg.ordered {
-            let j = next.fetch_add(1, .SeqCst)
-            if j >= order.len() { break }
-            n = order[j]
+            let j = std.sync.Shared.with(next) { s => s.fetch_add(1, .SeqCst) }
+            let picked: Option<u64> = std.sync.Shared.with(order) { v =>
+                if j >= v.len() { .None } else { .Some(v[j]) }
+            }
+            match picked {
+                .Some(k) => n = k,
+                .None => break,
+            }
         } else if cfg.put {
-            let j = next.fetch_add(1, .SeqCst)
+            let j = std.sync.Shared.with(next) { s => s.fetch_add(1, .SeqCst) }
             if cfg.keys > 0 && j >= cfg.keys { break }
             n = cfg.start + j
         } else {
@@ -79,7 +118,7 @@ priv fn loadgen_worker(w: u64, cfg: LoadCfg, order: [u64], next: std.sync.Atomic
         let want = loadgen_body(n, cfg.size)
         let path = "/${cfg.bucket}/${key_name(cfg.prefix, n)}"
         let t0 = now_ns()
-        let before = phase.load(.SeqCst)
+        let before = std.sync.Shared.with(phase) { s => s.load(.SeqCst) }
         let res = if cfg.put {
             client_do(mut cl, "PUT", path, "", want, true)
         } else {
@@ -91,7 +130,7 @@ priv fn loadgen_worker(w: u64, cfg: LoadCfg, order: [u64], next: std.sync.Atomic
             .Ok(p) => p,
             .Err(e) => {
                 if !cfg.tolerate {
-                    let _ = errs.fetch_add(1, .SeqCst)
+                    std.sync.Shared.with(errs) { s => { let _ = s.fetch_add(1, .SeqCst) } }
                     note_once(noted, "request failed: ${e.why}")
                 }
                 break
@@ -100,7 +139,7 @@ priv fn loadgen_worker(w: u64, cfg: LoadCfg, order: [u64], next: std.sync.Atomic
         let resp = pair.0
         let got = pair.1
         if resp.status != 200 {
-            let _ = not_ok.fetch_add(1, .SeqCst)
+            std.sync.Shared.with(not_ok) { s => { let _ = s.fetch_add(1, .SeqCst) } }
             note_once(noted, "status ${resp.status} $path ${std.text.from_utf8_lossy(got)}")
             continue
         }
@@ -108,19 +147,19 @@ priv fn loadgen_worker(w: u64, cfg: LoadCfg, order: [u64], next: std.sync.Atomic
             if cfg.want_acks { my_acks.push(n) }
             if cfg.checktag > 0 && n % cfg.checktag == 0 {
                 if md5_hex(want) != resp.etag {
-                    let _ = bad.fetch_add(1, .SeqCst)
+                    std.sync.Shared.with(bad) { s => { let _ = s.fetch_add(1, .SeqCst) } }
                     note_once(noted, "wrong ETag ${resp.etag} for $path")
                 }
             }
         } else if got.view_of() != want.view_of() {
-            let _ = bad.fetch_add(1, .SeqCst)
+            std.sync.Shared.with(bad) { s => { let _ = s.fetch_add(1, .SeqCst) } }
             note_once(noted, "wrong body for $path")
         }
-        if before == 1 && phase.load(.SeqCst) == 1 { mine.push(d_us / 1000) }
+        if before == 1 && (std.sync.Shared.with(phase) { s => s.load(.SeqCst) }) == 1 { mine.push(d_us / 1000) }
     }
-    lat.with { mut v => v.append_move(std.mem.take(mut mine)) }
+    std.sync.Shared.with_mutex(lat) { mut v => v.append_move(std.mem.take(mut mine)) }
     if cfg.want_acks {
-        acks.with { mut v => v.append_move(std.mem.take(mut my_acks)) }
+        std.sync.Shared.with_mutex(acks) { mut v => v.append_move(std.mem.take(mut my_acks)) }
     }
     Client.close(move cl)
 }
@@ -137,7 +176,7 @@ priv fn usage_snapshot(pids: str, disk: str) -> UsageSnap needs { std.sys.Fs } {
     UsageSnap { cpu, client: proc_cpu_seconds("self"), reads: d.reads, writes: d.writes, sector: d.sector, flushes: d.flushes }
 }
 
-pub fn loadgen_main(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+pub fn loadgen_main(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Threads } {
     if has_help(args) {
         out("usage: bench loadgen [flags]")
         out("  -addr 127.0.0.1:9000   server host:port")
@@ -224,81 +263,117 @@ pub fn loadgen_main(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sy
         start, keys, checktag, seed, access: access.clone(), secret: secret.clone(),
         region_name: region_name.clone(), tolerate, ordered: !order.is_empty(), want_acks: !ack_file.is_empty(),
     }
-    let next = std.sync.Atomic.new(0u64)
-    let phase = std.sync.Atomic.new(0u64)
-    let errs = std.sync.Atomic.new(0u64)
-    let not_ok = std.sync.Atomic.new(0u64)
-    let bad = std.sync.Atomic.new(0u64)
-    let noted = std.sync.Atomic.new(0u64)
-    let lat = std.sync.Mutex.new<Vec<u64>>([])
-    let acks = std.sync.Mutex.new<Vec<u64>>([])
-    let elapsed_s: f64 = 0.0
-    scope {
-        let workers = fork {
-            std.tasks.parallel_for(conns) { w =>
-                loadgen_worker(w, cfg, order.view_of(), next, phase, errs, not_ok, bad, noted, lat, acks)
-            }
-            let done_all: Vec<u64> = []
-            done_all
+    let order_sh = std.sync.Shared.new<Vec<u64>>(order)
+    let next = std.sync.Shared.new_atomic<u64>(0u64)
+    let phase = std.sync.Shared.new_atomic<u64>(0u64)
+    let errs = std.sync.Shared.new_atomic<u64>(0u64)
+    let not_ok = std.sync.Shared.new_atomic<u64>(0u64)
+    let bad = std.sync.Shared.new_atomic<u64>(0u64)
+    let noted = std.sync.Shared.new_atomic<u64>(0u64)
+    let done = std.sync.Shared.new_atomic<u64>(0u64)
+    let lat = std.sync.Shared.new_mutex<Vec<u64>>([])
+    let acks = std.sync.Shared.new_mutex<Vec<u64>>([])
+    let threads: Vec<std.sys.Thread<()>> = Vec.new_linear<std.sys.Thread<()>>()
+    let spawned_count: u64 = 0
+    for w in 0..conns {
+        let arg = LoadWorkerArg {
+            w,
+            cfg: LoadCfg {
+                addr: cfg.addr.clone(), bucket: cfg.bucket.clone(), put: cfg.put, size: cfg.size,
+                prefix: cfg.prefix.clone(), start: cfg.start, keys: cfg.keys, checktag: cfg.checktag,
+                seed: cfg.seed, access: cfg.access.clone(), secret: cfg.secret.clone(),
+                region_name: cfg.region_name.clone(), tolerate: cfg.tolerate, ordered: cfg.ordered,
+                want_acks: cfg.want_acks,
+            },
+            order: order_sh.share(),
+            next: next.share(),
+            phase: phase.share(),
+            errs: errs.share(),
+            not_ok: not_ok.share(),
+            bad: bad.share(),
+            noted: noted.share(),
+            done: done.share(),
+            lat: lat.share(),
+            acks: acks.share(),
         }
-        let warm_end = now_ns() + warm_ns
-        while now_ns() < warm_end && !workers.is_finished() { sleep_ms(5) }
-        let u0 = usage_snapshot(pids, disk)
-        let t0 = now_ns()
-        phase.store(1, .SeqCst)
-        while now_ns() < t0 + dur_ns && !workers.is_finished() { sleep_ms(5) }
-        phase.store(2, .SeqCst)
-        elapsed_s = (now_ns() - t0).to_f64() / 1e9
-        let _joined = std.tasks.Task.join_ok(move workers)
-        let u1 = usage_snapshot(pids, disk)
-        let el = if elapsed_s <= 0.0 { 0.001 } else { elapsed_s }
-        let all_lat = lat.with { mut v => std.mem.take(mut v) }
-        all_lat.sort()
-        let n_ops = all_lat.len()
-        let n = if n_ops == 0 { 1.0 } else { n_ops.to_f64() }
-        let j = Json.new()
-        j.open()
-        j.str("label", label)
-        j.str("op", op)
-        j.u64("conns", conns)
-        j.u64("size", size)
-        j.f64("seconds", round_dp(elapsed_s, 2), 2)
-        j.u64("ops", n_ops)
-        j.f64("ops_per_s", round_dp(n_ops.to_f64() / el, 0), 0)
-        j.f64("p50_ms", quantile_ms_sorted(all_lat, 0.5), 3)
-        j.f64("p99_ms", quantile_ms_sorted(all_lat, 0.99), 3)
-        j.f64("p999_ms", quantile_ms_sorted(all_lat, 0.999), 3)
-        j.f64("max_ms", quantile_ms_sorted(all_lat, 1.0), 3)
-        j.f64("server_cores", round_dp((u1.cpu - u0.cpu) / el, 2), 2)
-        j.f64("server_cpu_us_per_op", round_dp((u1.cpu - u0.cpu) * 1e6 / n, 1), 1)
-        j.f64("client_cores", round_dp((u1.client - u0.client) / el, 2), 2)
-        j.u64("client_procs", cpu_count())
-        j.f64("disk_reads_per_op", round_dp((u1.reads.to_f64() - u0.reads.to_f64()) / n, 3), 3)
-        j.f64("disk_writes_per_op", round_dp((u1.writes.to_f64() - u0.writes.to_f64()) / n, 3), 3)
-        j.f64("disk_bytes_per_op", round_dp((u1.sector.to_f64() - u0.sector.to_f64()) * 512.0 / n, 0), 0)
-        j.f64("disk_flushes_per_s", round_dp((u1.flushes.to_f64() - u0.flushes.to_f64()) / el, 0), 0)
-        j.u64("errors", errs.load(.SeqCst))
-        j.u64("not_200", not_ok.load(.SeqCst))
-        j.u64("wrong_data", bad.load(.SeqCst))
-        j.u64("issued", next.load(.SeqCst))
-        j.close()
-        out(j.take())
+        match std.sys.Thread.spawn(arg, .{ stack_bytes: .Some(2 * 1024 * 1024) }, { move a => loadgen_worker_entry(move a) }) {
+            .Ok(t) => {
+                threads.push_linear(t)
+                spawned_count += 1
+            }
+            .Err(e) => {
+                let ea = e.arg
+                std.sync.Shared.with(ea.errs) { s => { let _ = s.fetch_add(1, .SeqCst) } }
+                note_once(ea.noted, "spawn failed: ${e.error}")
+                release_load_arg(move ea)
+            }
+        }
     }
+    let warm_end = now_ns() + warm_ns
+    while now_ns() < warm_end && (std.sync.Shared.with(done) { s => s.load(.SeqCst) }) < spawned_count { sleep_ms(5) }
+    let u0 = usage_snapshot(pids, disk)
+    let t0 = now_ns()
+    std.sync.Shared.with(phase) { s => s.store(1, .SeqCst) }
+    while now_ns() < t0 + dur_ns && (std.sync.Shared.with(done) { s => s.load(.SeqCst) }) < spawned_count { sleep_ms(5) }
+    std.sync.Shared.with(phase) { s => s.store(2, .SeqCst) }
+    let elapsed_s = (now_ns() - t0).to_f64() / 1e9
+    threads.drain_with { move t => { let _ = std.sys.Thread.join(move t) } }
+    let u1 = usage_snapshot(pids, disk)
+    let el = if elapsed_s <= 0.0 { 0.001 } else { elapsed_s }
+    let all_lat: Vec<u64> = []
+    let _ = std.sync.Shared.with_mutex(lat) { mut v => { all_lat = std.mem.take(mut v) } }
+    all_lat.sort()
+    let n_ops = all_lat.len()
+    let n = if n_ops == 0 { 1.0 } else { n_ops.to_f64() }
+    let err_n = std.sync.Shared.with(errs) { s => s.load(.SeqCst) }
+    let not_ok_n = std.sync.Shared.with(not_ok) { s => s.load(.SeqCst) }
+    let bad_n = std.sync.Shared.with(bad) { s => s.load(.SeqCst) }
+    let issued_n = std.sync.Shared.with(next) { s => s.load(.SeqCst) }
+    let j = Json.new()
+    j.open()
+    j.str("label", label)
+    j.str("op", op)
+    j.u64("conns", conns)
+    j.u64("size", size)
+    j.f64("seconds", round_dp(elapsed_s, 2), 2)
+    j.u64("ops", n_ops)
+    j.f64("ops_per_s", round_dp(n_ops.to_f64() / el, 0), 0)
+    j.f64("p50_ms", quantile_ms_sorted(all_lat, 0.5), 3)
+    j.f64("p99_ms", quantile_ms_sorted(all_lat, 0.99), 3)
+    j.f64("p999_ms", quantile_ms_sorted(all_lat, 0.999), 3)
+    j.f64("max_ms", quantile_ms_sorted(all_lat, 1.0), 3)
+    j.f64("server_cores", round_dp((u1.cpu - u0.cpu) / el, 2), 2)
+    j.f64("server_cpu_us_per_op", round_dp((u1.cpu - u0.cpu) * 1e6 / n, 1), 1)
+    j.f64("client_cores", round_dp((u1.client - u0.client) / el, 2), 2)
+    j.u64("client_procs", cpu_count())
+    j.f64("disk_reads_per_op", round_dp((u1.reads.to_f64() - u0.reads.to_f64()) / n, 3), 3)
+    j.f64("disk_writes_per_op", round_dp((u1.writes.to_f64() - u0.writes.to_f64()) / n, 3), 3)
+    j.f64("disk_bytes_per_op", round_dp((u1.sector.to_f64() - u0.sector.to_f64()) * 512.0 / n, 0), 0)
+    j.f64("disk_flushes_per_s", round_dp((u1.flushes.to_f64() - u0.flushes.to_f64()) / el, 0), 0)
+    j.u64("errors", err_n)
+    j.u64("not_200", not_ok_n)
+    j.u64("wrong_data", bad_n)
+    j.u64("issued", issued_n)
+    j.close()
+    out(j.take())
     if !ack_file.is_empty() {
-        let all_acks = acks.with { mut v => std.mem.take(mut v) }
+        let all_acks: Vec<u64> = []
+        let _ = std.sync.Shared.with_mutex(acks) { mut v => { all_acks = std.mem.take(mut v) } }
         let text: str = ""
         for n in all_acks { text.push("$n\n") }
         let w = try { std.sys.Fs.write(ack_file, std.bytes.of_str(text))?; true } catch { std.sys.IoError { .. } => false }
         let _ = w
     }
-    let failed = errs.load(.SeqCst) + not_ok.load(.SeqCst) + bad.load(.SeqCst)
-    let _ = std.sync.Atomic.into_inner(move next)
-    let _ = std.sync.Atomic.into_inner(move phase)
-    let _ = std.sync.Atomic.into_inner(move errs)
-    let _ = std.sync.Atomic.into_inner(move not_ok)
-    let _ = std.sync.Atomic.into_inner(move bad)
-    let _ = std.sync.Atomic.into_inner(move noted)
-    let _ = std.sync.Mutex.into_inner(move lat)
-    let _ = std.sync.Mutex.into_inner(move acks)
+    let failed = err_n + not_ok_n + bad_n
+    std.sync.Shared.release(move order_sh)
+    std.sync.Shared.release_atomic(move next)
+    std.sync.Shared.release_atomic(move phase)
+    std.sync.Shared.release_atomic(move errs)
+    std.sync.Shared.release_atomic(move not_ok)
+    std.sync.Shared.release_atomic(move bad)
+    std.sync.Shared.release_atomic(move noted)
+    std.sync.Shared.release_atomic(move done)
+    std.sync.Shared.release_mutex(move lat)
+    std.sync.Shared.release_mutex(move acks)
     if failed > 0 { 2 } else { 0 }
 }

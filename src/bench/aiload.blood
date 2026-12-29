@@ -373,14 +373,29 @@ priv fn exec_op(mut c: Client, o: Op, pattern: [u8]) -> ExecOut needs { std.sys.
     exec_err("unknown verb ${o.verb}")
 }
 
-priv fn replay_lane(ops: [Op], begin_ns: u64, cfg: AiCfg, pattern: [u8], sink: std.sync.Mutex<Vec<Sample>>) needs { std.sys.Net, std.sys.Clock } {
+priv struct ReplayLaneArg {
+    ops: Vec<Op>
+    begin_ns: u64
+    cfg: AiCfg
+    pattern: std.sync.Shared<Vec<u8>>
+    sink: std.sync.Shared<std.sync.Mutex<Vec<Sample>>>
+}
+
+priv fn replay_lane_entry(move a: ReplayLaneArg) needs { std.sys.Net, std.sys.Clock } {
+    let pat = std.sync.Shared.with(a.pattern) { p => p.clone() }
+    replay_lane(a.ops, a.begin_ns, a.cfg, pat, a.sink)
+    std.sync.Shared.release(move a.pattern)
+    std.sync.Shared.release_mutex(move a.sink)
+}
+
+priv fn replay_lane(ops: [Op], begin_ns: u64, cfg: AiCfg, pattern: [u8], sink: view std.sync.Shared<std.sync.Mutex<Vec<Sample>>>) needs { std.sys.Net, std.sys.Clock } {
     let cl = Client.new(S3Auth { host: cfg.host.clone(), access: cfg.access.clone(), secret: cfg.secret.clone(), aws_region: "us-east-1" }) catch {
         Prob { why } => {
             let mine: Vec<Sample> = []
             for o in ops {
                 mine.push(Sample { bg: o.lane >= 1000, start_us: 0, took_us: 0, ttfb_us: 0, bytes: 0, err: why.clone(), mismatch: false })
             }
-            sink.with { mut v => v.append_move(std.mem.take(mut mine)) }
+            std.sync.Shared.with_mutex(sink) { mut v => v.append_move(std.mem.take(mut mine)) }
             return
         }
     }
@@ -397,7 +412,7 @@ priv fn replay_lane(ops: [Op], begin_ns: u64, cfg: AiCfg, pattern: [u8], sink: s
         let took = (now_ns() - begin_ns) / 1000 - std.num.min(at_us, (now_ns() - begin_ns) / 1000)
         mine.push(Sample { bg: o.lane >= 1000, start_us: at_us, took_us: took, ttfb_us: out.ttfb_us, bytes: out.bytes, err: out.err.clone(), mismatch: out.mismatch })
     }
-    sink.with { mut v => v.append_move(std.mem.take(mut mine)) }
+    std.sync.Shared.with_mutex(sink) { mut v => v.append_move(std.mem.take(mut mine)) }
     Client.close(move cl)
 }
 
@@ -502,7 +517,7 @@ priv fn settle(evict_dir: str, no_drop: bool) -> f64 needs { std.sys.Fs, std.sys
     drop_caches()
 }
 
-priv fn replay_phase(cfg: AiCfg, ops: [Op], pattern: [u8]) -> Vec<Sample> needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+priv fn replay_phase(cfg: AiCfg, ops: [Op], pattern: [u8]) -> Vec<Sample> needs { std.sys.Net, std.sys.Clock, std.sys.Threads } {
     let lanes: Vec<(i64, Vec<Op>)> = []
     for o in ops {
         let at: i64 = -1
@@ -517,14 +532,40 @@ priv fn replay_phase(cfg: AiCfg, ops: [Op], pattern: [u8]) -> Vec<Sample> needs 
             lanes[at.to_u64()].1.push(o.clone())
         }
     }
-    let sink = std.sync.Mutex.new<Vec<Sample>>([])
+    let sink = std.sync.Shared.new_mutex<Vec<Sample>>([])
+    let pat_sh = std.sync.Shared.new<Vec<u8>>(pattern.to_vec())
+    let threads: Vec<std.sys.Thread<()>> = Vec.new_linear<std.sys.Thread<()>>()
     let begin_ns = now_ns()
-    let n_lanes = lanes.len()
-    std.tasks.parallel_for(n_lanes) { i =>
-        replay_lane(lanes.view_of()[i].1, begin_ns, cfg, pattern, sink)
+    let i: u64 = 0
+    while i < lanes.len() {
+        let lane_ops = std.mem.take(mut lanes[i].1)
+        let arg = ReplayLaneArg {
+            ops: lane_ops,
+            begin_ns,
+            cfg: AiCfg { host: cfg.host.clone(), access: cfg.access.clone(), secret: cfg.secret.clone(), pid: cfg.pid.clone() },
+            pattern: pat_sh.share(),
+            sink: sink.share(),
+        }
+        match std.sys.Thread.spawn(arg, .{ stack_bytes: .Some(2 * 1024 * 1024) }, { move a => replay_lane_entry(move a) }) {
+            .Ok(t) => threads.push_linear(t),
+            .Err(e) => {
+                let ea = e.arg
+                let mine: Vec<Sample> = []
+                for o in ea.ops {
+                    mine.push(Sample { bg: o.lane >= 1000, start_us: 0, took_us: 0, ttfb_us: 0, bytes: 0, err: "spawn failed: ${e.error}", mismatch: false })
+                }
+                std.sync.Shared.with_mutex(ea.sink) { mut v => v.append_move(std.mem.take(mut mine)) }
+                std.sync.Shared.release(move ea.pattern)
+                std.sync.Shared.release_mutex(move ea.sink)
+            }
+        }
+        i += 1
     }
-    let samples = sink.with { mut v => std.mem.take(mut v) }
-    let _ = std.sync.Mutex.into_inner(move sink)
+    threads.drain_with { move t => { let _ = std.sys.Thread.join(move t) } }
+    let samples: Vec<Sample> = []
+    let _ = std.sync.Shared.with_mutex(sink) { mut v => { samples = std.mem.take(mut v) } }
+    std.sync.Shared.release(move pat_sh)
+    std.sync.Shared.release_mutex(move sink)
     samples
 }
 
@@ -555,7 +596,7 @@ priv fn aiload_usage(sub: str) needs { std.sys.Stdio } {
     out("  -addr 127.0.0.1:9900   null: listen address")
 }
 
-pub fn aiload_main(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Clock, std.tasks.Tasks, Advise } {
+pub fn aiload_main(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Threads, Advise } {
     if args.is_empty() {
         aiload_usage("")
         return 2
@@ -622,7 +663,7 @@ pub fn aiload_main(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys
     return replay_all(cfg, traces_dir, pattern, names, system, run, pid.to_i64(), out_file, evict_dir, no_drop)
 }
 
-priv fn replay_all(cfg: AiCfg, traces_dir: str, pattern: [u8], names: [str], system: str, run: i64, pid_num: i64, out_file: str, evict_dir: str, no_drop: bool) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Clock, std.tasks.Tasks, Advise } {
+priv fn replay_all(cfg: AiCfg, traces_dir: str, pattern: [u8], names: [str], system: str, run: i64, pid_num: i64, out_file: str, evict_dir: str, no_drop: bool) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Threads, Advise } {
     let pid_text = "$pid_num"
     for name in names {
         let path = join_path(traces_dir, "$name.tsv")
@@ -693,7 +734,40 @@ priv fn send_text(mut c: HttpConn, head: str, body: [u8]) needs { std.sys.Net } 
     let _ = ok
 }
 
-pub fn null_serve(addr: str) -> u8 needs { std.sys.Stdio, std.sys.Net, std.tasks.Tasks } {
+priv struct NullWorkerArg {
+    accept_mu: std.sync.Shared<std.sync.Mutex<i32>>
+    stop: std.sync.Shared<std.sync.Atomic<u64>>
+    sizes: std.sync.Shared<std.sync.Mutex<Map<str, u64>>>
+    pattern: std.sync.Shared<Vec<u8>>
+}
+
+priv fn null_worker_entry(move a: NullWorkerArg) needs { std.sys.Net } {
+    let pat = std.sync.Shared.with(a.pattern) { p => p.clone() }
+    loop {
+        if (std.sync.Shared.with(a.stop) { s => s.load(.SeqCst) }) != 0 { break }
+        let accepted: Option<i32> = std.sync.Shared.with_mutex(a.accept_mu) { mut lfd =>
+            if lfd < 0 { .None } else {
+                let l = std.os.from_raw(lfd)
+                let res: Option<i32> = try { .Some(std.os.into_raw(std.sys.Net.accept(l)?)) } catch { std.sys.IoError { .. } => .None }
+                lfd = std.os.into_raw(move l)
+                res
+            }
+        }
+        match accepted {
+            .Some(cfd) => {
+                let conn = HttpConn { fd: cfd, buf: std.bytes.Bytes.with_capacity(8192) }
+                null_conn(move conn, a.sizes, pat)
+            }
+            .None => continue,
+        }
+    }
+    std.sync.Shared.release_mutex(move a.accept_mu)
+    std.sync.Shared.release_atomic(move a.stop)
+    std.sync.Shared.release_mutex(move a.sizes)
+    std.sync.Shared.release(move a.pattern)
+}
+
+pub fn null_serve(addr: str) -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Threads } {
     let traces = generate(20261223, 20000)
     let sizes: Map<str, u64> = Map.new()
     for (_name, ops) in traces {
@@ -720,33 +794,41 @@ pub fn null_serve(addr: str) -> u8 needs { std.sys.Stdio, std.sys.Net, std.tasks
             return 1
         }
     }
-    let accept_mu = std.sync.Mutex.new(std.os.into_raw(move listener))
-    let stop = std.sync.Atomic.new(0u64)
-    std.tasks.parallel_for(16) { _ =>
-        loop {
-            if stop.load(.SeqCst) != 0 { break }
-            let accepted: Option<i32> = accept_mu.with { lfd =>
-                let l = std.os.from_raw(lfd)
-                let res: Option<i32> = try { .Some(std.os.into_raw(std.sys.Net.accept(l)?)) } catch { std.sys.IoError { .. } => .None }
-                let _ = std.os.into_raw(move l)
-                res
-            }
-            match accepted {
-                .Some(cfd) => {
-                    let conn = HttpConn { fd: cfd, buf: std.bytes.Bytes.with_capacity(8192) }
-                    null_conn(move conn, sizes, pattern)
-                }
-                .None => continue,
+    let accept_mu = std.sync.Shared.new_mutex<i32>(std.os.into_raw(move listener))
+    let stop = std.sync.Shared.new_atomic<u64>(0u64)
+    let sizes_sh = std.sync.Shared.new_mutex<Map<str, u64>>(sizes)
+    let pat_sh = std.sync.Shared.new<Vec<u8>>(pattern)
+    let threads: Vec<std.sys.Thread<()>> = Vec.new_linear<std.sys.Thread<()>>()
+    for _ in 0..32u64 {
+        let arg = NullWorkerArg {
+            accept_mu: accept_mu.share(),
+            stop: stop.share(),
+            sizes: sizes_sh.share(),
+            pattern: pat_sh.share(),
+        }
+        match std.sys.Thread.spawn(arg, .{ stack_bytes: .Some(2 * 1024 * 1024) }, { move a => null_worker_entry(move a) }) {
+            .Ok(t) => threads.push_linear(t),
+            .Err(e) => {
+                let ea = e.arg
+                std.sync.Shared.release_mutex(move ea.accept_mu)
+                std.sync.Shared.release_atomic(move ea.stop)
+                std.sync.Shared.release_mutex(move ea.sizes)
+                std.sync.Shared.release(move ea.pattern)
             }
         }
     }
-    let _ = std.sync.Atomic.into_inner(move stop)
-    let lfd = std.sync.Mutex.into_inner(move accept_mu)
-    std.sys.Net.close_quiet(std.os.from_raw(lfd))
+    threads.drain_with { move t => { let _ = std.sys.Thread.join(move t) } }
+    let lfd: i32 = -1
+    let _ = std.sync.Shared.with_mutex(accept_mu) { mut fd => { lfd = fd; fd = -1 } }
+    if lfd >= 0 { std.sys.Net.close_quiet(std.os.from_raw(lfd)) }
+    std.sync.Shared.release_mutex(move accept_mu)
+    std.sync.Shared.release_atomic(move stop)
+    std.sync.Shared.release_mutex(move sizes_sh)
+    std.sync.Shared.release(move pat_sh)
     0
 }
 
-priv fn null_conn(move conn: HttpConn, sizes: Map<str, u64>, pattern: [u8]) needs { std.sys.Net } {
+priv fn null_conn(move conn: HttpConn, sizes: view std.sync.Shared<std.sync.Mutex<Map<str, u64>>>, pattern: [u8]) needs { std.sys.Net } {
     let c = conn
     loop {
         let head_text = match read_head_text(mut c) {
@@ -806,7 +888,9 @@ priv fn null_conn(move conn: HttpConn, sizes: Map<str, u64>, pattern: [u8]) need
             send_text(mut c, "HTTP/1.1 200 OK\r\nContent-Length: ${body.len()}\r\n\r\n", std.bytes.of_str(body))
             continue
         }
-        let total = match sizes.lookup(key) { .Some(v) => v, .None => 0 }
+        let total = std.sync.Shared.with_mutex(sizes) { mut m =>
+            match m.lookup(key) { .Some(v) => v, .None => 0 }
+        }
         let off: u64 = 0
         let n = total
         let status: u64 = 200
