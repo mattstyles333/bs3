@@ -1,0 +1,30 @@
+namespace bench
+
+fn usage(code: u8) -> u8 needs { std.sys.Stdio } {
+    out("usage: bench <loadgen|aiload|slow|fuse|upload-ref|report|chart> [flags]")
+    out("  loadgen      concurrent HTTP/1.1 keep-alive SigV4 S3 load generator")
+    out("  aiload       AI trace generator/replayer (gen|replay|null)")
+    out("  slow         slow-client / backpressure benchmark")
+    out("  fuse         filesystem benchmark for a mountpoint directory")
+    out("  upload-ref   minimal upload server: MD5, CRC32/64, 8+4 coding, synced writes")
+    out("  report       Markdown tables from a run.sh output directory")
+    out("  chart        draws the README comparison SVG")
+    out("Run `bench <command> --help` for its flags.")
+    code
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let args = std.os.args()
+    if args.is_empty() { return usage(2) }
+    let cmd = args[0]
+    if cmd == "--help" || cmd == "-h" || cmd == "-help" || cmd == "help" { return usage(0) }
+    if cmd == "loadgen" { return provide { std.tasks.PoolTasks } { loadgen_main(args[1..]) } }
+    if cmd == "aiload" { return provide { std.tasks.PoolTasks, Advise } { aiload_main(args[1..]) } }
+    if cmd == "slow" { return provide { std.tasks.PoolTasks } { slow_main(args[1..]) } }
+    if cmd == "fuse" { return fuse_main(args[1..]) }
+    if cmd == "upload-ref" { return upload_ref_main(args[1..]) }
+    if cmd == "report" { return report_main(args[1..]) }
+    if cmd == "chart" { return chart_main(args[1..]) }
+    std.sys.Stdio.eprintln("bench: unknown command $cmd")
+    usage(2)
+}

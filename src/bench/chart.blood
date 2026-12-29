@@ -1,0 +1,180 @@
+namespace bench
+
+priv fn xml_escape(s: str) -> str {
+    let out = s.replace("&", "&amp;")
+    out = out.replace("<", "&lt;")
+    out = out.replace(">", "&gt;")
+    out = out.replace("\"", "&quot;")
+    out
+}
+
+priv fn num1(x: f64) -> str { f64_text(x, 1) }
+
+priv fn chart_text(mut body: std.bytes.Bytes, x: f64, y: f64, s: str, fill: str, size: f64, weight: u64, right: bool) -> f64 {
+    let adv = size * 0.6
+    let sx = if right { x - adv * s.len().to_f64() } else { x }
+    body.push_str("<text x=\"${num1(sx)}\" y=\"${num1(y)}\" fill=\"$fill\" font-family=\"DM Mono, monospace\" font-size=\"${num1(size)}\" font-weight=\"$weight\">${xml_escape(s)}</text>\n")
+    sx + adv * s.len().to_f64()
+}
+
+priv fn chart_rough(mut body: std.bytes.Bytes, x: f64, y: f64, w: f64, h: f64, j: f64, mut r: Rng) -> Rng {
+    let n = std.num.max(4u64, (w / 9.0).to_u64())
+    let pts = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i <= n {
+        let jitter_x = if i > 0 && i < n { (r.next() % 2000).to_f64() / 1000.0 - 1.0 } else { 0.0 }
+        let jitter_y = (r.next() % 2000).to_f64() / 1000.0 - 1.0
+        if i > 0 { pts.push_str(" ") }
+        pts.push_str("${num1(x + w * i.to_f64() / n.to_f64() + jitter_x * j)},${num1(y + jitter_y * j)}")
+        i += 1
+    }
+    let k = n + 1
+    while k > 0 {
+        k -= 1
+        let jitter_y = (r.next() % 2000).to_f64() / 1000.0 - 1.0
+        pts.push_str(" ${num1(x + w * k.to_f64() / n.to_f64())},${num1(y + h + jitter_y * j)}")
+    }
+    body.push_str("<polygon fill=\"#d13d47\" points=\"${pts.to_str() ?? ""}\"/>\n")
+    r
+}
+
+priv fn bayer_at(j: u64, i: u64) -> u64 {
+    let row: [u64] = if j % 4 == 0 { [0, 8, 2, 10] } else if j % 4 == 1 { [12, 4, 14, 6] } else if j % 4 == 2 { [3, 11, 1, 9] } else { [15, 7, 13, 5] }
+    row[i % 4]
+}
+
+priv fn chart_bar(mut body: std.bytes.Bytes, x: f64, y: f64, w: f64, system: u64, seed: u64) {
+    let wi = std.num.max(2u64, (w + 0.5).to_u64())
+    if system == 1 {
+        body.push_str("<rect x=\"${x.to_i64()}\" y=\"${y.to_i64()}\" width=\"$wi\" height=\"11\" fill=\"#858585\"/>\n")
+        return
+    }
+    if system == 2 {
+        body.push_str("<rect x=\"${num1(x + 0.5)}\" y=\"${num1(y + 0.5)}\" width=\"${wi - 1}\" height=\"10\" fill=\"url(#h)\" stroke=\"#5c5c5c\"/>\n")
+        return
+    }
+    let d = std.bytes.Bytes.new()
+    for j in 0..11u64 {
+        let run_start: i64 = -1
+        let i: u64 = 0
+        while i <= wi {
+            let edge = if i + 7 > wi { (i + 7 - wi).to_f64() / 10.0 } else { 0.0 }
+            let v = 0.74 + 0.2 * std.f64.sin(i.to_f64() / 17.0 + j.to_f64() / 5.0 + seed.to_f64() * 2.1) + 0.2 * std.f64.sin(i.to_f64() / 9.0 - j.to_f64() / 4.0 + seed.to_f64()) + edge
+            let on = i < wi && v > (bayer_at(j, i).to_f64() + 0.5) / 16.0
+            if on && run_start < 0 { run_start = i.to_i64() }
+            if !on && run_start >= 0 {
+                let start = run_start
+                let len = i.to_i64() - start
+                d.push_str("M${x.to_i64() + start} ${y.to_i64() + j.to_i64()}h${len}v1h-${len}z")
+                run_start = -1
+            }
+            i += 1
+        }
+    }
+    body.push_str("<path fill=\"#d13d47\" shape-rendering=\"crispEdges\" d=\"${d.to_str() ?? ""}\"/>\n")
+}
+
+priv fn chart_val(a: f64, unit: str) -> str {
+    let base = if a == a.trunc() { grouped_i64(a.to_i64()) } else if std.f64.abs(a) < 1.0 { f64_text(a, 2) } else { f64_text(a, 1) }
+    "$base$unit"
+}
+
+priv fn chart_panel(mut body: std.bytes.Bytes, mut desc: Vec<str>, x: f64, y: f64, title: str, note: str, more: bool, rows: [(str, str, str, f64, f64, f64)], mut r: Rng) -> Rng {
+    let end = chart_text(mut body, x, y, title, "#ececec", 14.6, 400, false)
+    let r2 = chart_rough(mut body, x, y + 10.0, end - x, 2.4, 0.7, mut r)
+    chart_text(mut body, x + 484.0, y, note, "#d13d47", 13.0, 400, true)
+    let names: [str] = ["s0", "RustFS", "SeaweedFS"]
+    let n: u64 = 0
+    for (label, sub, unit, v0, v1, v2) in rows {
+        let vals: [f64] = [v0, v1, v2]
+        let top = y + 34.0 + n.to_f64() * 62.0
+        chart_text(mut body, x, top + 16.0, label, "#ececec", 14.6, 400, false)
+        chart_text(mut body, x, top + 34.0, sub, "#8a8a8a", 12.0, 400, false)
+        let best = if more { std.num.max(v0, std.num.max(v1, v2)) } else { std.num.min(v0, std.num.min(v1, v2)) }
+        let vmax = std.num.max(v0, std.num.max(v1, v2))
+        for i in 0..3u64 {
+            let a = vals[i]
+            let by = top + i.to_f64() * 15.0
+            let w = 200.0 * a / vmax
+            chart_bar(mut body, x + 196.0, by, w, i, n + x.to_u64())
+            let is_best = a == best
+            let weight: u64 = if is_best { 500 } else { 400 }
+            let fill = if is_best { "#ececec" } else { "#a3a3a3" }
+            chart_text(mut body, x + 196.0 + std.num.max(2u64, (w + 0.5).to_u64()).to_f64() + 8.0, by + 10.0, chart_val(a, unit), fill, 12.5, weight, false)
+        }
+        let dline: str = ""
+        dline.push("$label, $sub: ")
+        for i in 0..3u64 {
+            if i > 0 { dline.push(", ") }
+            dline.push("${names[i]} ${chart_val(vals[i], unit)}")
+        }
+        dline.push(".")
+        desc.push(dline.clone())
+        n += 1
+    }
+    r2
+}
+
+pub fn chart_main(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    if has_help(args) {
+        out("usage: bench chart [OUT.svg]")
+        out("Draws the README comparison chart (same layout and numbers as the old chart.py).")
+        out("  -out bench/chart.svg   output path (or positional)")
+        return 0
+    }
+    let f = parse_flags(args, ["help"])
+    let out_path = if !f.positional.is_empty() { f.positional[0].clone() } else { f.str("out", "bench/chart.svg") }
+    let body = std.bytes.Bytes.new()
+    let desc: Vec<str> = []
+    let r = Rng.seeded(7)
+    chart_text(mut body, 28.0, 44.0, "SIZE, SPEED AND MEMORY", "#ececec", 16.0, 400, false)
+    let names: [str] = ["s0", "RustFS", "SeaweedFS"]
+    let legend_w = 14.6 * 0.6 * "s0RustFSSeaweedFS".len().to_f64()
+    let lx = 1032.0 - (3.0 * 34.0 + 2.0 * 24.0 + legend_w)
+    for i in 0..3u64 {
+        chart_bar(mut body, lx.round(), 34.0, 26.0, i, 2)
+        let fill = if i == 0 { "#d13d47" } else { "#a3a3a3" }
+        lx = chart_text(mut body, lx + 34.0, 44.0, names[i], fill, 14.6, 400, false) + 24.0
+    }
+    let r2 = chart_panel(mut body, mut desc, 28.0, 96.0, "SPEED", "longer is better", true, [
+        ("Small writes", "4 KB, per second", "", 17472.0, 2395.0, 2320.0),
+        ("Small reads", "4 KB, per second", "", 71182.0, 6120.0, 6189.0),
+        ("Read big files", "128 MiB objects", " MB/s", 2964.0, 1634.0, 1149.0),
+        ("Save checkpoint", "8 writers", " MB/s", 1298.0, 591.0, 240.0),
+        ("Load a model", "2 GiB", " MB/s", 2719.0, 1196.0, 830.0),
+    ], mut r)
+    let r3 = chart_panel(mut body, mut desc, 28.0, 482.0, "WAITING", "shorter is better", false, [
+        ("Small write", "slowest 1%", " ms", 7.1, 49.8, 54.1),
+        ("Read during save", "slowest 1%", " ms", 26.0, 383.0, 3065.0),
+        ("Restart", "after a crash", " s", 0.17, 0.59, 18.5),
+    ], mut r2)
+    let r4 = chart_panel(mut body, mut desc, 548.0, 96.0, "MEMORY", "shorter is better", false, [
+        ("Idle", "after start", " MB", 25.0, 150.0, 115.0),
+        ("Small files", "4 KB load, peak", " MB", 155.0, 408.0, 671.0),
+        ("AI loads", "peak", " MB", 131.0, 1009.0, 2166.0),
+        ("2,000 slow uploads", "peak", " MB", 116.0, 4315.0, 5866.0),
+    ], mut r3)
+    let _r5 = chart_panel(mut body, mut desc, 548.0, 420.0, "SIZE", "shorter is better", false, [
+        ("Download", "container image", " MB", 24.7, 286.0, 301.0),
+        ("Program", "one file", " MB", 8.4, 754.0, 249.0),
+    ], mut r4)
+    chart_text(mut body, 548.0, 630.0, "White marks the best of the three.", "#a3a3a3", 13.0, 400, false)
+    chart_text(mut body, 548.0, 654.0, "One shared cloud machine: 2 cores, 1 disk, 1 copy,", "#8a8a8a", 13.0, 400, false)
+    chart_text(mut body, 548.0, 674.0, "no TLS, every write synced. Gaps under 2× may be", "#8a8a8a", 13.0, 400, false)
+    chart_text(mut body, 548.0, 694.0, "noise. RustFS 1.1.0, SeaweedFS 4.59, 2026-12-24.", "#8a8a8a", 13.0, 400, false)
+
+    let svg: str = ""
+    svg.push("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 1060 748\" width=\"1060\" height=\"748\" role=\"img\" aria-labelledby=\"t d\">\n")
+    svg.push("<title id=\"t\">s0, RustFS and SeaweedFS compared on size, speed and memory</title>\n")
+    svg.push("<desc id=\"d\">${xml_escape(std.text.join(desc, " "))}</desc>\n")
+    svg.push("<defs><pattern id=\"h\" width=\"6\" height=\"6\" patternUnits=\"userSpaceOnUse\"><path d=\"M-1 7L7 -1M-1 1L1 -1M5 7L7 5\" stroke=\"#6a6a6a\" stroke-width=\".9\"/></pattern></defs>\n")
+    svg.push("<rect width=\"1060\" height=\"748\" rx=\"6\" fill=\"#0c0c0c\"/>\n")
+    svg.push(body.to_str() ?? "")
+    svg.push("</svg>\n")
+    let ok = try { std.sys.Fs.write(out_path, std.bytes.of_str(svg))?; true } catch { std.sys.IoError { .. } => false }
+    if !ok {
+        err_line("chart: cannot write $out_path")
+        return 1
+    }
+    0
+}

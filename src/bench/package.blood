@@ -1,0 +1,10 @@
+Package {
+    name: "bench"
+    version: "0.1.0"
+    entry: "bench.main"
+    ffi: Ffi { symbols: ["posix_fadvise"] }
+    deps: [
+        Dep { name: "base" }
+        Dep { name: "coding" }
+    ]
+}

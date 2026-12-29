@@ -1,0 +1,407 @@
+namespace bench
+
+pub struct Rec {
+    vals: Map<str, f64>
+    bad: u64
+    client: f64
+}
+
+priv fn rkey(load: str, system: str) -> str { "$load|$system" }
+
+priv fn jstr(c: std.json.Cursor, key: str) -> str {
+    let got: Option<str> = try { c.opt_str(key)? } catch { std.json.Bad { .. } => .None }
+    got ?? ""
+}
+
+priv fn jf64(c: std.json.Cursor, key: str) -> f64 {
+    try { c.f64_or(key, 0.0)? } catch { std.json.Bad { .. } => 0.0 }
+}
+
+priv fn jhas(c: std.json.Cursor, key: str) -> bool {
+    let got = try { c.get_field(key)? } catch { std.json.Bad { .. } => .None }
+    got.is_some()
+}
+
+priv fn rec_put(mut r: Rec, key: str, v: f64) {
+    r.vals.insert(key.clone(), v)
+}
+
+priv fn median_of(mut v: Vec<f64>) -> f64 {
+    if v.is_empty() { return 0.0 }
+    v.sort()
+    let n = v.len()
+    if n % 2 == 1 { v[n / 2] } else { (v[n / 2 - 1] + v[n / 2]) / 2.0 }
+}
+
+priv fn middle(runs: Map<str, Vec<Rec>>, load: str, system: str, key: str) -> Option<f64> {
+    let recs = match runs.lookup(rkey(load, system)) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let vals: Vec<f64> = []
+    for r in recs {
+        let hit = r.vals.lookup(key)
+        if hit is .Some(x) { vals.push(x) }
+    }
+    if vals.is_empty() { return .None }
+    .Some(median_of(mut vals))
+}
+
+priv fn show_num(v: Option<f64>) -> str {
+    let x = match v {
+        .Some(x) => x,
+        .None => return "–",
+    }
+    let a = std.f64.abs(x)
+    if a >= 100.0 {
+        grouped_i64(x.to_i64())
+    } else if a >= 10.0 {
+        f64_text(x, 1)
+    } else {
+        f64_text(x, 2)
+    }
+}
+
+priv fn cell(runs: Map<str, Vec<Rec>>, load: str, system: str, key: str) -> str {
+    let recs = match runs.lookup(rkey(load, system)) {
+        .Some(v) => v,
+        .None => return "–",
+    }
+    if recs.is_empty() { return "–" }
+    let m = middle(runs, load, system, key)
+    let s = show_num(m)
+    let vals: Vec<f64> = []
+    let clients: Vec<f64> = []
+    let bad: u64 = 0
+    for r in recs {
+        let hit = r.vals.lookup(key)
+        if hit is .Some(x) { vals.push(x) }
+        clients.push(r.client)
+        bad += r.bad
+    }
+    if vals.len() > 1 {
+        vals.sort()
+        if m is .Some(mv) {
+            if mv != 0.0 && (vals[vals.len() - 1] - vals[0]) / mv > 0.2 { s.push(" †") }
+        }
+    }
+    if !clients.is_empty() && median_of(mut clients) > 1.6 { s.push(" ‡") }
+    if bad > 0 { s.push(" ($bad failed)") }
+    s
+}
+
+priv fn system_name(s: str) -> str {
+    if s == "s0-before" { return "s0 before" }
+    if s == "rustfs" { return "RustFS strict" }
+    if s == "seaweedfs" { return "SeaweedFS synced" }
+    if s == "c" { return "C upload server" }
+    "s0"
+}
+
+priv fn table(runs: Map<str, Vec<Rec>>, systems: [str], rows: [(str, str, str)]) needs { std.sys.Stdio } {
+    let head: str = "| Load | "
+    let first = true
+    for s in systems {
+        if !first { head.push(" | ") }
+        first = false
+        head.push(system_name(s))
+    }
+    head.push(" |")
+    out(head)
+    let seps: str = "|---|"
+    let si: u64 = 1
+    while si < systems.len() {
+        seps.push("---|")
+        si += 1
+    }
+    out(seps)
+    for (text, load, key) in rows {
+        let line: str = "| $text | "
+        let f2 = true
+        for s in systems {
+            if !f2 { line.push(" | ") }
+            f2 = false
+            line.push(cell(runs, load, s, key))
+        }
+        line.push(" |")
+        out(line)
+    }
+    out("")
+}
+
+priv fn best_of(runs: Map<str, Vec<Rec>>, system: str, loads: [str], key: str) -> Option<f64> {
+    let best: Option<f64> = .None
+    for load in loads {
+        let v = middle(runs, load, system, key)
+        if v is .Some(x) {
+            best = match best {
+                .Some(b) => .Some(std.num.max(b, x)),
+                .None => .Some(x),
+            }
+        }
+    }
+    best
+}
+
+priv fn ratio_of(a: Option<f64>, b: Option<f64>) -> Option<f64> {
+    let x = match a {
+        .Some(x) => x,
+        .None => return .None,
+    }
+    let y = match b {
+        .Some(y) => y,
+        .None => return .None,
+    }
+    if y == 0.0 { return .None }
+    .Some(x / y)
+}
+
+priv fn per_core(x: Option<f64>) -> Option<f64> {
+    match x {
+        .Some(v) => .Some(v / 2.0),
+        .None => .None,
+    }
+}
+
+priv fn target_value(idx: u64, runs: Map<str, Vec<Rec>>, s: str) -> Option<f64> {
+    if idx == 0 { return per_core(best_of(runs, s, ["put-16", "put-64", "put-256"], "ops_per_s")) }
+    if idx == 1 { return per_core(best_of(runs, s, ["get-16", "get-64", "get-256"], "ops_per_s")) }
+    if idx == 2 { return middle(runs, "put-16", s, "p99_ms") }
+    if idx == 3 { return middle(runs, "put-64", s, "p99_ms") }
+    if idx == 4 { return middle(runs, "put-256", s, "p99_ms") }
+    if idx == 5 { return ratio_of(middle(runs, "upload-1", s, "MBps"), middle(runs, "upload-1", "c", "MBps")) }
+    if idx == 6 { return ratio_of(middle(runs, "upload-16", s, "MBps"), middle(runs, "upload-16", "c", "MBps")) }
+    if idx == 7 { return ratio_of(middle(runs, "read-shards", s, "mb_per_cpu"), .Some(1000.0)) }
+    if idx == 8 { return ratio_of(middle(runs, "put-model", s, "mb_per_cpu"), .Some(1000.0)) }
+    if idx == 9 { return ratio_of(middle(runs, "steady-reads-during-save", s, "P99"), middle(runs, "steady-reads", s, "P99")) }
+    if idx == 10 { return ratio_of(middle(runs, "steady-reads-during-save", s, "BgMBps"), middle(runs, "save-checkpoint", s, "MBps")) }
+    if idx == 11 { return middle(runs, "read-ranges", s, "read_x") }
+    middle(runs, "list-records", s, "Seconds")
+}
+
+priv fn fmt_mark(x: f64) -> str {
+    if x == x.trunc() { grouped_i64(x.to_i64()) } else { f64_text(x, 2) }
+}
+
+priv fn push_rec(mut runs: Map<str, Vec<Rec>>, load: str, system: str, move r: Rec) {
+    let key = rkey(load, system)
+    let hit = runs.lookup(key)
+    match hit {
+        .Some(_) => {
+            let vec = runs.get(key) catch { std.NotFound { .. } => return }
+            vec.push(move r)
+            runs.insert(key.clone(), vec)
+        }
+        .None => {
+            let vec: Vec<Rec> = [move r]
+            runs.insert(move key, move vec)
+        }
+    }
+}
+
+priv fn load_runs(out_dir: str) -> Map<str, Vec<Rec>> needs { std.sys.Fs } {
+    let runs: Map<str, Vec<Rec>> = Map.new()
+    let small_text = read_text_or(join_path(out_dir, "small.jsonl"), "")
+    for line in small_text.split("\n") {
+        if line.is_empty() { continue }
+        let c = std.json.Cursor.new(std.bytes.of_str(line))
+        let label = jstr(c, "label")
+        let parts = label.split("/")
+        if parts.len() < 3 { continue }
+        let vals: Map<str, f64> = Map.new()
+        vals.insert("ops_per_s", jf64(c, "ops_per_s"))
+        vals.insert("p99_ms", jf64(c, "p99_ms"))
+        vals.insert("server_cpu_us_per_op", jf64(c, "server_cpu_us_per_op"))
+        let r = Rec { vals, bad: jf64(c, "errors").to_u64() + jf64(c, "not_200").to_u64() + jf64(c, "wrong_data").to_u64(), client: jf64(c, "client_cores") }
+        push_rec(mut runs, parts[2], parts[0], move r)
+    }
+    for fname in ["ai.jsonl", "upload.jsonl"] {
+        let text = read_text_or(join_path(out_dir, fname), "")
+        for line in text.split("\n") {
+            if line.is_empty() { continue }
+            let c = std.json.Cursor.new(std.bytes.of_str(line))
+            let moved = jf64(c, "MBps") * jf64(c, "Seconds") + jf64(c, "BgMBps") * jf64(c, "BgSeconds")
+            let busy = std.num.max(jf64(c, "Seconds"), jf64(c, "BgSeconds"))
+            let vals: Map<str, f64> = Map.new()
+            vals.insert("MBps", jf64(c, "MBps"))
+            vals.insert("Seconds", jf64(c, "Seconds"))
+            vals.insert("OpsPerS", jf64(c, "OpsPerS"))
+            vals.insert("P50", jf64(c, "P50"))
+            vals.insert("P99", jf64(c, "P99"))
+            vals.insert("BgMBps", jf64(c, "BgMBps"))
+            vals.insert("mb_per_cpu", moved / std.num.max(jf64(c, "ServerCPU"), 0.01))
+            vals.insert("read_x", if moved != 0.0 { jf64(c, "DiskReadMB") / moved } else { 0.0 })
+            let client = if busy != 0.0 { jf64(c, "ClientCPU") / busy } else { 0.0 }
+            let r = Rec { vals, bad: jf64(c, "Errors").to_u64(), client }
+            push_rec(mut runs, jstr(c, "Phase"), jstr(c, "System"), r)
+        }
+    }
+    let slow_text = read_text_or(join_path(out_dir, "slow.jsonl"), "")
+    for line in slow_text.split("\n") {
+        if line.is_empty() { continue }
+        let c = std.json.Cursor.new(std.bytes.of_str(line))
+        let label = jstr(c, "label")
+        let system = label.split("/")[0].clone()
+        let vals: Map<str, f64> = Map.new()
+        vals.insert("alone_p99_ms", jf64(c, "alone_p99_ms"))
+        vals.insert("p99_ms", jf64(c, "p99_ms"))
+        vals.insert("rss_peak_mb", jf64(c, "rss_peak_mb"))
+        let r = Rec { vals, bad: jf64(c, "uploads_failed").to_u64() + jf64(c, "reads_failed").to_u64(), client: 0.0 }
+        push_rec(mut runs, "slow", system, move r)
+    }
+    let other_text = read_text_or(join_path(out_dir, "other.jsonl"), "")
+    for line in other_text.split("\n") {
+        if line.is_empty() { continue }
+        let c = std.json.Cursor.new(std.bytes.of_str(line))
+        let vals: Map<str, f64> = Map.new()
+        if jhas(c, "ms") { vals.insert("ms", jf64(c, "ms")) }
+        if jhas(c, "mb") { vals.insert("mb", jf64(c, "mb")) }
+        let r = Rec { vals, bad: 0, client: 0.0 }
+        push_rec(mut runs, jstr(c, "what"), jstr(c, "system"), r)
+    }
+    runs
+}
+
+pub fn report_main(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    if has_help(args) {
+        out("usage: bench report OUTDIR")
+        out("Prints run.sh results (small/ai/upload/slow/other .jsonl in OUTDIR) as Markdown tables.")
+        return 0
+    }
+    let f = parse_flags(args, ["help"])
+    let out_dir = if !f.positional.is_empty() { f.positional[0].clone() } else { f.str("dir", ".") }
+    let runs = load_runs(out_dir)
+    let all_systems = ["s0", "s0-before", "rustfs", "seaweedfs", "c"]
+    let present: Vec<str> = []
+    for s in all_systems {
+        let found = for k in runs.keys_view() {
+            if k.ends_with("|$s") { break true }
+        } else { false }
+        if found { present.push(s.clone()) }
+    }
+    let no_c: Vec<str> = []
+    for s in present {
+        if s != "c" { no_c.push(s.clone()) }
+    }
+    // Against the targets.
+    let texts = [
+        "4 KB PUT/s per core, synced",
+        "4 KB GET/s per core",
+        "4 KB PUT p99, 16 connections, ms",
+        "4 KB PUT p99, 64 connections, ms",
+        "4 KB PUT p99, 256 connections, ms",
+        "Uploads of 64 MiB against the C server, 1 at once",
+        "Uploads of 64 MiB against the C server, 16 at once",
+        "Large reads, GB per CPU-second",
+        "Large uploads, 8 parts at once, GB per CPU-second",
+        "Read p99 during a checkpoint, times its value alone",
+        "Checkpoint speed with reads going on, against without",
+        "Bytes read from disk per byte asked for, 6 to 49 KB ranges",
+        "List 20,000 keys, s",
+    ]
+    let marks: [f64] = [3000.0, 10000.0, 8.0, 8.0, 8.0, 0.7, 0.7, 1.5, 0.5, 3.0, 0.7, 1.2, 0.5]
+    let more_better: [bool] = [true, true, false, false, false, true, true, true, true, false, true, false, false]
+    let others: Vec<str> = []
+    for s in no_c {
+        if s != "s0" { others.push(s.clone()) }
+    }
+    let thead: str = "### Against the targets\n\n| Target | Mark | s0 | | "
+    let first = true
+    for s in others {
+        if !first { thead.push(" | ") }
+        first = false
+        thead.push(system_name(s))
+    }
+    thead.push(" |")
+    out(thead)
+    let seps2: str = ""
+    let si2: u64 = 0
+    while si2 < 4 + others.len() {
+        seps2.push("---|")
+        si2 += 1
+    }
+    out(seps2)
+    for idx in 0..texts.len() {
+        let v = target_value(idx, runs, "s0")
+        let verdict: str = match v {
+            .None => "not run",
+            .Some(x) => {
+                let pass = if more_better[idx] { x >= marks[idx] } else { x <= marks[idx] }
+                if pass { "pass" } else { "**MISS**" }
+            }
+        }
+        let cmp = if more_better[idx] { "≥" } else { "≤" }
+        let line: str = "| ${texts[idx]} | $cmp ${fmt_mark(marks[idx])} | ${show_num(v)} | $verdict | "
+        let f3 = true
+        for s in others {
+            if !f3 { line.push(" | ") }
+            f3 = false
+            line.push(show_num(target_value(idx, runs, s)))
+        }
+        line.push(" |")
+        out(line)
+    }
+    out("")
+    out("### Small objects, 4 KB\n")
+    let small_rows: Vec<(str, str, str)> = []
+    for c in [1u64, 16, 64, 256] {
+        small_rows.push(("PUT/s, $c connections", "put-$c", "ops_per_s"))
+    }
+    for c in [1u64, 16, 64, 256] {
+        small_rows.push(("PUT p99 ms, $c connections", "put-$c", "p99_ms"))
+    }
+    for c in [16u64, 64, 256] {
+        small_rows.push(("GET/s, $c connections", "get-$c", "ops_per_s"))
+    }
+    for c in [16u64, 64, 256] {
+        small_rows.push(("GET p99 ms, $c connections", "get-$c", "p99_ms"))
+    }
+    small_rows.push(("Server CPU per PUT, µs, 64 connections", "put-64", "server_cpu_us_per_op"))
+    small_rows.push(("Server CPU per GET, µs, 64 connections", "get-64", "server_cpu_us_per_op"))
+    small_rows.push(("First read after `kill -9`, ms", "first read after kill -9", "ms"))
+    small_rows.push(("Peak memory, MB", "peak memory after small", "mb"))
+    table(runs, no_c.clone(), small_rows)
+
+    out("### AI loads\n")
+    let ai_rows: [(str, str, str)] = [
+        ("Write 128 MiB shards, MB/s", "put-shards", "MBps"),
+        ("Write 115 KB images, per s", "put-images", "OpsPerS"),
+        ("Write 4 KB records, per s", "put-records", "OpsPerS"),
+        ("List 20,000 keys, s", "list-records", "Seconds"),
+        ("Read whole shards, 8 readers, MB/s", "read-shards", "MBps"),
+        ("Random 6 to 49 KB ranges, 32 readers, per s", "read-ranges", "OpsPerS"),
+        ("Read images in random order, 64 readers, per s", "read-images", "OpsPerS"),
+        ("Read 4 KB records, 64 readers, per s", "read-records", "OpsPerS"),
+        ("Save checkpoint, 8 writers, MB/s", "save-checkpoint", "MBps"),
+        ("Restore checkpoint, MB/s", "restore-checkpoint", "MBps"),
+        ("Load 2 GiB model, 8 requests at once, MB/s", "load-model-8", "MBps"),
+        ("Load model, 32 requests at once, MB/s", "load-model-32", "MBps"),
+        ("4 clients load the same model, MB/s", "load-model-4x8", "MBps"),
+        ("505 image reads/s alone, p99 ms", "steady-reads", "P99"),
+        ("The same during a checkpoint, p50 ms", "steady-reads-during-save", "P50"),
+        ("The same during a checkpoint, p99 ms", "steady-reads-during-save", "P99"),
+        ("That checkpoint, MB/s", "steady-reads-during-save", "BgMBps"),
+        ("Large reads, MB per CPU-second", "read-shards", "mb_per_cpu"),
+        ("Large writes, MB per CPU-second", "put-model", "mb_per_cpu"),
+        ("Small ranges, bytes from disk per byte asked for", "read-ranges", "read_x"),
+        ("Peak memory, MB", "peak memory after ai", "mb"),
+    ]
+    table(runs, no_c.clone(), ai_rows)
+
+    out("### Uploads\n")
+    let up_rows: [(str, str, str)] = [
+        ("64 MiB objects, 1 at once, MB/s", "upload-1", "MBps"),
+        ("64 MiB objects, 16 at once, MB/s", "upload-16", "MBps"),
+        ("One 5 GiB object, MB/s", "upload-5g", "MBps"),
+        ("Read it back, MB/s", "read-5g", "MBps"),
+        ("Peak memory, MB", "peak memory after upload", "mb"),
+    ]
+    table(runs, present.clone(), up_rows)
+    let slow_rows: [(str, str, str)] = [
+        ("Small read p99 alone, ms", "slow", "alone_p99_ms"),
+        ("Small read p99 with 2,000 slow uploads, ms", "slow", "p99_ms"),
+        ("Peak memory with 2,000 slow uploads, MB", "slow", "rss_peak_mb"),
+    ]
+    table(runs, no_c.clone(), slow_rows)
+    0
+}

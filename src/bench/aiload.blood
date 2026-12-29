@@ -1,0 +1,814 @@
+namespace bench
+
+/// `posix_fadvise(2)` from libc, for `-evict-dir`.
+pub shareable extern service Advise {
+    fn posix_fadvise(fd: i32, off: i64, len: i64, advice: i32) -> i32 fails { std.os.Errno } = "posix_fadvise"
+}
+
+pub struct Op {
+    lane: i64
+    at_us: i64
+    verb: str
+    key: str
+    off: i64
+    len: i64
+    part: i64
+    inflight: i64
+}
+
+pub fn aiload_phases() -> Vec<str> {
+    ["put-shards", "put-images", "put-records", "list-records", "read-shards", "read-ranges", "read-images", "read-records", "save-checkpoint", "restore-checkpoint", "put-model", "load-model-8", "load-model-32", "load-model-4x8", "steady-reads", "steady-reads-during-save"]
+}
+
+priv fn mkop(lane: i64, at_us: i64, verb: str, key: str, off: i64, len: i64, part: i64, inflight: i64) -> Op {
+    Op { lane, at_us, verb: verb.clone(), key: key.clone(), off, len, part, inflight }
+}
+
+priv fn shard_key(i: u64) -> str { "train/shards/shard-${pad_u64(i, 5)}.bin" }
+priv fn small_key(i: u64) -> str { "train/images/${pad_u64(i % 100, 3)}/img-${pad_u64(i, 7)}.bin" }
+priv fn tiny_key(i: u64) -> str { "train/records/${pad_u64(i % 100, 3)}/rec-${pad_u64(i, 7)}.bin" }
+priv fn rank_key(step: u64, rank: u64) -> str { "ckpt/step-${pad_u64(step, 6)}/rank-${pad_u64(rank, 5)}.pt" }
+
+pub const MODEL_KEY: str = "models/llm/model-00001-of-00001.safetensors"
+
+priv fn small_sizes(mut r: Rng, n: u64) -> Vec<u64> {
+    let sigma = 0.5
+    let mu = std.f64.ln(115000.0) - sigma * sigma / 2.0
+    let out = Vec.with_capacity<u64>(n)
+    for _ in 0..n {
+        let z = normal01(mut r)
+        let v = (mu + sigma * z).exp()
+        let size = if v < 4096.0 { 4096 } else if v > 2097152.0 { 2097152 } else { v.to_u64() }
+        out.push(size)
+    }
+    out
+}
+
+pub fn generate(seed: u64, tiny_n: u64) -> Vec<(str, Vec<Op>)> {
+    let r = Rng.seeded(seed)
+    let sizes = small_sizes(mut r, 12000)
+    let put_shards: Vec<Op> = []
+    let put_images: Vec<Op> = []
+    let put_records: Vec<Op> = []
+    let list_records: Vec<Op> = []
+    let read_shards: Vec<Op> = []
+    let read_ranges: Vec<Op> = []
+    let read_images: Vec<Op> = []
+    let read_records: Vec<Op> = []
+    let save_checkpoint: Vec<Op> = []
+    let restore_checkpoint: Vec<Op> = []
+    let put_model: Vec<Op> = []
+    let load8: Vec<Op> = []
+    let load32: Vec<Op> = []
+    let load4x8: Vec<Op> = []
+    let steady: Vec<Op> = []
+    let steady_save: Vec<Op> = []
+
+    for i in 0..16 {
+        put_shards.push(mkop((i % 4).to_i64(), -1, "MPUT", shard_key(i), 0, 134217728, 16777216, 2))
+    }
+    for i in 0..12000 {
+        put_images.push(mkop((i % 64).to_i64(), -1, "PUT", small_key(i), 0, sizes[i].to_i64(), 0, 0))
+    }
+    for i in 0..tiny_n {
+        put_records.push(mkop((i % 64).to_i64(), -1, "PUT", tiny_key(i), 0, 4096, 0, 0))
+    }
+    list_records.push(mkop(0, -1, "LIST", "train/records/", 0, tiny_n.to_i64(), 0, 0))
+
+    let p1 = perm_of(mut r, 16)
+    for lane in 0..16 {
+        read_shards.push(mkop((lane % 8).to_i64(), -1, "GET", shard_key(p1[lane]), 0, 134217728, 0, 0))
+    }
+    for i in 0..20000 {
+        let n: i64 = (6144 << r.below(4)).to_i64()
+        let off = r.below(134217728u64 - n.to_u64()).to_i64()
+        read_ranges.push(mkop((i % 32).to_i64(), -1, "GET", shard_key(r.below(16)), off, n, 0, 0))
+    }
+    let p2 = perm_of(mut r, 12000)
+    for n in 0..12000 {
+        read_images.push(mkop((n % 64).to_i64(), -1, "GET", small_key(p2[n]), 0, sizes[p2[n]].to_i64(), 0, 0))
+    }
+    let p3 = perm_of(mut r, tiny_n)
+    for n in 0..tiny_n {
+        read_records.push(mkop((n % 64).to_i64(), -1, "GET", tiny_key(p3[n]), 0, 4096, 0, 0))
+    }
+
+    for k in 0..8 {
+        save_checkpoint.push(mkop(k.to_i64(), -1, "MPUT", rank_key(1000, k), 0, 268435456, 16777216, 4))
+        for c in 0..32 {
+            restore_checkpoint.push(mkop((k * 4 + c % 4).to_i64(), -1, "GET", rank_key(1000, k), (c * 8388608).to_i64(), 8388608, 0, 0))
+        }
+    }
+
+    put_model.push(mkop(0, -1, "MPUT", MODEL_KEY, 0, 2147483648, 16777216, 8))
+    let header: i64 = 40008
+    let model_size: i64 = 2147483648
+    let load_chunk: i64 = 8388608
+    for copies in 0..1 {
+        let i: i64 = 0
+        let off: i64 = header
+        while off < model_size {
+            let n = std.num.min(load_chunk, model_size - off)
+            load8.push(mkop((copies * 8).to_i64() + i % 8, -1, "GET", MODEL_KEY, off, n, 0, 0))
+            i += 1
+            off += load_chunk
+        }
+    }
+    {
+        let i: i64 = 0
+        let off2: i64 = header
+        while off2 < model_size {
+            let n = std.num.min(load_chunk, model_size - off2)
+            load32.push(mkop(i % 32, -1, "GET", MODEL_KEY, off2, n, 0, 0))
+            i += 1
+            off2 += load_chunk
+        }
+    }
+    for copies in 0..4 {
+        let i: i64 = 0
+        let off: i64 = copies.to_i64() * 0 + header
+        while off < model_size {
+            let n = std.num.min(load_chunk, model_size - off)
+            load4x8.push(mkop((copies * 8).to_i64() + i % 8, -1, "GET", MODEL_KEY, off, n, 0, 0))
+            i += 1
+            off += load_chunk
+        }
+    }
+
+    let perm = perm_of(mut r, 12000)
+    for n in 0..5050 {
+        let at = (n * 1000000 / 505).to_i64()
+        steady.push(mkop((n % 64).to_i64(), at, "GET", small_key(perm[n]), 0, sizes[perm[n]].to_i64(), 0, 0))
+        steady_save.push(mkop((n % 64).to_i64(), at, "GET", small_key(perm[5050 + n]), 0, sizes[perm[5050 + n]].to_i64(), 0, 0))
+    }
+    for step in 2000..2002 {
+        for k in 0..8 {
+            steady_save.push(mkop(1000 + k.to_i64(), -1, "MPUT", rank_key(step, k), 0, 268435456, 16777216, 4))
+        }
+    }
+
+    [
+        ("put-shards", put_shards),
+        ("put-images", put_images),
+        ("put-records", put_records),
+        ("list-records", list_records),
+        ("read-shards", read_shards),
+        ("read-ranges", read_ranges),
+        ("read-images", read_images),
+        ("read-records", read_records),
+        ("save-checkpoint", save_checkpoint),
+        ("restore-checkpoint", restore_checkpoint),
+        ("put-model", put_model),
+        ("load-model-8", load8),
+        ("load-model-32", load32),
+        ("load-model-4x8", load4x8),
+        ("steady-reads", steady),
+        ("steady-reads-during-save", steady_save),
+    ]
+}
+
+priv fn write_traces(dir: str, traces: [(str, Vec<Op>)]) needs { std.sys.Fs, std.sys.Stdio } {
+    let made = try { std.sys.Fs.make_dir_all(dir)?; true } catch { std.sys.IoError { .. } => false }
+    let _ = made
+    for (name, ops) in traces {
+        let b = std.bytes.Bytes.new()
+        for o in ops {
+            b.push_str("${o.lane}\t${o.at_us}\t${o.verb}\t${o.key}\t${o.off}\t${o.len}\t${o.part}\t${o.inflight}\n")
+        }
+        let hex = std.enc.hex_32(std.crypto.sha256(b.view_of()))
+        let path = join_path(dir, "$name.tsv")
+        let ok = try { std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move b))?; true } catch { std.sys.IoError { .. } => false }
+        if !ok { err_line("aiload gen: cannot write $path") }
+        out("$hex  $name.tsv")
+    }
+}
+
+pub fn read_trace(path: str) -> Vec<Op> needs { std.sys.Fs } fails { Prob } {
+    let text = read_text_or(path, "")
+    if text.is_empty() && !file_exists(path) { fail Prob { why: "cannot read trace $path" } }
+    let ops: Vec<Op> = []
+    for line in text.split("\n") {
+        if line.is_empty() { continue }
+        let f = line.split("\t")
+        if f.len() < 8 { fail Prob { why: "bad trace line in $path: $line" } }
+        ops.push(mkop(parse_i64_or(f[0], 0), parse_i64_or(f[1], -1), f[2], f[3], parse_i64_or(f[4], 0), parse_i64_or(f[5], 0), parse_i64_or(f[6], 0), parse_i64_or(f[7], 0)))
+    }
+    ops
+}
+
+priv fn count_substr(s: str, sub: str) -> u64 {
+    let n: u64 = 0
+    let at: u64 = 0
+    while at < s.len() {
+        let hit = std.text.find_from(s, sub, at) catch { std.NotFound { .. } => break }
+        n += 1
+        at = hit + sub.len()
+    }
+    n
+}
+
+priv fn between(s: str, open: str, close: str) -> str {
+    let a = std.text.find(s, open) catch { std.NotFound { .. } => return "" }
+    let start = a + open.len()
+    let b = std.text.find_from(s, close, start) catch { std.NotFound { .. } => return "" }
+    s[start..b].clone()
+}
+
+pub struct AiCfg {
+    host: str
+    access: str
+    secret: str
+    pid: str
+}
+
+pub struct Sample {
+    bg: bool
+    start_us: u64
+    took_us: u64
+    ttfb_us: u64
+    bytes: u64
+    err: str
+    mismatch: bool
+}
+
+pub struct ExecOut {
+    err: str
+    mismatch: bool
+    ttfb_us: u64
+    bytes: u64
+}
+
+priv fn exec_ok(bytes: u64) -> ExecOut { ExecOut { err: "", mismatch: false, ttfb_us: 0, bytes } }
+priv fn exec_err(why: str) -> ExecOut { ExecOut { err: why.clone(), mismatch: false, ttfb_us: 0, bytes: 0 } }
+
+priv fn status_err(head: RespHead, body: [u8], method: str, path: str) -> str {
+    if head.status / 100 == 2 { return "" }
+    let text = std.text.from_utf8_lossy(body)
+    if text.len() > 500 { text = text[..500].clone() }
+    "$method $path: status ${head.status} $text"
+}
+
+priv fn ai_get(mut c: Client, o: Op, pattern: [u8]) -> ExecOut needs { std.sys.Net, std.sys.Clock } {
+    let whole = o.off == 0 && !o.key.starts_with("models/") && !o.key.starts_with("ckpt/")
+    let range: Option<(u64, u64)> = if whole { .None } else { .Some((o.off.to_u64(), (o.off + o.len - 1).to_u64())) }
+    let path = "/aibench/${o.key}"
+    let head = client_begin(mut c, Req { method: "GET", path: path.clone(), query: "", hash: "UNSIGNED-PAYLOAD" }, .None, range) catch {
+        Prob { why } => return exec_err(why),
+    }
+    if head.status / 100 != 2 {
+        let body = client_read_body(mut c, head) catch { Prob { .. } => [] }
+        return exec_err(status_err(head, body, "GET", path))
+    }
+    let t0 = now_ns()
+    let cur = content_start(o.key, o.off.to_u64(), o.len.to_u64())
+    let out = ExecOut { err: "", mismatch: false, ttfb_us: 0, bytes: o.len.to_u64() }
+    let left = head.length
+    while left > 0 {
+        let chunk = http_take(mut c.conn, 262144) catch {
+            Prob { why } => return exec_err(why),
+        }
+        if chunk.is_empty() {
+            out.mismatch = true
+            out.err = "content mismatch"
+            return out
+        }
+        if out.ttfb_us == 0 { out.ttfb_us = (now_ns() - t0) / 1000 }
+        let want = content_next(mut cur, pattern, chunk.len())
+        if want.view_of() != chunk.view_of() {
+            out.mismatch = true
+            out.err = "content mismatch"
+            return out
+        }
+        left -= std.num.min(left, chunk.len())
+    }
+    if cur.left != 0 {
+        out.mismatch = true
+        out.err = "content mismatch"
+    }
+    out
+}
+
+priv fn ai_put(mut c: Client, o: Op, pattern: [u8]) -> ExecOut needs { std.sys.Net, std.sys.Clock } {
+    let path = "/aibench/${o.key}"
+    let head = client_put_pattern(mut c, path, "", pattern, o.key, o.off.to_u64(), o.len.to_u64()) catch {
+        Prob { why } => return exec_err(why),
+    }
+    if head.status / 100 != 2 {
+        let body = client_read_body(mut c, head) catch { Prob { .. } => [] }
+        return exec_err(status_err(head, body, "PUT", path))
+    }
+    let _body = client_read_body(mut c, head) catch { Prob { .. } => [] }
+    exec_ok(o.len.to_u64())
+}
+
+priv fn ai_multipart(mut c: Client, o: Op, pattern: [u8]) -> ExecOut needs { std.sys.Net, std.sys.Clock } {
+    let path = "/aibench/${o.key}"
+    let init = client_do(mut c, "POST", path, "uploads=", [], false) catch {
+        Prob { why } => return exec_err(why),
+    }
+    let init_head = init.0
+    if init_head.status / 100 != 2 { return exec_err(status_err(init_head, init.1, "POST", path)) }
+    let upload_id = between(std.text.from_utf8_lossy(init.1), "<UploadId>", "</UploadId>")
+    if upload_id.is_empty() { return exec_err("no UploadId in initiate reply") }
+    let nparts = (o.len.to_u64() + o.part.to_u64() - 1) / o.part.to_u64()
+    let tags: Vec<(u64, str)> = []
+    let i: u64 = 0
+    while i < nparts {
+        let off = i * o.part.to_u64()
+        let n = std.num.min(o.part.to_u64(), o.len.to_u64() - off)
+        let q = query_build([("partNumber", "${i + 1}"), ("uploadId", upload_id.clone())])
+        let head = client_put_pattern(mut c, path, q, pattern, o.key, off, n) catch {
+            Prob { why } => return exec_err(why),
+        }
+        if head.status / 100 != 2 {
+            let body = client_read_body(mut c, head) catch { Prob { .. } => [] }
+            return exec_err(status_err(head, body, "PUT", path))
+        }
+        let _b = client_read_body(mut c, head) catch { Prob { .. } => [] }
+        tags.push((i + 1, head.etag.clone()))
+        i += 1
+    }
+    let xml: str = ""
+    xml.push("<CompleteMultipartUpload>")
+    for (num, etag) in tags {
+        xml.push("<Part><PartNumber>$num</PartNumber><ETag>\"$etag\"</ETag></Part>")
+    }
+    xml.push("</CompleteMultipartUpload>")
+    let q2 = query_build([("uploadId", upload_id.clone())])
+    let done = client_do(mut c, "POST", path, q2, std.bytes.of_str(xml), false) catch {
+        Prob { why } => return exec_err(why),
+    }
+    let done_text = std.text.from_utf8_lossy(done.1)
+    if done.0.status / 100 != 2 { return exec_err(status_err(done.0, done.1, "POST", path)) }
+    if done_text.contains("<Error>") { return exec_err("complete ${o.key}: $done_text") }
+    exec_ok(o.len.to_u64())
+}
+
+priv fn ai_list(mut c: Client, o: Op) -> ExecOut needs { std.sys.Net, std.sys.Clock } {
+    let got: u64 = 0
+    let token: str = ""
+    loop {
+        let pairs: Vec<(str, str)> = [("list-type", "2"), ("max-keys", "1000"), ("prefix", o.key.clone())]
+        if !token.is_empty() { pairs.push(("continuation-token", token.clone())) }
+        let q = query_build(std.mem.take(mut pairs))
+        let res = client_do(mut c, "GET", "/aibench", q, [], false) catch {
+            Prob { why } => return exec_err(why),
+        }
+        if res.0.status / 100 != 2 { return exec_err(status_err(res.0, res.1, "GET", "/aibench")) }
+        let text = std.text.from_utf8_lossy(res.1)
+        got += count_substr(text, "<Key>")
+        if !text.contains("<IsTruncated>true") { break }
+        token = between(text, "<NextContinuationToken>", "</NextContinuationToken>")
+        if token.is_empty() { break }
+    }
+    if got != o.len.to_u64() { return exec_err("list ${o.key}: $got keys, want ${o.len}") }
+    exec_ok(0)
+}
+
+priv fn exec_op(mut c: Client, o: Op, pattern: [u8]) -> ExecOut needs { std.sys.Net, std.sys.Clock } {
+    if o.verb == "GET" { return ai_get(mut c, o, pattern) }
+    if o.verb == "PUT" { return ai_put(mut c, o, pattern) }
+    if o.verb == "MPUT" { return ai_multipart(mut c, o, pattern) }
+    if o.verb == "LIST" { return ai_list(mut c, o) }
+    exec_err("unknown verb ${o.verb}")
+}
+
+priv fn replay_lane(ops: [Op], begin_ns: u64, cfg: AiCfg, pattern: [u8], sink: std.sync.Mutex<Vec<Sample>>) needs { std.sys.Net, std.sys.Clock } {
+    let cl = Client.new(S3Auth { host: cfg.host.clone(), access: cfg.access.clone(), secret: cfg.secret.clone(), aws_region: "us-east-1" }) catch {
+        Prob { why } => {
+            let mine: Vec<Sample> = []
+            for o in ops {
+                mine.push(Sample { bg: o.lane >= 1000, start_us: 0, took_us: 0, ttfb_us: 0, bytes: 0, err: why.clone(), mismatch: false })
+            }
+            sink.with { mut v => v.append_move(std.mem.take(mut mine)) }
+            return
+        }
+    }
+    let mine: Vec<Sample> = []
+    for o in ops {
+        let at_us: u64 = if o.at_us >= 0 {
+            let due = begin_ns + o.at_us.to_u64() * 1000
+            while now_ns() < due { sleep_ms(1) }
+            o.at_us.to_u64()
+        } else {
+            (now_ns() - begin_ns) / 1000
+        }
+        let out = exec_op(mut cl, o, pattern)
+        let took = (now_ns() - begin_ns) / 1000 - std.num.min(at_us, (now_ns() - begin_ns) / 1000)
+        mine.push(Sample { bg: o.lane >= 1000, start_us: at_us, took_us: took, ttfb_us: out.ttfb_us, bytes: out.bytes, err: out.err.clone(), mismatch: out.mismatch })
+    }
+    sink.with { mut v => v.append_move(std.mem.take(mut mine)) }
+    Client.close(move cl)
+}
+
+pub struct PhaseResult {
+    ops: u64
+    errors: u64
+    mismatches: u64
+    seconds: f64
+    mbps: f64
+    ops_per_s: f64
+    p50: f64
+    p99: f64
+    max_ms: f64
+    ttfb50: f64
+    ttfb99: f64
+    bg_seconds: f64
+    bg_mbps: f64
+    first_error: str
+}
+
+priv fn ms_of(us: u64) -> f64 { us.to_f64() / 1000.0 }
+
+pub fn summarize(samples: [Sample]) -> PhaseResult {
+    let bg_end: u64 = 0
+    let bg_bytes: u64 = 0
+    for s in samples {
+        if s.bg {
+            bg_end = std.num.max(bg_end, s.start_us + s.took_us)
+            bg_bytes += s.bytes
+        }
+    }
+    let ops: u64 = 0
+    let errors: u64 = 0
+    let mismatches: u64 = 0
+    let first_error: str = ""
+    let took: Vec<u64> = []
+    let ttfb: Vec<u64> = []
+    let bytes: u64 = 0
+    let end: u64 = 0
+    for s in samples {
+        if !s.err.is_empty() {
+            errors += 1
+            if s.mismatch { mismatches += 1 }
+            if first_error.is_empty() { first_error = s.err.clone() }
+        }
+        if s.bg || (bg_end > 0 && s.start_us > bg_end) { continue }
+        ops += 1
+        if s.err.is_empty() {
+            bytes += s.bytes
+            took.push(s.took_us)
+            ttfb.push(s.ttfb_us)
+        }
+        end = std.num.max(end, s.start_us + s.took_us)
+    }
+    let seconds = end.to_f64() / 1e6
+    let mbps = if seconds > 0.0 { bytes.to_f64() / 1e6 / seconds } else { 0.0 }
+    let ops_per_s = if seconds > 0.0 { took.len().to_f64() / seconds } else { 0.0 }
+    let bg_seconds = bg_end.to_f64() / 1e6
+    let bg_mbps = if bg_seconds > 0.0 { bg_bytes.to_f64() / 1e6 / bg_seconds } else { 0.0 }
+    took.sort()
+    ttfb.sort()
+    let p50: f64 = 0.0
+    let p99: f64 = 0.0
+    let max_ms: f64 = 0.0
+    let t50: f64 = 0.0
+    let t99: f64 = 0.0
+    if !took.is_empty() {
+        let n = took.len()
+        p50 = ms_of(took[n / 2])
+        p99 = ms_of(took[n * 99 / 100])
+        max_ms = ms_of(took[n - 1])
+        t50 = ms_of(ttfb[n / 2])
+        t99 = ms_of(ttfb[n * 99 / 100])
+    }
+    PhaseResult { ops, errors, mismatches, seconds, mbps, ops_per_s, p50, p99, max_ms, ttfb50: t50, ttfb99: t99, bg_seconds, bg_mbps, first_error }
+}
+
+priv fn evict_tree(path: str) needs { std.sys.Fs, Advise } {
+    let entries = std.sys.Fs.list(path) catch { std.sys.IoError { .. } => return }
+    for e in entries {
+        let child = join_path(path, e.name)
+        let st = std.sys.Fs.lstat(child) catch { std.sys.IoError { .. } => continue }
+        if st.kind == .Dir {
+            evict_tree(child)
+            continue
+        }
+        let fd = std.sys.Fs.open(child, .Read) catch { std.sys.IoError { .. } => continue }
+        let raw = std.os.into_raw(fd)
+        let r = try { Advise.posix_fadvise(raw, 0, 0, 4)? } catch { std.os.Errno { .. } => -1 }
+        let _ = r
+        std.sys.Fs.close_quiet(std.os.from_raw(raw))
+    }
+}
+
+priv fn settle(evict_dir: str, no_drop: bool) -> f64 needs { std.sys.Fs, std.sys.Clock, Advise } {
+    if no_drop { return 0.0 }
+    if !evict_dir.is_empty() {
+        let t0 = now_ns()
+        evict_tree(evict_dir)
+        return (now_ns() - t0).to_f64() / 1e9
+    }
+    drop_caches()
+}
+
+priv fn replay_phase(cfg: AiCfg, ops: [Op], pattern: [u8]) -> Vec<Sample> needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    let lanes: Vec<(i64, Vec<Op>)> = []
+    for o in ops {
+        let at: i64 = -1
+        let li: u64 = 0
+        while li < lanes.len() {
+            if lanes[li].0 == o.lane { at = li.to_i64(); break }
+            li += 1
+        }
+        if at < 0 {
+            lanes.push((o.lane, [o.clone()]))
+        } else {
+            lanes[at.to_u64()].1.push(o.clone())
+        }
+    }
+    let sink = std.sync.Mutex.new<Vec<Sample>>([])
+    let begin_ns = now_ns()
+    let n_lanes = lanes.len()
+    std.tasks.parallel_for(n_lanes) { i =>
+        replay_lane(lanes.view_of()[i].1, begin_ns, cfg, pattern, sink)
+    }
+    let samples = sink.with { mut v => std.mem.take(mut v) }
+    let _ = std.sync.Mutex.into_inner(move sink)
+    samples
+}
+
+priv fn aiload_usage(sub: str) needs { std.sys.Stdio } {
+    if sub == "gen" {
+        out("usage: bench aiload gen [flags]")
+        out("  -traces traces   trace directory")
+        out("  -seed 20261223   random seed")
+        out("  -records 20000   number of 4 KiB records")
+        return
+    }
+    if sub == "replay" {
+        out("usage: bench aiload replay [flags]")
+        out("  -endpoint http://127.0.0.1:9000   S3 endpoint")
+        out("  -traces traces                    trace directory")
+        out("  -access s0bench                   access key")
+        out("  -secret s0benchsecret             secret key")
+        out("  -system ''                        label for the results")
+        out("  -run 1                            repeat number")
+        out("  -pid 0                            server process to measure")
+        out("  -out results.jsonl                file to append results to")
+        out("  -phases <all 16>                  comma-separated phases to replay")
+        out("  -evict-dir ''                     evict these files from cache before each phase (posix_fadvise), instead of drop_caches")
+        out("  -no-drop                          do not evict caches before each phase")
+        return
+    }
+    out("usage: bench aiload gen|replay|null [flags]")
+    out("  -addr 127.0.0.1:9900   null: listen address")
+}
+
+pub fn aiload_main(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Clock, std.tasks.Tasks, Advise } {
+    if args.is_empty() {
+        aiload_usage("")
+        return 2
+    }
+    let sub = args[0]
+    let rest: [str] = args[1..]
+    if has_help(args) {
+        aiload_usage(sub)
+        return 0
+    }
+    if sub == "gen" {
+        let f = parse_flags(rest, ["help"])
+        let dir = f.str("traces", "traces")
+        let seed = f.u64("seed", 20261223)
+        let records = f.u64("records", 20000)
+        let traces = generate(seed, records)
+        write_traces(dir, traces)
+        return 0
+    }
+    if sub == "null" {
+        let f = parse_flags(rest, ["help"])
+        let addr = f.str("addr", "127.0.0.1:9900")
+        return null_serve(addr)
+    }
+    if sub != "replay" {
+        err_line("aiload: unknown command $sub")
+        aiload_usage("")
+        return 2
+    }
+    let f = parse_flags(rest, ["no-drop", "help"])
+    let endpoint = f.str("endpoint", "http://127.0.0.1:9000")
+    let traces_dir = f.str("traces", "traces")
+    let access = f.str("access", "s0bench")
+    let secret = f.str("secret", "s0benchsecret")
+    let system = f.str("system", "")
+    let run = f.i64("run", 1)
+    let pid = f.u64("pid", 0)
+    let out_file = f.str("out", "results.jsonl")
+    let only = f.str("phases", "")
+    let evict_dir = f.str("evict-dir", "")
+    let no_drop = f.bool("no-drop", false)
+    let host = endpoint_host(endpoint)
+    let cfg = AiCfg { host: host.clone(), access: access.clone(), secret: secret.clone(), pid: "$pid" }
+    let pattern = pattern_bytes()
+    let boot = Client.new(S3Auth { host: host.clone(), access: access.clone(), secret: secret.clone(), aws_region: "us-east-1" }) catch {
+        Prob { why } => {
+            err_line("aiload replay: $why")
+            return 1
+        }
+    }
+    let boot_c = boot
+    let created = client_do(mut boot_c, "PUT", "/aibench", "", [], false)
+    match created {
+        .Ok(pair) => {
+            let _b = client_read_body(mut boot_c, pair.0) catch { Prob { .. } => [] }
+            let _ = _b
+        }
+        .Err(e) => err_line("create bucket: ${e.why}"),
+    }
+    Client.close(move boot_c)
+
+    let names: Vec<str> = if only.is_empty() { aiload_phases() } else { only.split(",") }
+    return replay_all(cfg, traces_dir, pattern, names, system, run, pid.to_i64(), out_file, evict_dir, no_drop)
+}
+
+priv fn replay_all(cfg: AiCfg, traces_dir: str, pattern: [u8], names: [str], system: str, run: i64, pid_num: i64, out_file: str, evict_dir: str, no_drop: bool) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Clock, std.tasks.Tasks, Advise } {
+    let pid_text = "$pid_num"
+    for name in names {
+        let path = join_path(traces_dir, "$name.tsv")
+        let ops = read_trace(path) catch {
+            Prob { why } => {
+                err_line("aiload replay: $why")
+                return 1
+            }
+        }
+        let _sync0 = settle(evict_dir, no_drop)
+        let before = proc_io_mb(pid_text)
+        let cpu_before = proc_cpu_seconds(pid_text)
+        let client_before = proc_cpu_seconds("self")
+        let samples = replay_phase(cfg, ops, pattern)
+        let client_cpu = proc_cpu_seconds("self") - client_before
+        let after = proc_io_mb(pid_text)
+        let cpu_after = proc_cpu_seconds(pid_text)
+        let flush = settle(evict_dir, no_drop)
+        let r = summarize(samples)
+        let j = Json.new()
+        j.open()
+        j.str("System", system)
+        j.str("Phase", name)
+        j.i64("Run", run)
+        j.u64("Ops", r.ops)
+        j.u64("Errors", r.errors)
+        j.u64("Mismatches", r.mismatches)
+        j.f64("Seconds", r.seconds, 6)
+        j.f64("MBps", r.mbps, 6)
+        j.f64("OpsPerS", r.ops_per_s, 6)
+        j.f64("P50", r.p50, 6)
+        j.f64("P99", r.p99, 6)
+        j.f64("Max", r.max_ms, 6)
+        j.f64("TTFB50", r.ttfb50, 6)
+        j.f64("TTFB99", r.ttfb99, 6)
+        j.f64("BgSeconds", r.bg_seconds, 6)
+        j.f64("BgMBps", r.bg_mbps, 6)
+        j.f64("ServerCPU", cpu_after - cpu_before, 6)
+        j.f64("ClientCPU", client_cpu, 6)
+        j.f64("DiskReadMB", after.read_mb - before.read_mb, 6)
+        j.f64("DiskWriteMB", after.write_mb - before.write_mb, 6)
+        j.f64("SyncSeconds", flush, 6)
+        if !r.first_error.is_empty() { j.str("FirstError", r.first_error) }
+        j.close()
+        let line = j.take()
+        let appended = try { append_line(out_file, line)?; true } catch { std.sys.IoError { .. } => false }
+        let _ = appended
+        out("${pad_right(system, 14)} ${pad_right(name, 25)} ${pad_left(f64_text(r.seconds, 2), 7)}s ${pad_left(f64_text(r.mbps, 0), 8)} MB/s ${pad_left(f64_text(r.ops_per_s, 0), 8)} op/s p50 ${pad_left(f64_text(r.p50, 2), 7)} p99 ${pad_left(f64_text(r.p99, 2), 8)} err ${r.errors} srv ${f64_text(cpu_after - cpu_before, 1)} cli ${f64_text(client_cpu, 1)} ${r.first_error}")
+    }
+    0
+}
+
+priv fn read_head_text(mut c: HttpConn) -> Option<str> needs { std.sys.Net } {
+    let end: u64 = 0
+    loop {
+        if find_head_end(c.buf.view_of()) is .Some(at) { end = at; break }
+        if c.buf.len() > 65536 { return .None }
+        let n = http_fill(mut c, 8192) catch { Prob { .. } => return .None }
+        if n == 0 { return .None }
+    }
+    let text = std.text.from_utf8_lossy(c.buf.view_range(0, end))
+    c.buf.consume(end)
+    .Some(text)
+}
+
+priv fn send_text(mut c: HttpConn, head: str, body: [u8]) needs { std.sys.Net } {
+    let ok = try { http_send(mut c, std.bytes.of_str(head), body)?; true } catch { Prob { .. } => false }
+    let _ = ok
+}
+
+pub fn null_serve(addr: str) -> u8 needs { std.sys.Stdio, std.sys.Net } {
+    let traces = generate(20261223, 20000)
+    let sizes: Map<str, u64> = Map.new()
+    for (_name, ops) in traces {
+        for o in ops {
+            if o.verb == "PUT" || o.verb == "MPUT" { sizes.insert(o.key.clone(), o.len.to_u64()) }
+        }
+    }
+    let pattern = pattern_bytes()
+    let sa = try std.sys.SocketAddr.parse(addr)
+    let addr2 = match sa {
+        .Ok(a) => a,
+        .Err(_) => {
+            let (h, p) = colon_split_addr(addr)
+            let r = try std.sys.SocketAddr.parse_ip(h, p)
+            match r {
+                .Ok(a) => a,
+                .Err(_) => return 1,
+            }
+        }
+    }
+    let listener = std.sys.Net.listen(addr2, std.sys.ListenOptions { reuse_port: false, backlog: 128 }) catch {
+        std.sys.IoError { .. } => {
+            err_line("aiload null: cannot listen on $addr")
+            return 1
+        }
+    }
+    loop (rc: u8 = 1) {
+        let fd = std.sys.Net.accept(listener) catch { std.sys.IoError { .. } => continue(rc) }
+        let conn = HttpConn { fd: std.os.into_raw(fd), buf: std.bytes.Bytes.with_capacity(8192) }
+        null_conn(move conn, sizes, pattern)
+        continue(rc)
+        break rc
+    }
+}
+
+priv fn null_conn(move conn: HttpConn, sizes: Map<str, u64>, pattern: [u8]) needs { std.sys.Net } {
+    let c = conn
+    loop {
+        let head_text = match read_head_text(mut c) {
+            .Some(t) => t,
+            .None => break,
+        }
+        let lines = head_text.split("\r\n")
+        if lines.is_empty() { break }
+        let first = lines[0].split(" ")
+        if first.len() < 2 { break }
+        let method = first[0].clone()
+        let target = first[1].clone()
+        let content_length: u64 = 0
+        let range_text: str = ""
+        for i in 1..lines.len() {
+            let line = lines[i]
+            let colon = std.text.find(line, ":") catch { std.NotFound { .. } => continue }
+            let name = std.text.ascii_lower_str(line[..colon].trim())
+            let value = line[colon + 1..].trim()
+            if name == "content-length" { content_length = parse_u64_or(value, 0) }
+            else if name == "range" { range_text = value.clone() }
+        }
+        let qmark = std.text.find(target, "?") catch { std.NotFound { .. } => target.len() }
+        let path = target[..qmark].clone()
+        let query: view str = if qmark < target.len() { target[qmark + 1..] } else { "" }
+        let key: view str = path
+        if key.starts_with("/aibench") { key = key[8..] }
+        if key.starts_with("/") { key = key[1..] }
+        if method == "PUT" {
+            let left = content_length
+            while left > 0 {
+                let chunk = http_take(mut c, 262144) catch { Prob { .. } => break }
+                if chunk.is_empty() { break }
+                left -= std.num.min(left, chunk.len())
+            }
+            send_text(mut c, "HTTP/1.1 200 OK\r\nETag: \"0\"\r\nContent-Length: 0\r\n\r\n", [])
+            continue
+        }
+        let left2 = content_length
+        while left2 > 0 {
+            let chunk = http_take(mut c, 262144) catch { Prob { .. } => break }
+            if chunk.is_empty() { break }
+            left2 -= std.num.min(left2, chunk.len())
+        }
+        if method == "POST" && query.contains("uploads") {
+            let body = "<InitiateMultipartUploadResult><UploadId>1</UploadId></InitiateMultipartUploadResult>"
+            send_text(mut c, "HTTP/1.1 200 OK\r\nContent-Length: ${body.len()}\r\n\r\n", std.bytes.of_str(body))
+            continue
+        }
+        if method == "POST" {
+            let body = "<CompleteMultipartUploadResult/>"
+            send_text(mut c, "HTTP/1.1 200 OK\r\nContent-Length: ${body.len()}\r\n\r\n", std.bytes.of_str(body))
+            continue
+        }
+        if query.contains("list-type") {
+            let body = "<ListBucketResult/>"
+            send_text(mut c, "HTTP/1.1 200 OK\r\nContent-Length: ${body.len()}\r\n\r\n", std.bytes.of_str(body))
+            continue
+        }
+        let total = match sizes.lookup(key) { .Some(v) => v, .None => 0 }
+        let off: u64 = 0
+        let n = total
+        let status: u64 = 200
+        if !range_text.is_empty() {
+            let spec = range_text
+            if spec.starts_with("bytes=") {
+                let dash = std.text.find(spec, "-") catch { std.NotFound { .. } => spec.len() }
+                off = parse_u64_or(spec[6..dash], 0)
+                let last = parse_u64_or(spec[dash + 1..], off)
+                n = last + 1 - off
+                status = 206
+            }
+        }
+        send_text(mut c, "HTTP/1.1 $status OK\r\nContent-Length: $n\r\n\r\n", [])
+        let cur = content_start(key, off, n)
+        while cur.left > 0 {
+            let chunk = content_next(mut cur, pattern, 262144)
+            let sent = try { http_send(mut c, [], chunk)?; true } catch { Prob { .. } => false }
+            let _ = sent
+        }
+    }
+    http_close(move c)
+}

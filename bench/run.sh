@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # One round of every load against one system, on fresh data. 3 to 5 minutes.
-#   run.sh BIN OUT ROUND s0|rustfs|seaweedfs [small|ai|upload|slow]...
-#   run.sh BIN OUT ROUND c upload    upload_ref.c, which only takes uploads
+#   run.sh BIN OUT ROUND s0|rustfs|seaweedfs|c [small|ai|upload|slow]...
+#   run.sh BIN OUT ROUND c upload    the pure-Blood upload-ref server, which only takes uploads
 # BIN comes from setup.sh. The server has cores 0-1 and the load has cores 2-3.
 # Needs root, 4 cores, 25 GB of free disk under $DATA (default /var/tmp), and nothing else running.
 set -euo pipefail
@@ -25,14 +25,14 @@ start() {
     taskset -c 0,1 "$bin/rustfs" server --address 127.0.0.1:$port "$root/data" >>"$root/log" 2>&1 & ;;
   seaweedfs) taskset -c 0,1 "$bin/weed" server -dir="$root/data" -ip=127.0.0.1 -s3 -s3.port=$port -filer \
     -master.telemetry=false -volume.max=100 >>"$root/log" 2>&1 & ;;
-  c) taskset -c 0,1 "$bin/upload_ref" $port 8 "$root/data" >>"$root/log" 2>&1 & ;;
+  c) taskset -c 0,1 "$bin/bench" upload-ref $port 8 "$root/data" >>"$root/log" 2>&1 & ;;
   *) echo "unknown system $system" >&2; exit 1 ;;
   esac
   pid=$!
 }
-load() { taskset -c 2,3 "$bin/loadgen" -addr 127.0.0.1:$port -access $AWS_ACCESS_KEY_ID -secret $AWS_SECRET_ACCESS_KEY -pids "$pid" "$@"; }
-rec() { load -label "$system/$round/$1" "${@:2}" | tee -a "$out/small.jsonl" || true; }
-replay() { taskset -c 2,3 "$bin/aiload" replay -endpoint http://127.0.0.1:$port -traces "$bin/traces" -system "$system" -run "$round" -pid "$pid" -out "$out/$1.jsonl" -phases "$2"; }
+load() { taskset -c 2,3 "$bin/bench" loadgen -addr 127.0.0.1:$port -access $AWS_ACCESS_KEY_ID -secret $AWS_SECRET_ACCESS_KEY -pids "$pid" "$@"; }
+rec() { name=$1; shift; load -label "$system/$round/$name" "$@" | tee -a "$out/small.jsonl" || true; }
+replay() { taskset -c 2,3 "$bin/bench" aiload replay -endpoint http://127.0.0.1:$port -traces "$bin/traces" -system "$system" -run "$round" -pid "$pid" -out "$out/$1.jsonl" -phases "$2"; }
 memory() { awk -v s="$system" -v r="$round" -v w="$1" '/VmHWM/ {printf "{\"system\":\"%s\",\"round\":%d,\"what\":\"peak memory after %s\",\"mb\":%d}\n", s, r, w, $2 / 1024}' "/proc/$pid/status" | tee -a "$out/other.jsonl"; }
 
 for part in "$@"; do
@@ -61,7 +61,7 @@ for part in "$@"; do
     echo "{\"system\":\"$system\",\"round\":$round,\"what\":\"first read after kill -9\",\"ms\":$((($(date +%s%N) - t) / 1000000))}" | tee -a "$out/other.jsonl" ;;
   ai) replay ai put-shards,put-images,put-records,list-records,read-shards,read-ranges,read-images,read-records,save-checkpoint,restore-checkpoint,put-model,load-model-8,load-model-32,load-model-4x8,steady-reads,steady-reads-during-save; memory ai ;;
   upload) replay upload upload-1,upload-16,upload-5g$([ $system = c ] || echo ,read-5g); memory upload ;;
-  slow) taskset -c 2,3 "$bin/slow" -addr 127.0.0.1:$port -pid "$pid" -label "$system/$round" | tee -a "$out/slow.jsonl" ;;
+  slow) taskset -c 2,3 "$bin/bench" slow -addr 127.0.0.1:$port -pid "$pid" -label "$system/$round" | tee -a "$out/slow.jsonl" ;;
   esac
   stop
 done
