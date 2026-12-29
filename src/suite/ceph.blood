@@ -1,0 +1,425 @@
+namespace suite
+
+// The Ceph S3 part: the required tests of the Ceph suite, the venv and the
+// suite checkout cached, the known failures checked. This matches what
+// tests/run.py did in its s3 mode.
+
+const CEPH_COMMIT: str = "b28cdfb7f19bb1a53da670660765043b704ed295"
+
+// These get a server of their own. The first lists all buckets of a user and wants to see none.
+// The second wants customer keys to be refused in new buckets, which all other tests with such keys contradict.
+fn is_alone(name: str) -> bool {
+    name == "test_s3.py::test_list_buckets_paginated" || name == "test_s3.py::test_bucket_blocks_sse_c_by_default"
+}
+
+fn put_text(path: str, text: str) -> bool needs { std.sys.Fs } {
+    match try std.sys.write_text(path, text) {
+        .Ok(_) => true,
+        .Err(std.sys.IoError { .. }) => false,
+    }
+}
+
+fn get_text(path: str) -> Option<str> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.read_text(path)?) } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+}
+
+fn rm_tree(path: str) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.remove_tree(path)
+}
+
+fn exit_code(out: std.sys.Output) -> u32 {
+    if out.timed_out { return 255 }
+    match out.status {
+        .Code { code } => code.to_u32(),
+        _ => 255,
+    }
+}
+
+fn run_capture(program: str, args: Vec<str>, cwd: str, env: Vec<(str, str)>) -> (u32, str, str) needs { std.sys.Host } {
+    let cmd = std.sys.command(program)
+    for a in args { std.sys.arg(mut cmd, a) }
+    if !cwd.is_empty() { std.sys.in_dir(mut cmd, cwd) }
+    cmd.env = .Some(env_with(env))
+    match try std.sys.Process.run_status(cmd) {
+        .Ok(out) => {
+            let code = exit_code(out)
+            let stdout = out.stdout.clone()
+            let stderr = out.stderr.clone()
+            (code, move stdout, move stderr)
+        },
+        .Err(std.sys.IoError { .. }) => (255, "", ""),
+    }
+}
+
+fn run_to_log(program: str, args: Vec<str>, cwd: str, env: Vec<(str, str)>, log: str) -> bool needs { std.sys.Host } {
+    if !put_text(log, "") { return false }
+    let cmd = std.sys.command(program)
+    for a in args { std.sys.arg(mut cmd, a) }
+    if !cwd.is_empty() { std.sys.in_dir(mut cmd, cwd) }
+    cmd.env = .Some(env_with(env))
+    let opts = std.sys.SpawnOptions { stdin: .Null, stdout: .File { path: log.clone(), append: true }, stderr: .MergeStdout, own_group: false, reset_sigpipe: false }
+    let child = try { std.sys.spawn_io(cmd, opts)? } catch { std.sys.IoError { .. } => return false }
+    let exit = try { child.wait()? } catch { std.sys.IoError { .. } => return false }
+    match exit {
+        .Code { code } => code == 0,
+        _ => false,
+    }
+}
+
+fn ensure_venv(repo: str, cache: str) -> str needs { std.sys.Host } fails { Failure } {
+    let home = "$cache/venv"
+    let python = "$home/bin/python"
+    let stamp = "$home/installed.txt"
+    let wanted = match get_text("$repo/tests/requirements.txt") {
+        .Some(w) => w,
+        .None => fail Failure { why: "cannot read $repo/tests/requirements.txt" },
+    }
+    let fresh = match get_text(stamp) {
+        .Some(s) => s == wanted,
+        .None => false,
+    }
+    if !fresh {
+        say("installing the Python packages")
+        rm_tree(home)
+        let made = run_capture("python3", ["-m", "venv", home.clone()], "", [])
+        if made.0 != 0 { fail Failure { why: "python3 -m venv failed: ${made.2}" } }
+        let inst = run_capture(python, ["-m", "pip", "-q", "--disable-pip-version-check", "install", "-r", "$repo/tests/requirements.txt"], "", [])
+        if inst.0 != 0 { fail Failure { why: "pip install failed: ${inst.2}" } }
+        if !put_text(stamp, wanted) { fail Failure { why: "cannot write $stamp" } }
+    }
+    python
+}
+
+fn ceph_suite(cache: str) -> str needs { std.sys.Host } fails { Failure } {
+    let home = "$cache/ceph"
+    let suite = "$home/src/test/rgw/s3-tests"
+    let there = try { std.sys.Fs.exists("$suite/pytest.ini")? } catch { std.sys.IoError { .. } => false }
+    if there { return suite }
+    say("fetching the Ceph suite")
+    rm_tree(home)
+    let _ = try { std.sys.Fs.make_dir_all(home.clone())? } catch { e => fail Failure { why: "cannot make $home: $e" } }
+    let steps: Vec<Vec<str>> = [
+        ["init", "-q"],
+        ["remote", "add", "origin", "https://github.com/ceph/ceph"],
+        ["sparse-checkout", "set", "src/test/rgw/s3-tests"],
+        ["fetch", "-q", "--depth", "1", "--filter=blob:none", "origin", CEPH_COMMIT],
+        ["checkout", "-q", "FETCH_HEAD"],
+    ]
+    for step in steps {
+        let done = run_capture("git", step, home, [])
+        if done.0 != 0 { fail Failure { why: "git failed: ${done.2}" } }
+    }
+    suite
+}
+
+fn config_section(title: str, u: Key, mail: str, extra: str) -> str {
+    "[${title}]\ndisplay_name = ${u.name}\nuser_id = ${u.id}\nemail = ${mail}@example.com\naccess_key = ${u.access}\nsecret_key = ${u.secret}\n$extra"
+}
+
+fn ceph_config(server: Server, main_u: Key, alt: Key, tenant: Key) -> str {
+    let text = "[DEFAULT]\nhost = localhost\nport = ${server.port}\nis_secure = False\nssl_verify = False\n[fixtures]\nbucket prefix = s0-{random}-\niam name prefix = s3-tests-\niam path prefix = /s3-tests/\n"
+    text.push(config_section("s3 main", main_u, "main", "api_name = us-east-1\nkms_keyid = testkey-1\nkms_keyid2 = testkey-2\nlc_debug_interval = 10\n"))
+    text.push(config_section("s3 alt", alt, "alt", ""))
+    text.push(config_section("s3 tenant", tenant, "tenant", "tenant =\n"))
+    text.push(config_section("iam", server.root, "root", ""))
+    text.push(config_section("iam root", server.root, "root", ""))
+    text.push(config_section("iam alt root", server.root, "root", ""))
+    text
+}
+
+fn first_line200(text: str) -> str {
+    let cut = if text.len() > 200 { text.floor_char_boundary(200) } else { text.len() }
+    let upto = text[..cut]
+    let at = upto.find("\n") ?? upto.len()
+    "${upto[..at]}"
+}
+
+fn longrepr_text(root: std.json.Cursor) -> str fails { std.json.Bad } {
+    let .Some(lr) = root.opt_field("longrepr")? else { return "" }
+    let kind = lr.kind()?
+    if kind is .Str {
+        lr.as_str()?
+    } else if kind is .Object {
+        let .Some(rc) = lr.opt_field("reprcrash")? else { return "" }
+        rc.opt_str("message")? ?? ""
+    } else if kind is .Array {
+        let rest = lr
+        let last = ""
+        while rest.next_elem()? is .Some(e) {
+            if e.kind()? is .Str { last = e.as_str()? }
+        }
+        last
+    } else {
+        ""
+    }
+}
+
+fn outcome_of_line(line: str) -> Option<(str, bool, str)> {
+    let root = std.json.Cursor.new(std.bytes.of_str(line))
+    let got: Option<(str, bool, str)> = try {
+        if root.str_or("$$report_type", "")? != "TestReport" { return .None }
+        let when = root.str_or("when", "")?
+        let outcome = root.str_or("outcome", "")?
+        if !(when == "call" || (when == "setup" && outcome != "passed")) { return .None }
+        let nodeid = root.str_or("nodeid", "")?
+        let slash = nodeid.rfind("/") ?? nodeid.len()
+        let name = if slash < nodeid.len() { "${nodeid[slash + 1..]}" } else { nodeid }
+        let text = longrepr_text(root)?
+        let why = first_line200(if text.is_empty() { outcome.clone() } else { text })
+        .Some((move name, outcome == "passed", move why))
+    } catch { std.json.Bad { .. } => .None }
+    got
+}
+
+fn pair_of(m: Map<str, (bool, str)>, k: str) -> Option<(bool, str)> {
+    try { .Some(m.get(k)?) } catch { std.NotFound { .. } => .None }
+}
+
+fn outcomes(report: str) -> Map<str, (bool, str)> needs { std.sys.Fs } {
+    let out: Map<str, (bool, str)> = Map.new()
+    let text = match get_text(report) {
+        .Some(t) => t,
+        .None => return out,
+    }
+    for line in text.lines() {
+        if line.is_empty() { continue }
+        if outcome_of_line(line) is .Some((name, passed, why)) {
+            out.insert(name, (passed, why))
+        }
+    }
+    out
+}
+
+fn ceph_run(server: Server, suite: str, repo: str, python: str, tests: Vec<str>, name: str, workers: u64, out: str) -> Map<str, (bool, str)> needs { std.sys.Host } fails { Failure } {
+    let names = "$out/$name-tests.txt"
+    let conf = "$out/$name.conf"
+    let report = "$out/$name.jsonl"
+    if !put_text(names, std.text.join(tests, "\n")) { fail Failure { why: "cannot write $names" } }
+    let main_u = make_user(server.url, server.root, "$name-main", OWN_BUCKETS)?
+    let alt = make_user(server.url, server.root, "$name-alt", OWN_BUCKETS)?
+    let tenant = make_user(server.url, server.root, "$name-tenant", OWN_BUCKETS)?
+    if !put_text(conf, ceph_config(server, main_u, alt, tenant)) { fail Failure { why: "cannot write $conf" } }
+    let env: Vec<(str, str)> = [
+        ("S3TEST_CONF", conf),
+        ("S0_TESTS", names),
+        ("PYTHONPATH", "$repo/tests/s3:$suite"),
+        ("AWS_EC2_METADATA_DISABLED", "true"),
+    ]
+    let files: Vec<str> = []
+    for t in tests {
+        let at = t.find("::") ?? t.len()
+        let file = "s3tests/functional/${t[..at]}"
+        let seen = false
+        for f in files { if f == file { seen = true } }
+        if !seen { files.push(file) }
+    }
+    files.sort()
+    let args: Vec<str> = [
+        "-m", "pytest", "-p", "no:cacheprovider", "-q", "--tb=short",
+        "-p", "plugin", "--timeout", "100", "-n", "$workers", "--report-log", report.clone(),
+    ]
+    for f in files { args.push("${f}") }
+    let _ = run_to_log(python, args, suite, env, "$out/$name.log")
+    outcomes(report)
+}
+
+fn pad3(n: u64) -> str {
+    let s = "$n"
+    if s.len() >= 3 { s } else if s.len() == 2 { " $s" } else { "  $s" }
+}
+
+fn list_has(list: Vec<str>, want: str) -> bool {
+    for x in list { if x == want { return true } }
+    false
+}
+
+fn sorted(list: Vec<str>) -> Vec<str> {
+    let out = list.clone()
+    out.sort()
+    let dedup: Vec<str> = []
+    for x in out {
+        if dedup.is_empty() || dedup[dedup.len() - 1] != x { dedup.push("${x}") }
+    }
+    dedup
+}
+
+pub fn run_s3(server: Server, servers: Servers, out: str, only: str, accept: bool, repo: str, cache: str) -> bool needs { std.sys.Host, std.sys.Threads } {
+    let suite = match try ceph_suite(cache) {
+        .Ok(s) => s,
+        .Err(Failure { why }) => { say("s3: $why"); return false }
+    }
+    let python = match try ensure_venv(repo, cache) {
+        .Ok(p) => p,
+        .Err(Failure { why }) => { say("s3: $why"); return false }
+    }
+    let required_path = "$repo/tests/s3/required-tests.txt"
+    let required = match get_text(required_path.clone()) {
+        .Some(t) => t,
+        .None => { say("s3: cannot read $required_path"); return false }
+    }
+    let want = std.text.ascii_lower_str(only)
+    let chosen: Vec<(str, str)> = []
+    for line in required.lines() {
+        if line.is_empty() || line.starts_with("#") { continue }
+        let at = line.find(" # ") ?? line.len()
+        let tname = "${line[..at]}"
+        let area = if at < line.len() { "${line[at + 3..]}" } else { "" }
+        let hay = std.text.ascii_lower_str("$tname $area")
+        if hay.contains(want) { chosen.push((move tname, move area)) }
+    }
+    if chosen.is_empty() {
+        say("s3: no required test matches \"$only\"")
+        return false
+    }
+    s3_runs(server, servers, suite, repo, python, chosen, out, accept)
+}
+
+fn s3_runs(server: Server, servers: Servers, suite: str, repo: str, python: str, chosen: Vec<(str, str)>, out: str, accept: bool) -> bool needs { std.sys.Host, std.sys.Threads } {
+    let known_path = "$repo/tests/s3/known-failures.txt"
+    let together: Vec<str> = []
+    let alone: Vec<str> = []
+    for (tname, _) in chosen.clone() {
+        if is_alone(tname) { alone.push("${tname}") } else { together.push("${tname}") }
+    }
+    let first: Map<str, (bool, str)> = Map.new()
+    if !together.is_empty() {
+        match try ceph_run(server, suite, repo, python, together, "s3", 4, out) {
+            .Ok(m) => first = m,
+            .Err(Failure { why }) => { say("s3: $why"); return false }
+        }
+    }
+    if !alone.is_empty() {
+        let opts: Vec<str> = ["--customer-keys-over-http", "--lifecycle-day", "10", "--keys"]
+        opts.push(servers.keys.clone())
+        opts.push("--block-customer-keys")
+        let other = match try Servers.start(servers, "s3-alone", opts) {
+            .Ok(s) => s,
+            .Err(Failure { why }) => { say("  FAILED: $why"); return false }
+        }
+        let got = try ceph_run(other, suite, repo, python, alone, "s3-alone", 0, out)
+        let trouble = stop_server(other)
+        if !trouble.is_empty() { say("  FAILED: $trouble") }
+        match got {
+            .Ok(m) => { for k in m.keys_view() { if pair_of(m, k) is .Some(v) { first.insert("$k", v) } } },
+            .Err(Failure { why }) => { say("s3: $why"); return false }
+        }
+    }
+    let again: Vec<str> = []
+    for t in together {
+        if pair_of(first, t) is .Some(pair) && !pair.0 { again.push("${t}") }
+    }
+    let second: Map<str, (bool, str)> = Map.new()
+    if !again.is_empty() {
+        let workers = if again.len() < 40 { 0 } else { 4 }
+        match try ceph_run(server, suite, repo, python, again, "s3-again", workers, out) {
+            .Ok(m) => second = m,
+            .Err(Failure { why }) => { say("s3: $why"); return false }
+        }
+    }
+    finish_s3(first, second, again, chosen, known_path, out, accept)
+}
+
+fn finish_s3(first: Map<str, (bool, str)>, second: Map<str, (bool, str)>, again: Vec<str>, chosen: Vec<(str, str)>, known_path: str, out: str, accept: bool) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    let final_map: Map<str, (bool, str)> = Map.new()
+    let chosen_tests: Vec<str> = []
+    for (tname, _) in chosen.clone() {
+        chosen_tests.push("${tname}")
+        let v = match pair_of(second, tname) {
+            .Some(p) => p,
+            .None => match pair_of(first, tname) {
+                .Some(p) => p,
+                .None => (false, "did not run"),
+            },
+        }
+        final_map.insert("${tname}", v)
+    }
+    let unstable_raw: Vec<str> = []
+    for t in again.clone() {
+        if pair_of(final_map, t) is .Some(pair) && pair.0 { unstable_raw.push("${t}") }
+    }
+    let unstable = sorted(unstable_raw)
+    let failed_raw: Vec<str> = []
+    for t in chosen_tests.clone() {
+        if pair_of(final_map, t) is .Some(pair) && !pair.0 { failed_raw.push("${t}") }
+    }
+    let failed = sorted(failed_raw)
+    let known_raw: Vec<str> = []
+    if get_text(known_path) is .Some(text) {
+        for line in text.lines() {
+            if !line.is_empty() && !line.starts_with("#") && !list_has(known_raw, line) { known_raw.push("${line}") }
+        }
+    }
+    let known = sorted(known_raw)
+    let new_failures: Vec<str> = []
+    for t in failed.clone() {
+        if !list_has(known, t) { new_failures.push("${t}") }
+    }
+    let fixed_raw: Vec<str> = []
+    for t in known.clone() {
+        if list_has(chosen_tests, t) {
+            if pair_of(final_map, t) is .Some(pair) && pair.0 { fixed_raw.push("${t}") }
+        }
+    }
+    let fixed = sorted(fixed_raw)
+    let areas: Vec<(str, Vec<str>)> = []
+    for (tname, area0) in chosen {
+        let area_full = area0
+        let area = if area_full.ends_with(", check on AWS") { "${area_full[..area_full.len() - 14]}" } else { area_full }
+        let at: Option<u64> = .None
+        for i in 0..areas.len() { if areas[i].0 == area { at = .Some(i) } }
+        match at {
+            .Some(i) => areas[i].1.push("${tname}"),
+            .None => areas.push(("${area}", ["${tname}"])),
+        }
+    }
+    areas.sort_by { a, b => a.0.cmp(b.0) }
+    let report = ""
+    for (area, tests) in areas {
+        let bad: Vec<str> = []
+        for t in tests.clone() {
+            if pair_of(final_map, t) is .Some(pair) && !pair.0 { bad.push("${t}") }
+        }
+        say("  ${pad3(tests.len() - bad.len())} of ${pad3(tests.len())}  $area")
+        if !bad.is_empty() {
+            report.push("\n## $area: ${bad.len()} of ${tests.len()} fail\n\n")
+            for t in bad {
+                let why = match pair_of(final_map, t) {
+                    .Some(pair) => pair.1,
+                    .None => "did not run",
+                }
+                report.push("- `$t`: ${why}\n")
+            }
+        }
+    }
+    if !put_text("$out/s3-failures.md", report) {
+        say("s3: cannot write $out/s3-failures.md")
+    }
+    say("s3: ${chosen_tests.len() - failed.len()} of ${chosen_tests.len()} passed, ${failed.len()} failed, ${new_failures.len()} new failures, ${fixed.len()} fixed, ${unstable.len()} passed only when repeated")
+    show_some("new failure", new_failures)
+    show_some("fixed", fixed)
+    show_some("unstable", unstable)
+    if accept {
+        let kept_raw: Vec<str> = []
+        for t in known.clone() {
+            if !list_has(chosen_tests, t) { kept_raw.push("${t}") }
+        }
+        for t in failed.clone() {
+            if !list_has(kept_raw, t) { kept_raw.push("${t}") }
+        }
+        let kept = sorted(kept_raw)
+        let text = "# Required tests that s0 doesn't pass yet. Written by `suite s3 --accept`.\n"
+        for t in kept { text.push("$t\n") }
+        if !put_text(known_path, text) { say("s3: cannot write $known_path") }
+        return true
+    }
+    new_failures.is_empty()
+}
+
+fn show_some(title: str, tests: Vec<str>) needs { std.sys.Stdio } {
+    let shown = std.num.min(40u64, tests.len())
+    for i in 0..shown { say("  $title: ${tests[i]}") }
+    if tests.len() > 40 { say("  and ${tests.len() - 40} more") }
+}

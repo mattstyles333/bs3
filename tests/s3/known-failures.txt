@@ -1,4 +1,4 @@
-# Required tests that s0 doesn't pass yet. Written by `tests/run.py s3 --accept`.
+# Required tests that s0 doesn't pass yet. Written by `suite s3 --accept`.
 test_s3.py::test_bucket_policy_put_obj_copy_source
 test_s3.py::test_bucket_policy_put_obj_copy_source_meta
 test_s3.py::test_bucket_policy_put_obj_request_obj_tag

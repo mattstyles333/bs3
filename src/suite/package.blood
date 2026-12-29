@@ -1,0 +1,6 @@
+Package {
+    name: "suite"
+    version: "0.1.0"
+    entry: "suite.main"
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Env, .Stdio, .Tty]
+}

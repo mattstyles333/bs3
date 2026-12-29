@@ -1,0 +1,347 @@
+namespace suite
+
+// Breaks the server on purpose, one way at a time, in a copy, and checks
+// that the tests notice. This matches tests/planted.py (the security
+// tests) and tests/attack/planted.py (the attack harness).
+//
+// If a mistake is "NOT PLANTED", the code it changes was rewritten:
+// adjust the substitution for that kind in apply_plant below.
+
+pub struct PlantBug {
+    pub name: str,
+    pub test_name: str,
+    pub faults: str,
+    pub files: Vec<str>,
+    pub kind: str,
+}
+
+fn find_or(text: str, needle: str) -> u64 {
+    text.find(needle) ?? text.len()
+}
+
+fn sub_all(text: str, old: str, new: str) -> str {
+    let out = ""
+    let at: u64 = 0
+    while at < text.len() {
+        let rel = text[at..].find(old) ?? text[at..].len()
+        if rel == text[at..].len() {
+            out.push("${text[at..]}")
+            at = text.len()
+        } else {
+            let pos = at + rel
+            out.push("${text[at..pos]}")
+            out.push(new)
+            at = pos + old.len()
+        }
+    }
+    out
+}
+
+fn last_find_before(text: str, needle: str, before: u64) -> Option<u64> {
+    let found: Option<u64> = .None
+    let at: u64 = 0
+    while at < before {
+        let rel = text[at..before].find(needle) ?? text[at..before].len()
+        if rel == text[at..before].len() {
+            at = before
+        } else {
+            let pos = at + rel
+            found = .Some(pos)
+            at = pos + needle.len()
+        }
+    }
+    found
+}
+
+// Turns `if <cond> {\n        <needle>` into `if false && <cond> {\n        <needle>`.
+fn insert_false_and(text: str, needle: str) -> str {
+    let fail_at = find_or(text, needle)
+    if fail_at >= text.len() { return "${text}" }
+    let .Some(if_at) = last_find_before(text, "\n    if ", fail_at) else { return "${text}" }
+    if !text[if_at..fail_at].contains("{") { return "${text}" }
+    let at = if_at + 8
+    "${text[..at]}false && ${text[at..]}"
+}
+
+// Inserts a line right after the first line of `fn <name>(...) {`.
+fn fn_insert(text: str, fname: str, ins: str) -> str {
+    let priv_at = find_or(text, "\npriv fn $fname(")
+    let pub_at = find_or(text, "\npub fn $fname(")
+    let start: u64 = if priv_at < text.len() && (pub_at >= text.len() || priv_at < pub_at) { priv_at } else if pub_at < text.len() { pub_at } else { return "${text}" }
+    let rel = text[start..].find("\n") ?? text[start..].len()
+    if rel >= text[start..].len() { return "${text}" }
+    let nl = start + rel
+    if !text[start + 1..nl].ends_with("{") { return "${text}" }
+    "${text[..nl + 1]}${ins}${text[nl + 1..]}"
+}
+
+fn plant_old_leader(text: str) -> str {
+    let anchor = "\n        .Confirm => {\n"
+    let found_at = find_or(text, anchor)
+    if found_at < text.len() {
+        let at = found_at + anchor.len()
+        return "${text[..at]}            if r.led { out.reply(from, id, .LogEv { e: .ReadOk { clock: r.now.wall } }); return }\n${text[at..]}"
+    }
+    // Without the second change this isn't seen: a cut off leader gives up before there can be another one.
+    sub_all(text, "if heard + r.timing.patience_us < now {", "if heard + 60 * r.timing.patience_us < now {")
+}
+
+fn plant_listing(text: str) -> str {
+    let anchor = "let sc = paged(s, q, later(all, within(CURRENT,"
+    let a = find_or(text, anchor)
+    if a >= text.len() { return "${text}" }
+    let rel = text[a..].find(".deleted) {") ?? text[a..].len()
+    if rel >= text[a..].len() { return "${text}" }
+    let at = a + rel + 9
+    "${text[..at]} || s.at.index % 50 == 0${text[at..]}"
+}
+
+fn apply_plant(kind: str, text: str) -> str {
+    if kind == "sig_compare" {
+        insert_false_and(text, "fail bad(\"SignatureDoesNotMatch\"")
+    } else if kind == "unsigned" {
+        sub_all(text, "if !all_signed", "if false && !all_signed")
+    } else if kind == "chunk_sig" {
+        sub_all(text, "if !std.crypto.ct_eq(want, b.said)", "if false && !std.crypto.ct_eq(want, b.said)")
+    } else if kind == "body_hash" {
+        insert_false_and(text, "fail bad(\"XAmzContentSHA256Mismatch\"")
+    } else if kind == "permit_source" {
+        fn_insert(text, "permit_source", "    if now.wall > 0 { return true }\n")
+    } else if kind == "permit_all" {
+        fn_insert(text, "permit", "    if now.wall > 0 { return true }\n")
+    } else if kind == "versions" {
+        sub_all(text, "\"s3:GetObjectVersion\"", "\"s3:GetObject\"")
+    } else if kind == "locked" {
+        fn_insert(text, "locked", "    if o.size < 1000000000 { return false }\n")
+    } else if kind == "trusts" {
+        fn_insert(text, "trusts", "    if nets.len() == 0 { return true }\n")
+    } else if kind == "old_leader" {
+        plant_old_leader(text)
+    } else if kind == "leader_alone" {
+        sub_all(text, "let to = std.num.min(most, ship_limit(r))", "let to = std.num.max(most, r.durable)")
+    } else if kind == "behind_voter" {
+        sub_all(text, "let newer = ", "let newer = last.index > 0 || ")
+    } else if kind == "gate" {
+        sub_all(text, "free = q.waiting.is_empty() && !q.alone && !p.alone", "free = true")
+    } else if kind == "old_rights" {
+        sub_all(sub_all(text, "if docs != 0 && docs < s.docs_ver", "if docs == 99999999 && docs < s.docs_ver"), "if docs != 0 && docs < a.s.docs_ver", "if docs == 99999999 && docs < a.s.docs_ver")
+    } else if kind == "replay" {
+        sub_all(text, "if s.answers.find(asked(r)) is", "if s.answers.bytes > 1 << 60 && s.answers.find(asked(r)) is")
+    } else if kind == "listing" {
+        plant_listing(text)
+    } else {
+        "${text}"
+    }
+}
+
+fn make_dir_ok(path: str) -> bool needs { std.sys.Fs } {
+    match try std.sys.Fs.make_dir_all(path) {
+        .Ok(_) => true,
+        .Err(std.sys.IoError { .. }) => false,
+    }
+}
+
+fn copy_tree(src: str, dst: str, skip: Vec<str>) -> bool needs { std.sys.Fs } {
+    if !make_dir_ok(dst) { return false }
+    let entries = try { std.sys.Fs.list(src)? } catch { std.sys.IoError { .. } => return false }
+    for e in entries {
+        let skip_it = false
+        for s in skip { if s == e.name { skip_it = true } }
+        if skip_it { continue }
+        let sp = "$src/${e.name}"
+        let dp = "$dst/${e.name}"
+        if e.kind is .Dir {
+            if !copy_tree(sp, dp, skip) { return false }
+        } else if e.kind is .File || e.kind is .Symlink {
+            let data = try { std.sys.Fs.read(sp)? } catch { std.sys.IoError { .. } => return false }
+            let written = try { std.sys.Fs.write(dp, data)? } catch { std.sys.IoError { .. } => return false }
+            let _ = written
+        }
+    }
+    true
+}
+
+fn planted_tmp() -> str needs { std.sys.Host } fails { Failure } {
+    let base = std.sys.Env.var("TMPDIR") ?? "/tmp"
+    let suffix = random_hex(6)?
+    let tmp = "$base/bs3-planted-$suffix"
+    let _ = try { std.sys.Fs.make_dir_all(tmp.clone())? } catch { e => fail Failure { why: "cannot make $tmp: $e" } }
+    tmp
+}
+
+fn blood_env() -> Vec<(str, str)> needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    let path = std.sys.Env.var("PATH") ?? ""
+    [("PATH", "$home/.blood/bin:$path")]
+}
+
+fn self_bin() -> Option<str> needs { std.sys.Host } {
+    try { .Some(std.sys.Process.self_path()?) } catch { std.sys.IoError { .. } => .None }
+}
+
+fn plant_files(repo: str, copy: str, bug: PlantBug) -> bool needs { std.sys.Fs } {
+    let ok = true
+    for f in bug.files {
+        let orig = match get_text("$repo/$f") {
+            .Some(t) => t,
+            .None => {
+                ok = false
+                ""
+            },
+        }
+        let changed = apply_plant(bug.kind, orig)
+        if changed == orig { ok = false }
+        if !put_text("$copy/$f", changed) { ok = false }
+    }
+    ok
+}
+
+fn restore_files(repo: str, copy: str, files: Vec<str>) needs { std.sys.Fs } {
+    for f in files {
+        if get_text("$repo/$f") is .Some(t) {
+            let _ = put_text("$copy/$f", t)
+        }
+    }
+}
+
+fn build_planted(copy: str, bin: str) -> (u32, str, str) needs { std.sys.Host } {
+    run_capture("blood", ["build", "server.main", "-o", "${bin}"], copy, blood_env())
+}
+
+fn security_plants() -> Vec<PlantBug> {
+    [
+        PlantBug { name: "signatures are not compared", test_name: "test_signature_covers_everything", faults: "", files: ["src/auth/sigv4.blood"], kind: "sig_compare" },
+        PlantBug { name: "unsigned x-amz headers are accepted", test_name: "test_unsigned_header_is_never_obeyed", faults: "", files: ["src/auth/sigv4.blood"], kind: "unsigned" },
+        PlantBug { name: "signatures of chunks are not compared", test_name: "test_changed_chunk_is_refused", faults: "", files: ["src/auth/body.blood"], kind: "chunk_sig" },
+        PlantBug { name: "the hash of the body is not compared", test_name: "test_changed_body_is_refused", faults: "", files: ["src/auth/body.blood"], kind: "body_hash" },
+        PlantBug { name: "the source of a copy is not judged", test_name: "test_copy_source_traversal", faults: "", files: ["src/auth/request.blood"], kind: "permit_source" },
+        PlantBug { name: "nothing is judged", test_name: "test_deny_beats_allow", faults: "", files: ["src/auth/request.blood"], kind: "permit_all" },
+        PlantBug { name: "versions are read with the right to read objects", test_name: "test_version_needs_its_own_right", faults: "", files: ["src/auth/request.blood"], kind: "versions" },
+        PlantBug { name: "locks are ignored", test_name: "test_compliance_lock_binds_root", faults: "", files: ["src/fake/meta.blood", "src/meta/judge.blood"], kind: "locked" },
+        PlantBug { name: "every client is a trusted proxy", test_name: "test_client_address_cannot_be_claimed", faults: "", files: ["src/web/web.blood"], kind: "trusts" },
+    ]
+}
+
+fn attack_plants() -> Vec<PlantBug> {
+    [
+        PlantBug { name: "an old leader answers reads without asking the others", test_name: "", faults: "freeze,stutter,alone,oneway", files: ["src/raft/raft.blood", "src/raft/lead.blood"], kind: "old_leader" },
+        PlantBug { name: "the leader confirms writes alone", test_name: "", faults: "alone,split,kill,crashloop,behind", files: ["src/raft/lead.blood"], kind: "leader_alone" },
+        PlantBug { name: "a voter elects a leader with an older log", test_name: "", faults: "behind", files: ["src/raft/vote.blood"], kind: "behind_voter" },
+        PlantBug { name: "changes to one key don't wait for each other", test_name: "", faults: "none", files: ["src/meta/gate.blood"], kind: "gate" },
+        PlantBug { name: "rights are taken from old policies", test_name: "", faults: "none", files: ["src/meta/query.blood", "src/meta/meta.blood"], kind: "old_rights" },
+        PlantBug { name: "a request that is sent again is done again", test_name: "", faults: "behind,kill -clients 40", files: ["src/meta/state.blood"], kind: "replay" },
+        PlantBug { name: "a listing leaves out a key now and then", test_name: "", faults: "none", files: ["src/meta/query.blood"], kind: "listing" },
+    ]
+}
+
+pub fn run_planted_security() -> u8 needs { std.sys.Host } {
+    let repo = find_repo()
+    let tmp = match try planted_tmp() {
+        .Ok(t) => t,
+        .Err(Failure { why }) => { say("planted-security: $why"); return 1 }
+    }
+    let copy = "$tmp/s0"
+    let skip: Vec<str> = [".git", "docs", ".blood"]
+    if !copy_tree(repo, copy, skip) {
+        say("planted-security: cannot copy $repo to $copy")
+        rm_tree(tmp)
+        return 1
+    }
+    let me = match self_bin() {
+        .Some(m) => m,
+        .None => { say("planted-security: cannot find this binary's path"); rm_tree(tmp); return 1 }
+    }
+    let missed: u64 = 0
+    for bug in security_plants() {
+        let planted = plant_files(repo, copy, bug)
+        let built = build_planted(copy, "$tmp/bin")
+        let verdict = ""
+        if !planted || built.0 != 0 {
+            verdict = "NOT PLANTED"
+        } else {
+            let run = run_capture(me, ["security", "--binary", "$tmp/bin", "--out", "$tmp/out"], repo, [])
+            verdict = if run.1.contains("FAILED: ${bug.test_name}:") { "caught" } else { "MISSED" }
+        }
+        if verdict != "caught" { missed += 1 }
+        say("$verdict: ${bug.name} (${bug.test_name})")
+        restore_files(repo, copy, bug.files)
+        rm_tree("$tmp/out")
+    }
+    rm_tree(tmp)
+    if missed > 0 { 1 } else { 0 }
+}
+
+fn wrong_line(text: str) -> str {
+    for line in text.lines() {
+        if line.starts_with("WRONG") || line.contains(" WRONG: ") { return "${line}" }
+    }
+    ""
+}
+
+fn first_chars(text: str, n: u64) -> str {
+    let cut = if text.len() > n { text.floor_char_boundary(n) } else { text.len() }
+    "${text[..cut]}"
+}
+
+fn last_chars(text: str, n: u64) -> str {
+    if text.len() <= n { return "${text}" }
+    let at = text.floor_char_boundary(text.len() - n)
+    "${text[at..]}"
+}
+
+pub fn run_planted_attack(word: str) -> u8 needs { std.sys.Host } {
+    let repo = find_repo()
+    let tmp = match try planted_tmp() {
+        .Ok(t) => t,
+        .Err(Failure { why }) => { say("planted-attack: $why"); return 1 }
+    }
+    let copy = "$tmp/s0"
+    let skip: Vec<str> = [".git", ".blood"]
+    if !copy_tree(repo, copy, skip) {
+        say("planted-attack: cannot copy $repo to $copy")
+        rm_tree(tmp)
+        return 1
+    }
+    let go = run_capture("go", ["build", "-o", "$tmp/attack", "."], "$repo/tests/attack", [])
+    if go.0 != 0 {
+        say("planted-attack: go build failed: ${go.2}")
+        rm_tree(tmp)
+        return 1
+    }
+    let missed: u64 = 0
+    for bug in attack_plants() {
+        if !word.is_empty() && !bug.name.contains(word) { continue }
+        let planted = plant_files(repo, copy, bug)
+        let built = build_planted(copy, "$tmp/bin")
+        let verdict = ""
+        let said = ""
+        if !planted || built.0 != 0 {
+            verdict = "NOT PLANTED"
+            said = first_chars(built.2, 300)
+        } else {
+            let caught = false
+            // Whether the right moment comes is up to chance.
+            for _ in 0..3u64 {
+                rm_tree("$tmp/out")
+                let args: Vec<str> = ["-binary", "$tmp/bin", "-out", "$tmp/out", "-faults"]
+                for f in bug.faults.split_whitespace() { args.push("${f}") }
+                args.push("-time")
+                args.push(if bug.faults == "none" { "10s" } else { "60s" })
+                let run = run_capture("$tmp/attack", args, repo, [])
+                said = wrong_line(run.1)
+                if said.is_empty() { said = "${last_chars(run.1, 300)}${run.2}" }
+                if run.0 == 1 {
+                    caught = true
+                    break
+                }
+            }
+            verdict = if caught { "caught" } else { "MISSED" }
+        }
+        if verdict != "caught" { missed += 1 }
+        say("$verdict: ${bug.name}\n    ${first_chars(said, 300)}")
+        restore_files(repo, copy, bug.files)
+        rm_tree("$tmp/out")
+    }
+    rm_tree(tmp)
+    if missed > 0 { 1 } else { 0 }
+}

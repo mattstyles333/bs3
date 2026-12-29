@@ -1,0 +1,453 @@
+namespace suite
+
+pub const REGION: str = "us-east-1"
+
+pub const OWN_BUCKETS: str = "{\"Version\":\"2012-10-17\",\"Statement\":[{\"Effect\":\"Allow\",\"Action\":[\"s3:CreateBucket\",\"s3:ListAllMyBuckets\"],\"Resource\":\"*\"},{\"Effect\":\"Allow\",\"Action\":[\"s3:PutBucketObjectLockConfiguration\",\"s3:PutBucketVersioning\"],\"Resource\":\"*\",\"Condition\":{\"Null\":{\"s0:BucketOwner\":\"true\"}}},{\"Effect\":\"Allow\",\"Action\":\"s3:*\",\"Resource\":\"*\",\"Condition\":{\"StringEquals\":{\"s0:BucketOwner\":\"$${aws:username}\"}}}]}"
+
+fn random_token(n: u64) -> str needs { std.sys.Random } fails { Failure } {
+    let b = try { std.sys.Random.bytes(n)? } catch { _ => fail Failure { why: "no random bytes" } }
+    std.enc.base64_str(b, .UrlNoPad)
+}
+
+fn random_bytes(n: u64) -> Vec<u8> needs { std.sys.Random } fails { Failure } {
+    try { std.sys.Random.bytes(n)? } catch { _ => fail Failure { why: "no random bytes" } }
+}
+
+pub fn free_port() -> u16 needs { std.sys.Host } {
+    let got: Option<u16> = .None
+    if (try std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })) is .Ok(fd) {
+        got = (try std.sys.Net.local_port(fd)).ok()
+        std.sys.Net.close_quiet(move fd)
+    }
+    got ?? 0
+}
+
+fn env_with(extra: Vec<(str, str)>) -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    for e in std.os.environ_bytes() {
+        let t = std.text.from_utf8_slice(e.view_of()) ?? ""
+        if t.is_empty() { continue }
+        let eq = t.find("=") ?? t.len()
+        let k = t[..eq].clone()
+        let skip = false
+        for p in extra { if p.0 == k { skip = true } }
+        if !skip { out.push(t) }
+    }
+    for p in extra { out.push("${p.0}=${p.1}") }
+    out
+}
+
+fn spawn_server(binary: str, port: u16, options: Vec<str>, env_extra: Vec<(str, str)>, log: str) -> Option<std.sys.IoChild> needs { std.sys.Host } {
+    let cmd = std.sys.command(binary.clone())
+    std.sys.arg(mut cmd, "server")
+    std.sys.arg(mut cmd, "--listen")
+    std.sys.arg(mut cmd, "127.0.0.1:$port")
+    for o in options { std.sys.arg(mut cmd, o.clone()) }
+    cmd.env = .Some(env_with(env_extra))
+    let opts = std.sys.SpawnOptions { stdin: .Null, stdout: .File { path: log.clone(), append: true }, stderr: .MergeStdout, own_group: false, reset_sigpipe: false }
+    match try std.sys.spawn_io(cmd, opts) {
+        .Ok(c) => .Some(c),
+        .Err(_) => .None,
+    }
+}
+
+pub fn wait_for(url: str, root: Key, seconds: u64) -> bool needs { std.sys.Host } {
+    let deadline = std.sys.Clock.now() + seconds * 1_000_000_000
+    while std.sys.Clock.now() < deadline {
+        let a = api_of(url, root).list_buckets()
+        if a.status == 200 { return true }
+        std.time.sleep(std.time.millis(50))
+    }
+    false
+}
+
+fn child_exit_text(e: std.sys.Exit) -> str {
+    match e {
+        .Code { code } => "$code",
+        .Signal { number } => "signal $number",
+        .Unknown => "unknown",
+    }
+}
+
+pub struct ProxyArg {
+    listener: i32,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+    backends: Vec<u16>,
+}
+
+struct Relay {
+    client: i32,
+    backend: i32,
+    to_backend: std.bytes.Bytes,
+    to_client: std.bytes.Bytes,
+    client_eof: bool,
+    backend_eof: bool,
+    client_shut: bool,
+    backend_shut: bool,
+}
+
+fn relay_close(mut r: Relay) needs { std.sys.Net } {
+    std.sys.Net.close_quiet(std.os.from_raw(r.client))
+    std.sys.Net.close_quiet(std.os.from_raw(r.backend))
+    r.to_backend.clear()
+    r.to_client.clear()
+}
+
+fn relay_flush(fd: i32, mut pending: std.bytes.Bytes) -> bool needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    let all = true
+    while pending.len() > 0 {
+        let step = try { std.sys.Net.send_from(f, pending, 0)? } catch {
+            std.sys.IoError { kind } => { if kind is .WouldBlock { 0 } else { 0 } }
+        }
+        if step == 0 { all = false; break }
+        pending.consume(step)
+    }
+    let _ = std.os.into_raw(move f)
+    all
+}
+
+fn accept_conn(listener: i32) -> Option<std.os.Fd> needs { std.sys.Net } {
+    let lf = std.os.from_raw(listener)
+    let res = try std.sys.Net.accept_nonblocking(lf)
+    let _ = std.os.into_raw(move lf)
+    match res {
+        .Ok(fd) => .Some(fd),
+        .Err(_) => .None,
+    }
+}
+
+fn shutdown_write_raw(raw: i32) needs { std.sys.Net } {
+    let f = std.os.from_raw(raw)
+    let _ = try std.sys.Net.shutdown_write(f)
+    let _ = std.os.into_raw(move f)
+}
+
+fn proxy_run(move a: ProxyArg) needs { std.sys.Net, std.sys.Poll } {
+    let ProxyArg { listener, stop, backends } = move a
+    let poll = try { std.sys.Poll.open()? } catch {
+        std.sys.IoError { .. } => { std.sync.Shared.release_atomic(move stop); std.sys.Net.close_quiet(std.os.from_raw(listener)); return }
+    }
+    let lf0 = std.os.from_raw(listener)
+    let _ = try std.sys.Net.set_nonblocking(lf0, true)
+    let _ = std.os.into_raw(move lf0)
+    let _ = try std.sys.Poll.register(mut poll, listener, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))
+    let relay_list: Vec<Option<Relay>> = []
+    let turn: u64 = 0
+    let stop_now = false
+    while !stop_now {
+        stop_now = std.sync.Shared.with(stop) { s => s.load(.Acquire) }
+        if stop_now { break }
+        let events: Vec<std.sys.PollEvent> = []
+        let _ = try std.sys.Poll.wait(mut poll, mut events, .Some(50_000_000))
+        for e in events {
+            let tok = e.token.raw
+            if tok == 1 {
+                loop {
+                    let .Some(raw_client) = accept_conn(listener) else { break }
+                    let client_raw = std.os.into_raw(move raw_client)
+                    let port = backends[turn % backends.len()]
+                    turn += 1
+                    let addr = std.sys.SocketAddr.localhost(port)
+                    let connected = try { std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 5, nsec: 0 }))? } catch { std.sys.IoError { .. } => { std.sys.Net.close_quiet(std.os.from_raw(client_raw)); continue } }
+                    let back_raw = std.os.into_raw(move connected)
+                    let bf = std.os.from_raw(back_raw)
+                    let _ = try std.sys.Net.set_nonblocking(bf, true)
+                    let _ = std.os.into_raw(move bf)
+                    let slot = relay_list.len()
+                    for i in 0..relay_list.len() { if relay_list[i] is .None { slot = i; break } }
+                    let r = Relay { client: client_raw, backend: back_raw, to_backend: std.bytes.Bytes.new(), to_client: std.bytes.Bytes.new(), client_eof: false, backend_eof: false, client_shut: false, backend_shut: false }
+                    if slot == relay_list.len() { relay_list.push(.Some(r)) } else { relay_list[slot] = .Some(r) }
+                    let _ = try std.sys.Poll.register(mut poll, client_raw, std.sys.Token { raw: ((slot + 2) << 1) | 0 }, std.sys.Interest.of(.Readable))
+                    let _ = try std.sys.Poll.register(mut poll, back_raw, std.sys.Token { raw: ((slot + 2) << 1) | 1 }, std.sys.Interest.of(.Readable))
+                }
+                continue
+            }
+            let slot = (tok >> 1) - 2
+            let side = tok & 1
+            if slot >= relay_list.len() { continue }
+            if relay_list[slot] is .None { continue }
+            let r = std.mem.replace(mut relay_list[slot], .None) ?? continue
+            if side == 0 {
+                if !r.client_eof && (e.readable || e.hangup || e.error) {
+                    let tmp = std.bytes.Bytes.new()
+                    let rf = std.os.from_raw(r.client)
+                    let n = try { std.sys.Net.recv_upto(rf, mut tmp, 65536)? } catch { std.sys.IoError { .. } => 0 }
+                    let _ = std.os.into_raw(move rf)
+                    if n == 0 { r.client_eof = true } else { r.to_backend.push_bytes(tmp.view_of()) }
+                }
+                if r.to_backend.len() > 0 {
+                    let ok = relay_flush(r.backend, mut r.to_backend)
+                    if !ok { let _ = r.to_backend }
+                }
+                if r.client_eof && !r.client_shut {
+                    shutdown_write_raw(r.backend)
+                    r.client_shut = true
+                }
+                if e.writable && r.to_backend.len() > 0 {
+                    let _ = relay_flush(r.backend, mut r.to_backend)
+                }
+            } else {
+                if !r.backend_eof && (e.readable || e.hangup || e.error) {
+                    let tmp = std.bytes.Bytes.new()
+                    let rf = std.os.from_raw(r.backend)
+                    let n = try { std.sys.Net.recv_upto(rf, mut tmp, 65536)? } catch { std.sys.IoError { .. } => 0 }
+                    let _ = std.os.into_raw(move rf)
+                    if n == 0 { r.backend_eof = true } else { r.to_client.push_bytes(tmp.view_of()) }
+                }
+                if r.to_client.len() > 0 {
+                    let _ = relay_flush(r.client, mut r.to_client)
+                }
+                if r.backend_eof && !r.backend_shut {
+                    shutdown_write_raw(r.client)
+                    r.backend_shut = true
+                }
+                if e.writable && r.to_client.len() > 0 {
+                    let _ = relay_flush(r.client, mut r.to_client)
+                }
+            }
+            let done = r.client_eof && r.backend_eof && r.to_backend.len() == 0 && r.to_client.len() == 0
+            if done {
+                let _ = try std.sys.Poll.deregister(mut poll, r.client)
+                let _ = try std.sys.Poll.deregister(mut poll, r.backend)
+                relay_close(mut r)
+            } else {
+                let c_interest = if r.to_backend.len() > 0 { std.sys.Interest.of(.Readable).union(std.sys.Interest.of(.Writable)) } else { std.sys.Interest.of(.Readable) }
+                let b_interest = if r.to_client.len() > 0 { std.sys.Interest.of(.Readable).union(std.sys.Interest.of(.Writable)) } else { std.sys.Interest.of(.Readable) }
+                let _ = try std.sys.Poll.modify(mut poll, r.client, std.sys.Token { raw: ((slot + 2) << 1) | 0 }, c_interest)
+                let _ = try std.sys.Poll.modify(mut poll, r.backend, std.sys.Token { raw: ((slot + 2) << 1) | 1 }, b_interest)
+                relay_list[slot] = .Some(move r)
+            }
+        }
+    }
+    for i in 0..relay_list.len() {
+        if relay_list[i] is .Some(x) {
+            let r = std.mem.replace(mut relay_list[i], .None) ?? continue
+            let _ = try std.sys.Poll.deregister(mut poll, r.client)
+            let _ = try std.sys.Poll.deregister(mut poll, r.backend)
+            relay_close(mut r)
+        }
+    }
+    let _ = try std.sys.Poll.deregister(mut poll, listener)
+    let _ = try std.sys.Poll.close(mut poll)
+    std.sys.Net.close_quiet(std.os.from_raw(listener))
+    std.sync.Shared.release_atomic(move stop)
+}
+
+pub struct Proxy {
+    thread: std.sys.Thread<()>,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+}
+
+fn start_proxy(move backends: Vec<u16>) -> Option<(Proxy, u16)> needs { std.sys.Net, std.sys.Poll, std.sys.Threads } {
+    let bind = try { std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1024 })? } catch { std.sys.IoError { .. } => return .None }
+    let port = try { std.sys.Net.local_port(bind)? } catch { std.sys.IoError { .. } => { std.sys.Net.close_quiet(move bind); return .None } }
+    let raw = std.os.into_raw(move bind)
+    let bf = std.os.from_raw(raw)
+    let _ = try std.sys.Net.set_nonblocking(bf, true)
+    let _ = std.os.into_raw(move bf)
+    let stop = std.sync.Shared.new_atomic<bool>(false)
+    let arg = ProxyArg { listener: raw, stop: stop.share(), backends: move backends }
+    let spawned = std.sys.Thread.spawn(arg, std.sys.Thread.Options { stack_bytes: .Some(131072) }, { move a => proxy_run(move a) })
+    match spawned {
+        .Ok(t) => .Some((Proxy { thread: move t, stop: move stop }, port)),
+        .Err(e) => {
+            let ProxyArg { listener, stop: inner_stop, .. } = move e.arg
+            std.sync.Shared.release_atomic(move inner_stop)
+            std.sync.Shared.release_atomic(move stop)
+            std.sys.Net.close_quiet(std.os.from_raw(listener))
+            .None
+        }
+    }
+}
+
+fn stop_proxy(move p: Proxy) {
+    std.sync.Shared.with(p.stop) { s => s.store(true, .Release) }
+    std.sys.Thread.join(move p.thread)
+    std.sync.Shared.release_atomic(move p.stop)
+}
+
+pub struct Server {
+    pub url: str
+    pub port: u16
+    pub root: Key
+    pub log: str,
+    procs: Vec<std.sys.IoChild>,
+    proxy: Option<Proxy>,
+}
+
+fn panic_word(text: str) -> bool {
+    let word: Vec<u8> = []
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        let is_word = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+        if is_word {
+            word.push(std.text.ascii_lower(c))
+        } else {
+            if !word.is_empty() {
+                let w = std.text.from_utf8_lossy(word)
+                if w == "panic" || w == "trap" || w == "trapped" { return true }
+                word.clear()
+            }
+        }
+    }
+    let w = std.text.from_utf8_lossy(word)
+    w == "panic" || w == "trap" || w == "trapped"
+}
+
+pub fn Server.start(binary: str, log: str, options: Vec<str>) -> Server needs { std.sys.Host } fails { Failure } {
+    start_server(binary, log, options)?
+}
+
+fn start_server(binary: str, log: str, options: Vec<str>) -> Server needs { std.sys.Host } fails { Failure } {
+    let secret = random_token(30)?
+    let root = Key { name: "root", id: "root", access: "s0suite", secret: secret, token: "" }
+    let port = free_port()
+    let url = "http://127.0.0.1:$port"
+    let env: Vec<(str, str)> = [("MINIO_ROOT_USER", root.access.clone()), ("MINIO_ROOT_PASSWORD", root.secret.clone())]
+    let .Some(child) = spawn_server(binary, port, options, env, log.clone()) else { fail Failure { why: "could not start s0, see $log" } }
+    if !wait_for(url, root, 10) {
+        let _ = try std.sys.Process.kill(child.pid().to_u64(), std.sys.SIGKILL)
+        let _ = try child.wait()
+        fail Failure { why: "s0 did not start, see $log" }
+    }
+    let procs: Vec<std.sys.IoChild> = Vec.new_linear<std.sys.IoChild>()
+    procs.push_linear(move child)
+    Server { url, port, root, log: log.clone(), procs, proxy: .None }
+}
+
+pub fn Server.wait_for(binary: str, log: str, options: Vec<str>) -> Option<Server> needs { std.sys.Host } {
+    match try Server.start(binary, log, options) { .Ok(s) => .Some(s), .Err(_) => .None }
+}
+
+pub fn Cluster.start(binary: str, log: str, folder: str, options: Vec<str>) -> Server needs { std.sys.Host, std.sys.Threads } fails { Failure } {
+    start_cluster(binary, log, folder, options)?
+}
+
+fn start_cluster(binary: str, log: str, folder: str, options: Vec<str>) -> Server needs { std.sys.Host, std.sys.Threads } fails { Failure } {
+    let secret = random_token(30)?
+    let root = Key { name: "root", id: "root", access: "s0suite", secret: secret, token: "" }
+    let inside = [free_port(), free_port(), free_port()]
+    let outside = [free_port(), free_port(), free_port()]
+    let names = "m0=127.0.0.1:${inside[0]},m1=127.0.0.1:${inside[1]},m2=127.0.0.1:${inside[2]}"
+    let shared = random_token(24)?
+    let procs: Vec<std.sys.IoChild> = Vec.new_linear<std.sys.IoChild>()
+    for i in 0..3u64 {
+        let data = "$folder/m$i"
+        try { std.sys.Fs.make_dir_all(data.clone())? } catch { e => { drain_procs(move procs); fail Failure { why: "data dir: $e" } } }
+        let opts: Vec<str> = ["--data", data, "--internal", "127.0.0.1:${inside[i]}", "--name", "m$i", "--bootstrap", names.clone()]
+        for o in options { opts.push(o.clone()) }
+        let env: Vec<(str, str)> = [("MINIO_ROOT_USER", root.access.clone()), ("MINIO_ROOT_PASSWORD", root.secret.clone()), ("S0_BOOTSTRAP_SECRET", shared.clone())]
+        let .Some(child) = spawn_server(binary, outside[i], opts, env, log) else { drain_procs(move procs); fail Failure { why: "could not start cluster member $i, see $log" } }
+        procs.push_linear(move child)
+    }
+    for i in 0..3u64 {
+        if !wait_for("http://127.0.0.1:${outside[i]}", root, 60) {
+            drain_procs(move procs)
+            fail Failure { why: "cluster member $i did not start, see $log" }
+        }
+    }
+    let backends: Vec<u16> = [outside[0], outside[1], outside[2]]
+    let .Some((proxy, port)) = start_proxy(move backends) else { drain_procs(move procs); fail Failure { why: "could not start proxy" } }
+    Server { url: "http://127.0.0.1:$port", port, root, log: log.clone(), procs, proxy: .Some(move proxy) }
+}
+
+fn drain_procs(move v: Vec<std.sys.IoChild>) needs { std.sys.Host } {
+    v.drain_with { move c => {
+        let x = c
+        let _ = try std.sys.Process.kill(x.pid().to_u64(), std.sys.SIGKILL)
+        let _ = try x.wait()
+    } }
+}
+
+pub fn stop_server(move s: Server) -> str needs { std.sys.Host } {
+    match move s.proxy { .Some(p) => stop_proxy(move p), .None => {} }
+    let procs = s.procs
+    let live: Vec<std.sys.IoChild> = Vec.new_linear<std.sys.IoChild>()
+    let early: Option<std.sys.Exit> = .None
+    let bad: Option<std.sys.Exit> = .None
+    let slow = false
+    while procs.len_linear() > 0 {
+        let .Ok(c) = try procs.pop_linear() else { break }
+        let exited: Option<std.sys.Exit> = try { c.try_wait()? } catch { std.sys.IoError { .. } => .None }
+        if exited is .Some(exit) {
+            if early is .None { early = .Some(exit) }
+            let _ = try c.wait()
+        } else {
+            let _ = try std.sys.Process.kill(c.pid().to_u64(), std.os.SIGTERM)
+            live.push_linear(move c)
+        }
+    }
+    while live.len_linear() > 0 {
+        let .Ok(c) = try live.pop_linear() else { break }
+        let pid = c.pid().to_u64()
+        let stopped: Option<std.sys.Exit> = try { c.wait_within(15_000_000_000)? } catch { std.sys.IoError { .. } => .None }
+        if stopped is .None {
+            let _ = try std.sys.Process.kill(pid, std.sys.SIGKILL)
+            slow = true
+        }
+        let exit = try { c.wait()? } catch { std.sys.IoError { .. } => std.sys.Exit.Unknown }
+        match exit {
+            .Code { code } => { if code != 0 && bad is .None { bad = .Some(exit) } },
+            _ => { if bad is .None { bad = .Some(exit) } },
+        }
+    }
+    drain_procs(move procs)
+    drain_procs(move live)
+    if early is .Some(x) { return "the server ended during the tests, with status ${child_exit_text(x)}" }
+    if slow { return "the server did not stop within 15 s of SIGTERM" }
+    let text = try { std.sys.Fs.read_text(s.log)? } catch {
+        std.sys.IoError { .. } => return "the server log cannot be read",
+        std.Malformed { .. } => return "the server log cannot be read",
+    }
+    if text.contains(s.root.secret) { return "the root secret is in the log" }
+    if panic_word(text) { return "the log reports a panic or a trap" }
+    if bad is .Some(x) { return "the server stopped with status ${child_exit_text(x)}" }
+    ""
+}
+
+pub struct Servers {
+    pub binary: str,
+    pub out: str,
+    pub on_disk: bool,
+    pub cluster: bool,
+    pub keys: str,
+}
+
+pub fn Servers.new(binary: str, out: str, on_disk: bool, cluster: bool) -> Servers needs { std.sys.Host } fails { Failure } {
+    let keys = "$out/keys"
+    let parts: Vec<str> = ["s0-keys 1"]
+    for name in ["s0", "testkey-1", "testkey-2"] {
+        let b = random_bytes(32)?
+        parts.push("$name 1 raw ${base64(b)}")
+    }
+    let text = "${std.text.join(parts, "\n")}\n"
+    try { std.sys.write_text(keys.clone(), text)? } catch { e => fail Failure { why: "write keys: $e" } }
+    let fd = try { std.sys.Fs.open(keys.clone(), .ReadWrite)? } catch { e => fail Failure { why: "open keys: $e" } }
+    let _ = try std.sys.set_file_mode(fd, 0o600)
+    std.sys.Fs.close_quiet(move fd)
+    Servers { binary: binary.clone(), out: out.clone(), on_disk, cluster, keys }
+}
+
+pub fn Servers.start(s: Servers, name: str, options: Vec<str>) -> Server needs { std.sys.Host, std.sys.Threads } fails { Failure } {
+    let log = "${s.out}/$name-server.log"
+    let folder = "${s.out}/$name-data"
+    if s.on_disk || s.cluster {
+        try { std.sys.Fs.make_dir_all(folder.clone())? } catch { e => fail Failure { why: "make data dir: $e" } }
+    }
+    if s.cluster { return Cluster.start(s.binary, log, folder, options)? }
+    let opts: Vec<str> = if s.on_disk { ["--data", folder] } else { ["--memory"] }
+    for o in options { opts.push(o.clone()) }
+    Server.start(s.binary, log, opts)?
+}
+
+pub fn make_user(url: str, root: Key, name: str, policy: str) -> Key needs { std.sys.Host } fails { Failure } {
+    let made = create_user(url, root, name)
+    need_ok(made)?
+    let id = user_id(made)
+    let put = put_user_policy(url, root, name, "test", policy)
+    need_ok(put)?
+    let key = create_access_key(url, root, name)
+    need_ok(key)?
+    Key { name: name.clone(), id: id, access: access_key_id(key), secret: secret_access_key(key), token: "" }
+}
