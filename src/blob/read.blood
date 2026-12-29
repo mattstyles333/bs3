@@ -173,7 +173,7 @@ priv fn restart(mut a: Blob, mut r: Read) {
     look(a, mut r)
 }
 
-priv const STRETCH: u64 = 524288
+priv const STRETCH: u64 = 1048576
 
 priv fn plan(mut a: Blob, mut r: Read, now: base.Now) {
     let busy: u64 = 0
@@ -274,7 +274,9 @@ priv fn ask_part(mut a: Blob, mut r: Read, i: u64, s: u64, t: u64, now: base.Now
     let id = new_ask(mut a, t, s.to_u8(), disk, what, r.class, now)
     r.parts[i].waits.push(Wait { shard: s.to_u8(), ask: id, late: false })
     send_ask(a, r.blob, id, mut out)
-    ask_head(mut a, mut r, s, t, now, mut out)
+    if !(node_of(a, disk) == a.me.node && !r.parts[i].wide) {
+        ask_head(mut a, mut r, s, t, now, mut out)
+    }
 }
 priv fn ask_head(mut a: Blob, mut r: Read, s: u64, t: u64, now: base.Now, mut out: base.Out) {
     if r.views[s].ask != 0 || known(a, r.blob.id, s.to_u8()) { return }

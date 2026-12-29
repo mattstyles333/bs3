@@ -560,8 +560,10 @@ fn Vfs.read_remote(v: Vfs, ino: u64, fh: u64, n: Node, offset: u64, size: u64) -
             continue
         }
         if coming { v.tick(); continue }
-        let got = if in_order && windows { v.fetch_window(key, window, n.size, at, end, mut out)? }
-            else { v.fetch_small(key, small, n.size, at, end, mut out)? }
+        let got = if in_order && windows {
+            v.read_ahead(key, window, n.size)
+            v.fetch_window(key, window, n.size, at, end, mut out)?
+        } else { v.fetch_small(key, small, n.size, at, end, mut out)? }
         if got == 0 { break }
         at += got
     }
