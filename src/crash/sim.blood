@@ -1,0 +1,6 @@
+/// blood build crash.sim.main --release -o sim && ./sim 1 1000. A seed repeats a run only on the same commit.
+namespace crash.sim
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
+    provide { sim.Room.Live } { sim.many(std.os.args()) }
+}

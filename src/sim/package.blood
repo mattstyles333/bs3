@@ -1,7 +1,6 @@
 Package {
     name: "sim"
     version: "0.1.0"
-    entry: "sim.main"
     ffi: Ffi {}
     deps: [
         Dep { name: "base" }

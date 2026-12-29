@@ -1,4 +1,4 @@
-/// blood build src/sim --release -o sim && ./sim 1 1000. A seed repeats a run only on the same commit.
+/// blood build crash.sim.main --release -o sim && ./sim 1 1000. A seed repeats a run only on the same commit.
 /// sim [first seed] [count] [1 to tell what happens, only with --dev] [planted mistake] [only this fault]
 namespace sim
 
@@ -19,10 +19,6 @@ pub fn plan_of(seed: u64) -> Plan {
 
 fn number(a: Vec<str>, i: u64, or: u64) -> u64 { if i < a.len() { std.num.parse_u64(a[i]) ?? or } else { or } }
 
-pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
-    provide { Room.Live } { many(std.os.args()) }
-}
-
 priv const BUGS: [Bug; 14] = [.Overtakes, .NoWake, .Unsealed, .OnePart, .Sloppy, .NewIds, .EarlyFree, .OldUsers, .FalseYes, .NoCond, .StaleReads, .OwnClock, .Forged, .OneMore]
 priv const EXPIRY_FLAWS: [lifecycle.Flaw; 2] = [.Blind, .OwnClock]
 priv const LINK_FLAWS: [wire.Flaw; 3] = [.NoRedial, .OldState, .OnlyOnce]
@@ -36,7 +32,7 @@ priv fn with_mistake(p: Plan, name: str) -> Plan {
     p
 }
 
-priv fn many(a: Vec<str>) -> u8 needs { std.sys.Stdio, Rack, Cables, std.sys.Fs, std.sys.Random } {
+pub fn many(a: Vec<str>) -> u8 needs { std.sys.Stdio, Rack, Cables, std.sys.Fs, std.sys.Random } {
     let first = number(a, 0, 1)
     let count = number(a, 1, 100)
     let talk = number(a, 2, 0) > 0
