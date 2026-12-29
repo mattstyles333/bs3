@@ -50,14 +50,16 @@ struct Meta {
     deleted_at: Map<str, u64>
     /// Bumped whenever `deleted_at` is cleared or a rename moves keys.
     delete_reset_epoch: u64
-    /// Parent directory inode of the last `Vfs.find` cache miss, to batch-cache after 2 consecutive misses.
+    /// Parent directory inode of the last `Vfs.find` cache miss, to pre-warm after 2 consecutive misses.
     last_miss_parent: u64
-    /// Directories known to have more than one `readdir_native` page, mapped to when they were seen.
-    big_dirs: Map<u64, u64>
+    /// Directories where speculative `readdir_native` already ran, mapped to when it ran.
+    batched_dirs: Map<u64, u64>
+    /// Set once speculative `readdir_native` returns `EACCES` so object-read-only creds stop retrying.
+    no_list: bool
 }
 
 fn Meta.new(cache_mb: u64) -> Meta {
-    let m = Meta { nodes: Map.new(), names: Map.new(), handles: Map.new(), dirs: Map.new(), listings: Map.new(), blocks: Blocks.new(cache_mb), loading: Map.new(), last_ino: ROOT, last_fh: 0, last_gen: 0, last_write_gen: 0, cursor: 0, polled_ms: 0, synced_ms: 0, polling: false, tombstones: Map.new(), fenced: Map.new(), list_epoch: 0, delete_epoch: 0, deleted_at: Map.new(), delete_reset_epoch: 0, last_miss_parent: 0, big_dirs: Map.new() }
+    let m = Meta { nodes: Map.new(), names: Map.new(), handles: Map.new(), dirs: Map.new(), listings: Map.new(), blocks: Blocks.new(cache_mb), loading: Map.new(), last_ino: ROOT, last_fh: 0, last_gen: 0, last_write_gen: 0, cursor: 0, polled_ms: 0, synced_ms: 0, polling: false, tombstones: Map.new(), fenced: Map.new(), list_epoch: 0, delete_epoch: 0, deleted_at: Map.new(), delete_reset_epoch: 0, last_miss_parent: 0, batched_dirs: Map.new(), no_list: false }
     m.nodes.insert(ROOT, Node { key: "", dir: true, size: 0, mtime_ms: 0, etag: "", at_ms: 0, lookups: 1, local: false, gen: 0, write_gen: 0 })
     m.names.insert("", ROOT)
     m
@@ -120,7 +122,7 @@ fn Meta.touched(mut m: Meta, key: str) {
     let at = key.clone()
     loop {
         at = parent_of(at)
-        if m.names.lookup(at) is .Some(ino) { let _ = m.listings.remove(ino) }
+        if m.names.lookup(at) is .Some(ino) { let _ = m.listings.remove(ino); let _ = m.batched_dirs.remove(ino) }
         if at.is_empty() { break }
     }
 }
@@ -177,7 +179,7 @@ fn Meta.moved(mut m: Meta, from: str, to: str) {
         m.names.insert(move key, x.1)
     }
     m.listings.clear()
-    m.big_dirs.clear()
+    m.batched_dirs.clear()
     m.last_miss_parent = 0
     m.list_epoch += 1
     m.delete_epoch += 1
@@ -189,7 +191,7 @@ fn Meta.changed(mut m: Meta, prefix: str, c: Changes) {
     m.cursor = if c.reset { c.cursor } else { std.num.max(m.cursor, c.cursor) }
     if c.reset {
         m.listings.clear()
-        m.big_dirs.clear()
+        m.batched_dirs.clear()
         m.list_epoch += 1
         let all: Vec<u64> = []
         for k in m.nodes.keys_view() { all.push(k) }

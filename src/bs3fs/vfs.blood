@@ -225,12 +225,12 @@ fn Vfs.find(v: Vfs, parent: u64, name: str) -> Option<u64> needs { base.Outbound
                 } }
             }
             let batch = false
-            if known.is_none() && !listed && v.backend.native {
+            if known.is_none() && !listed && v.backend.native && !m.no_list {
                 if m.last_miss_parent != parent {
                     m.last_miss_parent = parent
                 } else {
-                    let big = if m.big_dirs.lookup(parent) is .Some(big_at) { now < big_at + ttl } else { false }
-                    if !big { batch = true }
+                    let batched = if m.batched_dirs.lookup(parent) is .Some(at) { now < at + ttl } else { false }
+                    if !batched { batch = true }
                 }
             }
             (false, known, listed, batch, m.list_epoch, m.delete_epoch, m.delete_reset_epoch)
@@ -239,40 +239,33 @@ fn Vfs.find(v: Vfs, parent: u64, name: str) -> Option<u64> needs { base.Outbound
         if known.is_some() || listed { return known }
         if batch {
             let prefix = v.dir_prefix(p.key)
-            let page = v.backend.readdir_native(prefix, "")?
-            if !page.next.is_empty() {
-                v.meta.with { mut m =>
-                    if m.big_dirs.len() >= 1024 { m.big_dirs.clear() }
-                    m.big_dirs.insert(parent, now)
+            let res = try v.backend.readdir_native(prefix, "")
+            match res {
+                .Err(e) => {
+                    if e.errno == EACCES { v.meta.with { mut m => m.no_list = true } }
                 }
-            } else {
-                let retry = false
-                let out: Option<u64> = v.meta.with { mut m =>
-                    if v.config.async_writes && m.tombstones.contains(full) { return .None }
-                    if v.config.async_writes && (m.list_epoch != list_epoch || m.delete_reset_epoch != reset_epoch || (m.deleted_at.lookup(full) ?? 0) > del_epoch) {
-                        if attempt < 8 { retry = true; return .None }
-                        fail FsErr { errno: EIO }
+                .Ok(page) => {
+                    let hit: Option<u64> = v.meta.with { mut m =>
+                        if m.batched_dirs.len() >= 1024 { m.batched_dirs.clear() }
+                        m.batched_dirs.insert(parent, now)
+                        if m.list_epoch != list_epoch || m.delete_reset_epoch != reset_epoch { return .None }
+                        let hit: Option<u64> = .None
+                        for x in page.items {
+                            if x.key == prefix || !x.key.starts_with(prefix) { continue }
+                            let rel_name = x.key[prefix.len()..].clone()
+                            if x.dir && rel_name.ends_with("/") { rel_name = rel_name[..rel_name.len() - 1].clone() }
+                            if rel_name.is_empty() || rel_name == "." || rel_name == ".." || rel_name.contains("/") { continue }
+                            if v.config.async_writes && m.was_deleted_since(x.key, del_epoch, reset_epoch) { continue }
+                            let child_key = if p.key.is_empty() { rel_name.clone() } else { "${p.key}/$rel_name" }
+                            if x.dir && m.names.lookup(child_key) is .Some(ci) && m.nodes.lookup(ci) is .Some(cn) && !cn.dir { continue }
+                            let ino = m.intern(child_key, x, now)
+                            if child_key == key { hit = .Some(ino) }
+                        }
+                        if v.config.async_writes && m.tombstones.contains(full) { return .None }
+                        hit
                     }
-                    let clean: Vec<Item> = Vec.with_capacity(page.items.len())
-                    let found: Option<Item> = .None
-                    for x in page.items {
-                        if x.key == prefix { continue }
-                        if v.config.async_writes && (m.tombstones.contains(x.key) || (m.deleted_at.lookup(x.key) ?? 0) > del_epoch) { continue }
-                        if x.key == full { found = .Some(x.clone()) }
-                        else if x.dir && x.key == "$full/" && found.is_none() { found = .Some(x.clone()) }
-                        clean.push(x.clone())
-                    }
-                    if m.list_epoch == list_epoch && m.delete_reset_epoch == reset_epoch {
-                        if m.listings.len() >= 1024 { m.listings.clear() }
-                        m.listings.insert(parent, Listing { items: move clean, at_ms: now })
-                    }
-                    if found is .Some(x) { return .Some(m.intern(key, x, now)) }
-                    if m.names.lookup(key) is .Some(ino) && m.nodes.lookup(ino) is .Some(n) && n.local { return .Some(ino) }
-                    let _ = m.names.remove(key)
-                    .None
+                    if hit is .Some(ino) { return .Some(ino) }
                 }
-                if retry { attempt += 1; continue }
-                return out
             }
         }
         let found = v.stat(key)?
@@ -310,7 +303,7 @@ pub fn Vfs.forget(v: Vfs, ino: u64, nlookup: u64) {
                 if m.named(ino, n.key) { let _ = m.names.remove(n.key) }
                 let _ = m.nodes.remove(ino)
                 let _ = m.listings.remove(ino)
-                let _ = m.big_dirs.remove(ino)
+                let _ = m.batched_dirs.remove(ino)
                 true
             }
         } else { false }
