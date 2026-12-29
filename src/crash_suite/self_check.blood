@@ -1,0 +1,168 @@
+namespace crash_suite
+
+pub fn self_check_usage() -> str {
+    "usage: crash_suite self-check --binary PATH\nRuns a non-root smoke test verifying CLI parsing, Rng/body determinism, ops/wanted logic, baddisk.c presence/compile check, and live S3/SigV4/multipart against `bs3 server --memory`."
+}
+
+priv fn check_true(cond: bool, label: str) fails { CrashErr } {
+    if !cond { fail err("self-check failed: $label") }
+}
+
+priv fn check_cli_parsing() needs { std.sys.Stdio } fails { CrashErr } {
+    let p = parse_power_args(["/bin/bs3", "--fs", "xfs", "--disks", "4", "--size", "512", "--seconds", "10", "--pause", "0.5", "--points", "50", "--jobs", "2", "--deaf", "1", "--seed", "7", "--out", "/tmp/p"])?
+    check_true(p.binary == "/bin/bs3" && p.fs == "xfs" && p.disks == 4 && p.size_mb == 512 && p.seconds == 10 && p.points == 50 && p.jobs == 2 && p.deaf == 1 && p.seed == 7 && p.out == "/tmp/p", "power args")?
+    check_true(parse_power_args([]) is .Err(_), "power missing binary rejected")?
+    check_true(parse_power_args(["/bin/bs3", "--bogus"]) is .Err(_), "power bogus flag rejected")?
+
+    let f = parse_faults_args(["/bin/bs3", "--machines", "1", "--fs", "xfs", "--only", "hang,kill", "--disk", "0", "--calm", "1", "--ill", "2"])?
+    check_true(f.binary == "/bin/bs3" && f.machines == 1 && f.fs == "xfs" && f.only == "hang,kill" && f.disk == "0" && f.calm == 1 && f.ill == 2, "faults args")?
+    check_true(fault_cmd("one-bad-flush") is .Some("bad-flush 1"), "fault_cmd one-bad-flush")?
+    check_true(fault_cmd("nope") is .None, "fault_cmd unknown")?
+
+    let fl = parse_fill_args(["/bin/bs3", "--size", "256", "--object", "4096", "--starts", "2"])?
+    check_true(fl.binary == "/bin/bs3" && fl.size_mb == 256 && fl.object_bytes == 4096 && fl.starts == 2, "fill args")?
+
+    let pt = parse_parts_args(["/bin/bs3", "--rounds", "5", "--seed", "9", "--only", "bad-reads,flip-read 3"])?
+    check_true(pt.binary == "/bin/bs3" && pt.rounds == 5 && pt.seed == 9 && pt.only == "bad-reads,flip-read 3", "parts args")?
+    say("ok: cli arg parsing")
+}
+
+priv fn check_logic() needs { std.sys.Fs, std.sys.Stdio } fails { CrashErr } {
+    let a = body("k/1", 3, 4096)
+    let b = body("k/1", 3, 4096)
+    let c = body("k/1", 4, 4096)
+    check_true(a.len() == 4096 && bytes_eq(a.view_of(), b.view_of()), "body deterministic")?
+    check_true(!bytes_eq(a.view_of(), c.view_of()), "body varies by n")?
+
+    let ops: Vec<Op> = [
+        Op { key: "a", n: 1, size: 100, kind: "put", from: 1, has_to: true, to: 5 },
+        Op { key: "b", n: 2, size: 200, kind: "put", from: 3, has_to: false, to: 0 },
+    ]
+    let w = wanted(ops, 5)
+    let wa = w.get_cloned("a") ?? []
+    check_true(wa.len() == 1 && !wa[0].gone && wa[0].n == 1 && wa[0].size == 100, "wanted confirmed op")?
+    let wb = w.get_cloned("b") ?? []
+    check_true(wb.len() == 2 && wb[0].gone && !wb[1].gone, "wanted in-flight op")?
+
+    let tmp_ops = "/tmp/bs3-crash-selfcheck-ops.tsv"
+    defer { let _ = try std.sys.Fs.remove(tmp_ops) }
+    save_ops_tsv(tmp_ops, ops)?
+    let reloaded = load_ops_tsv(tmp_ops)?
+    check_true(reloaded.len() == 2 && reloaded[0].has_to && reloaded[0].to == 5 && !reloaded[1].has_to, "ops tsv round-trip")?
+    say("ok: body determinism, wanted logic, ops round-trip")
+}
+
+priv fn check_baddisk() needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { CrashErr } {
+    check_true(file_exists("tests/crash/baddisk.c"), "tests/crash/baddisk.c exists")?
+    let pkg: Result<std.sys.Output, CrashErr> = try { .Ok(run_cmd(["pkg-config", "--cflags", "--libs", "fuse3"])?) } catch { e => .Err(e) }
+    match pkg {
+        .Ok(o) if ok_exit(o) => {
+            let tmp_bin = "/tmp/bs3-crash-selfcheck-baddisk"
+            defer { let _ = try std.sys.Fs.remove(tmp_bin) }
+            let _ = compile_baddisk(tmp_bin)?
+            check_true(file_exists(tmp_bin), "baddisk compiled")?
+            say("ok: baddisk.c compiles with fuse3")
+        },
+        _ => say("skip: baddisk.c compile (libfuse3-dev / fuse3.pc not installed on host)"),
+    }
+}
+
+priv fn check_live_s3(binary: str) needs { std.sys.Host } fails { CrashErr } {
+    let log = "/tmp/bs3-crash-selfcheck-server.log"
+    defer { let _ = try std.sys.Fs.remove(log) }
+    let s0 = S0.memory(binary, log)?
+    let res: Result<(), CrashErr> = try {
+            if !s0.ready(30) {
+                fail err("server --memory did not become ready:\n${read_tail(log, 800)}")
+            }
+            let c = S3.new(s0.url.clone())
+            check_true(c.create_bucket("box"), "create_bucket")?
+
+            let small = body("small", 1, 100)
+            let empty: Vec<u8> = []
+            c.put("box", "small", small.clone()) catch { e => fail err("put small: ${e.msg}") }
+            c.put("box", "empty", empty) catch { e => fail err("put empty: ${e.msg}") }
+
+            match c.get("box", "small") {
+                .Found { data } => check_true(bytes_eq(data.view_of(), small.view_of()), "get small matches")?,
+                .Missing => fail err("get small missing"),
+                .Failed { why } => fail err("get small failed: $why"),
+            }
+            match c.get("box", "empty") {
+                .Found { data } => check_true(data.is_empty(), "get empty matches")?,
+                .Missing => fail err("get empty missing"),
+                .Failed { why } => fail err("get empty failed: $why"),
+            }
+
+            let rng = c.get_range("box", "small", 10, 40) catch { e => fail err("get_range: ${e.msg}") }
+            check_true(bytes_eq(rng.view_of(), small[10..40]), "get_range matches")?
+
+            let keys = c.list_keys("box") catch { e => fail err("list_keys: ${e.msg}") }
+            let has_small = false
+            let has_empty = false
+            for k in keys {
+                if k == "small" { has_small = true }
+                if k == "empty" { has_empty = true }
+            }
+            check_true(has_small && has_empty, "list_keys has written keys")?
+
+            let split: u64 = 5 * 1024 * 1024
+            let mp_total = split + 65_536
+            let mp_data = body("mp", 7, mp_total)
+            let up = c.create_multipart("box", "mp") catch { e => fail err("create_multipart: ${e.msg}") }
+            let p1 = mp_data[..split].to_vec()
+            let p2 = mp_data[split..].to_vec()
+            let e1 = c.upload_part("box", "mp", up, 1, move p1) catch { e => fail err("upload_part 1: ${e.msg}") }
+            let e2 = c.upload_part("box", "mp", up, 2, move p2) catch { e => fail err("upload_part 2: ${e.msg}") }
+            c.complete_multipart("box", "mp", up, [e1, e2]) catch { e => fail err("complete_multipart: ${e.msg}") }
+            let mp_tail = c.get_range("box", "mp", split - 32, split + 32) catch { e => fail err("mp get_range: ${e.msg}") }
+            check_true(bytes_eq(mp_tail.view_of(), mp_data[split - 32..split + 32]), "multipart boundary matches")?
+
+            c.delete("box", "small") catch { e => fail err("delete small: ${e.msg}") }
+            check_true(c.get("box", "small") is .Missing, "deleted key is Missing")?
+            .Ok(())
+        } catch {
+            e => .Err(e),
+        }
+    s0.stop(SIGTERM)
+    match res {
+        .Ok(_) => say("ok: live S3 / SigV4 / range / list / multipart / delete / clean shutdown"),
+        .Err(e) => fail e,
+    }
+}
+
+pub fn run_self_check(args: [str]) -> u8 needs { std.sys.Host } {
+    let binary = ""
+    let i: u64 = 0
+    while i < args.len() {
+        let cur = args[i]
+        if cur == "--help" || cur == "-h" {
+            say(self_check_usage())
+            return 0
+        } else if cur == "--binary" {
+            i += 1
+            if i >= args.len() { eprint("--binary requires a value"); return 2 }
+            binary = args[i].clone()
+        } else if cur.starts_with("-") {
+            eprint("unknown flag for self-check: $cur")
+            return 2
+        } else if binary.is_empty() {
+            binary = cur.clone()
+        } else {
+            eprint("unexpected argument for self-check: $cur")
+            return 2
+        }
+        i += 1
+    }
+    if binary.is_empty() {
+        eprint("self-check requires --binary PATH")
+        eprint(self_check_usage())
+        return 2
+    }
+    check_cli_parsing() catch { e => { eprint(e.msg); return 1 } }
+    check_logic() catch { e => { eprint(e.msg); return 1 } }
+    check_baddisk() catch { e => { eprint(e.msg); return 1 } }
+    check_live_s3(binary) catch { e => { eprint(e.msg); return 1 } }
+    say("self-check passed")
+    0
+}

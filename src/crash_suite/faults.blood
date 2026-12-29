@@ -1,0 +1,601 @@
+namespace crash_suite
+
+pub struct FaultsArgs {
+    pub binary: str,
+    pub machines: u64,
+    pub fs: str,
+    pub size_mb: u64,
+    pub only: str,
+    pub disk: str,
+    pub calm: u64,
+    pub ill: u64,
+    pub out: str,
+    pub baddisk: str,
+    pub help: bool,
+}
+
+pub fn fault_cmd(name: str) -> Option<str> {
+    match name {
+        "hang" => .Some("hang"),
+        "hang-writes" => .Some("hang-writes"),
+        "bad-reads" => .Some("bad-reads"),
+        "bad-writes" => .Some("bad-writes"),
+        "bad-flush" => .Some("bad-flush"),
+        "one-bad-flush" => .Some("bad-flush 1"),
+        "lose" => .Some("lose 200"),
+        "flip-write" => .Some("flip-write 40"),
+        "flip-read" => .Some("flip-read 40"),
+        "misplace" => .Some("misplace 40 1048576"),
+        "wrong-read" => .Some("wrong-read 40 1048576"),
+        "kill" => .Some(""),
+        "full" => .Some(""),
+        _ => .None,
+    }
+}
+
+pub const ALL_FAULTS: str = "hang,hang-writes,bad-reads,bad-writes,bad-flush,one-bad-flush,lose,flip-write,flip-read,misplace,wrong-read,kill,full"
+
+pub fn FaultsArgs.default() -> FaultsArgs {
+    FaultsArgs {
+        binary: "",
+        machines: 3,
+        fs: "ext4",
+        size_mb: 1024,
+        only: ALL_FAULTS.clone(),
+        disk: "0,1",
+        calm: 8,
+        ill: 15,
+        out: "/dev/shm/s0-faults",
+        baddisk: "",
+        help: false,
+    }
+}
+
+pub fn parse_faults_args(args: [str]) -> Result<FaultsArgs, CrashErr> {
+    let a = FaultsArgs.default()
+    let i: u64 = 0
+    while i < args.len() {
+        let cur = args[i]
+        if cur == "--help" || cur == "-h" {
+            a.help = true
+            return .Ok(a)
+        } else if cur == "--machines" {
+            i += 1
+            if i >= args.len() { return .Err(err("--machines requires a value")) }
+            a.machines = parse_u64(args[i], "--machines")?
+        } else if cur == "--fs" {
+            i += 1
+            if i >= args.len() { return .Err(err("--fs requires a value")) }
+            a.fs = args[i].clone()
+        } else if cur == "--size" {
+            i += 1
+            if i >= args.len() { return .Err(err("--size requires a value")) }
+            a.size_mb = parse_u64(args[i], "--size")?
+        } else if cur == "--only" {
+            i += 1
+            if i >= args.len() { return .Err(err("--only requires a value")) }
+            a.only = args[i].clone()
+        } else if cur == "--disk" {
+            i += 1
+            if i >= args.len() { return .Err(err("--disk requires a value")) }
+            a.disk = args[i].clone()
+        } else if cur == "--calm" {
+            i += 1
+            if i >= args.len() { return .Err(err("--calm requires a value")) }
+            a.calm = parse_u64(args[i], "--calm")?
+        } else if cur == "--ill" {
+            i += 1
+            if i >= args.len() { return .Err(err("--ill requires a value")) }
+            a.ill = parse_u64(args[i], "--ill")?
+        } else if cur == "--out" {
+            i += 1
+            if i >= args.len() { return .Err(err("--out requires a value")) }
+            a.out = args[i].clone()
+        } else if cur == "--baddisk" {
+            i += 1
+            if i >= args.len() { return .Err(err("--baddisk requires a value")) }
+            a.baddisk = args[i].clone()
+        } else if cur.starts_with("-") {
+            return .Err(err("unknown flag for faults: $cur"))
+        } else if a.binary.is_empty() {
+            a.binary = cur.clone()
+        } else {
+            return .Err(err("unexpected argument for faults: $cur"))
+        }
+        i += 1
+    }
+    if !a.help && a.binary.is_empty() {
+        return .Err(err("faults requires BINARY"))
+    }
+    .Ok(a)
+}
+
+pub fn faults_usage() -> str {
+    "usage: crash_suite faults BINARY [--machines 3|1] [--fs ext4|xfs] [--size 1024] [--only FAULT,...] [--disk 0,1] [--calm 8] [--ill 15] [--out /dev/shm/s0-faults] [--baddisk PATH]\nRuns bs3 under baddisk fault injection and verifies durability and recovery. Needs root, gcc and libfuse3-dev."
+}
+
+pub struct Rig {
+    pub binary: str,
+    pub machines: u64,
+    pub per: u64,
+    pub count: u64,
+    pub fs: str,
+    pub folder: str,
+    pub disks: str,
+    pub mount: str,
+    pub fuse: std.sys.IoChild,
+    pub dirs: Vec<str>,
+    pub loops: Vec<str>,
+    pub inside: Vec<u16>,
+    pub servers: Vec<S0>,
+}
+
+priv fn rig_start_machine(binary: str, machines: u64, per: u64, dirs: [str], inside: [u16], folder: str, m: u64) -> Result<S0, CrashErr> needs { std.sys.Process, std.sys.Env, std.sys.Net } {
+    let sub: Vec<str> = []
+    for i in (m * per)..((m + 1) * per) {
+        sub.push(dirs[i].clone())
+    }
+    let options: Vec<str> = []
+    let more: Vec<(str, str)> = []
+    if machines > 1 {
+        let names = ""
+        for i in 0..inside.len() {
+            if i > 0 { names.push(",") }
+            names.push("m$i=127.0.0.1:${inside[i]}")
+        }
+        options.push("--internal")
+        options.push("127.0.0.1:${inside[m]}")
+        options.push("--name")
+        options.push("m$m")
+        options.push("--bootstrap")
+        options.push(names)
+        more.push(("S0_BOOTSTRAP_SECRET", "crash-test-only-shared-secret"))
+    }
+    start_s0_res(binary, sub, "$folder/m$m.log", options, more)
+}
+
+pub fn Rig.open(binary: str, baddisk: str, out: str, name: str, machines: u64, per: u64, fs: str, size_mb: u64) -> Rig needs { std.sys.Host } fails { CrashErr } {
+    let folder = "$out/$name"
+    remove_tree_if(folder)
+    let count = machines * per
+    let disks = "$folder/disks"
+    make_dir(disks)?
+    let size_bytes = size_mb << 20
+    for d in 0..count {
+        truncate_file("$disks/disk$d", size_bytes)?
+    }
+    let inside: Vec<u16> = []
+    for _ in 0..machines { inside.push(free_port()?) }
+    let mount = "$folder/fuse"
+    make_dir(mount)?
+    let fuse = spawn_capture([baddisk.clone(), mount.clone(), disks.clone(), "$count", "0"])?
+    wait_baddisk_ready(mount)
+
+    let dirs: Vec<str> = []
+    let loops: Vec<str> = []
+    for d in 0..count {
+        let dir = "$folder/d$d"
+        let ok: Result<(), CrashErr> = try {
+            make_dir(dir)?
+            dirs.push(dir.clone())
+            let dev = attach("$mount/disk$d", ["--direct-io=on"])?
+            loops.push(dev.clone())
+            let mkfs_args: Vec<str> = if fs == "xfs" {
+                ["mkfs.xfs", "-q", "-K", dev.clone()]
+            } else {
+                ["mkfs.$fs", "-q", "-E", "nodiscard", dev.clone()]
+            }
+            let _ = sh(mkfs_args)?
+            let _ = sh(["mount", dev.clone(), dir])?
+            .Ok(())
+        } catch {
+            e => .Err(e),
+        }
+        if ok is .Err(e) {
+            unmount_all(loops, dirs)
+            unmount_baddisk(mount, move fuse)
+            fail e
+        }
+    }
+    let servers: Vec<S0> = Vec.new_linear<S0>()
+    for m in 0..machines {
+        let s = match rig_start_machine(binary, machines, per, dirs, inside, folder, m) {
+            .Ok(v) => v,
+            .Err(e) => {
+                servers.drain_with { move x => x.stop(SIGKILL) }
+                unmount_all(loops, dirs)
+                unmount_baddisk(mount, move fuse)
+                fail e
+            },
+        }
+        if !s.ready(60) {
+            let log = s.log.clone()
+            s.stop(SIGKILL)
+            servers.drain_with { move x => x.stop(SIGKILL) }
+            unmount_all(loops, dirs)
+            unmount_baddisk(mount, move fuse)
+            fail err("no start, see $log")
+        }
+        servers.push_linear(s)
+    }
+    Rig { binary: binary.clone(), machines, per, count, fs: fs.clone(), folder, disks, mount, fuse, dirs, loops, inside, servers }
+}
+
+pub fn Rig.tell(r: Rig, text: str) needs { std.sys.Fs } {
+    let _ = try write_ctl("${r.mount}/ctl", text)
+}
+
+pub fn Rig.close(move r: Rig) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    for i in 0..r.servers.len_linear() {
+        r.servers[i].signal(SIGKILL)
+    }
+    for d in 0..r.count {
+        let _ = try write_ctl("${r.mount}/ctl", "$d ok")
+    }
+    r.servers.drain_with { move s => s.stop(SIGKILL) }
+    unmount_all(r.loops, r.dirs)
+    unmount_baddisk(r.mount, move r.fuse)
+    remove_tree_if(r.disks)
+}
+
+struct KeyHist {
+    known: Expect,
+    maybe: Vec<Expect>,
+}
+
+struct WatchState {
+    may: Map<str, KeyHist>,
+    wrong: Vec<str>,
+    done: Vec<(u64, u64, u64)>,
+    failed: Vec<(u64, u64, u64, str)>,
+}
+
+struct WatchArg {
+    me: u64,
+    urls: Vec<str>,
+    over: std.sync.Shared<std.sync.Atomic<bool>>,
+    state: std.sync.Shared<std.sync.Mutex<WatchState>>,
+}
+
+priv fn watch_read(c: S3, key: str, state: view std.sync.Shared<std.sync.Mutex<WatchState>>) -> Result<(), str> needs { std.sys.Net, std.sys.Clock } {
+    let hist = std.sync.Shared.with_mutex(state) { mut st => {
+        st.may.get_cloned(key) ?? KeyHist { known: Expect.gone_val(), maybe: [] }
+    } }
+    let got = c.get("box", key)
+    match got {
+        .Failed { why } => .Err(why),
+        .Missing => {
+            let ok = hist.known.gone
+            for x in hist.maybe { if x.gone { ok = true } }
+            if !ok {
+                let _ = std.sync.Shared.with_mutex(state) { mut st => {
+                    st.wrong.push("$key should be ${expect_label(hist.known)} or one of ${expects_label(hist.maybe)}, but is gone")
+                } }
+            }
+            .Ok(())
+        },
+        .Found { data } => {
+            let ok = false
+            if !hist.known.gone && hist.known.size == data.len() && bytes_eq(body(key, hist.known.n, hist.known.size).view_of(), data.view_of()) {
+                ok = true
+            }
+            if !ok {
+                for x in hist.maybe {
+                    if !x.gone && x.size == data.len() && bytes_eq(body(key, x.n, x.size).view_of(), data.view_of()) {
+                        ok = true
+                        break
+                    }
+                }
+            }
+            if !ok {
+                let _ = std.sync.Shared.with_mutex(state) { mut st => {
+                    st.wrong.push("$key should be ${expect_label(hist.known)} or one of ${expects_label(hist.maybe)}, but has ${data.len()} other bytes")
+                } }
+            }
+            .Ok(())
+        },
+    }
+}
+
+priv fn watch_worker(move arg: WatchArg) needs { std.sys.Net, std.sys.Clock } {
+    let dice = Rng.new(arg.me)
+    let clients: Vec<S3> = []
+    for u in arg.urls { clients.push(S3.new(u)) }
+    let at = arg.me % clients.len()
+    let n: u64 = 0
+    let sizes: Vec<u64> = [0, 100, 4096, 16385, 40000, 115000, 700000, 3000000]
+    loop {
+        if (std.sync.Shared.with(arg.over) { s => s.load(.Acquire) }) { break }
+        n += 1
+        let key = "t${arg.me}/k${dice.range(20)}"
+        let begun = wall_ms()
+        let has_key = std.sync.Shared.with_mutex(arg.state) { mut st => st.may.contains(key) }
+        let op_res: Result<(), str> = if has_key && dice.chance() < 0.5 {
+            watch_read(clients[at], key, arg.state)
+        } else {
+            let size = sizes[dice.range(sizes.len())]
+            let gone = dice.chance() < 0.15
+            let what = if gone { Expect.gone_val() } else { Expect.obj_val(n, size) }
+            let _ = std.sync.Shared.with_mutex(arg.state) { mut st => {
+                let h = st.may.get_cloned(key) ?? KeyHist { known: Expect.gone_val(), maybe: [] }
+                h.maybe.push(what.clone())
+                st.may.insert(key.clone(), h)
+            } }
+            let r = if gone {
+                clients[at].delete("box", key)
+            } else {
+                clients[at].put("box", key, body(key, n, size))
+            }
+            match r {
+                .Ok(_) => {
+                    let _ = std.sync.Shared.with_mutex(arg.state) { mut st => {
+                        let h = st.may.get_cloned(key) ?? KeyHist { known: Expect.gone_val(), maybe: [] }
+                        h.known = what
+                        st.may.insert(key.clone(), h)
+                    } }
+                    .Ok(())
+                },
+                .Err(e) => .Err(e.msg),
+            }
+        }
+        let ended = wall_ms()
+        match op_res {
+            .Ok(_) => {
+                let _ = std.sync.Shared.with_mutex(arg.state) { mut st => st.done.push((begun, ended, at)) }
+            },
+            .Err(msg) => {
+                let _ = std.sync.Shared.with_mutex(arg.state) { mut st => st.failed.push((begun, ended, at, msg)) }
+                at = (at + 1) % clients.len()
+            },
+        }
+        sleep_ms(20)
+    }
+    std.sync.Shared.release_atomic(move arg.over)
+    std.sync.Shared.release_mutex(move arg.state)
+}
+
+priv fn watch_read_all(url: str, state: view std.sync.Shared<std.sync.Mutex<WatchState>>) -> Vec<str> needs { std.sys.Net, std.sys.Clock } {
+    let c = S3.new(url)
+    let keys: Vec<str> = std.sync.Shared.with_mutex(state) { mut st => {
+        let ks: Vec<str> = []
+        for (k, _) in st.may.entries() { ks.push(k.clone()) }
+        ks
+    } }
+    keys.sort()
+    let bad: Vec<str> = []
+    for key in keys {
+        let end = now_ns() + 20 * NS
+        loop {
+            match watch_read(c, key, state) {
+                .Ok(_) => break,
+                .Err(msg) => {
+                    if now_ns() > end {
+                        bad.push("$key can't be read: $msg")
+                        if bad.len() > 2 { return bad }
+                        break
+                    }
+                    sleep_ms(500)
+                },
+            }
+        }
+    }
+    bad
+}
+
+priv fn longest_pause_ms(done: [(u64, u64, u64)], since: u64, now: u64) -> u64 {
+    let ends: Vec<u64> = [since, now]
+    for d in done {
+        if d.1 > since { ends.push(d.1) }
+    }
+    ends.sort()
+    let best: u64 = 0
+    for i in 1..ends.len() {
+        let gap = ends[i] - ends[i - 1]
+        if gap > best { best = gap }
+    }
+    best
+}
+
+priv fn run_one_fault(a: FaultsArgs, baddisk: str, fault: str, disk: u64) -> bool needs { std.sys.Host, std.sys.Threads } {
+    let per: u64 = if a.machines == 1 { 4 } else { 2 }
+    let rig = try { Rig.open(a.binary, baddisk, a.out, "$fault-$disk", a.machines, per, a.fs, a.size_mb)? } catch {
+        e => { eprint("$fault on disk $disk: ${e.msg}"); return true },
+    }
+    let said: Vec<str> = []
+    let machine = disk / rig.per
+    let ok_b = S3.new(rig.servers[0].url.clone()).create_bucket("box")
+    if !ok_b {
+        said.push("create bucket box failed")
+        rig.close()
+        return true
+    }
+
+    let urls: Vec<str> = []
+    for i in 0..rig.servers.len_linear() { urls.push(rig.servers[i].url.clone()) }
+    let over = std.sync.Shared.new_atomic<bool>(false)
+    let state = std.sync.Shared.new_mutex(WatchState { may: Map.new(), wrong: [], done: [], failed: [] })
+    let threads: Vec<std.sys.Thread<()>> = Vec.new_linear<std.sys.Thread<()>>()
+    for me in 0..6 {
+        let arg = WatchArg { me, urls: urls.clone(), over: over.share(), state: state.share() }
+        match std.sys.Thread.spawn(arg, .{ stack_bytes: .Some(2 * 1024 * 1024) }, { move x => watch_worker(move x) }) {
+            .Ok(t) => threads.push_linear(t),
+            .Err(e) => {
+                let ea = e.arg
+                std.sync.Shared.release_atomic(move ea.over)
+                std.sync.Shared.release_mutex(move ea.state)
+            },
+        }
+    }
+
+    sleep_s(a.calm)
+    let since = wall_ms()
+    let filler_path = "${rig.dirs[disk]}/lost+found/filler"
+    if fault == "kill" {
+        rig.servers[machine].signal(SIGKILL)
+    } else if fault == "full" {
+        let fd = std.sys.Fs.open(filler_path.clone(), .ReadWriteCreateTrunc) catch { std.sys.IoError { kind, .. } => {
+            std.sync.Shared.with(over) { s => s.store(true, .Release) }
+            threads.drain_with { move t => { let _ = std.sys.Thread.join(move t) } }
+            std.sync.Shared.release_atomic(move over)
+            std.sync.Shared.release_mutex(move state)
+            rig.close()
+            eprint("$fault on disk $disk: open filler failed: ${kind.message()}")
+            return true
+        } }
+        let chunk = Vec.filled<u8>(1 << 20, 0)
+        loop {
+            match try std.sys.Fs.write_all(fd, chunk) {
+                .Ok(_) => (),
+                .Err(_) => break,
+            }
+        }
+        std.sys.Fs.close_quiet(move fd)
+    } else {
+        let fcmd = fault_cmd(fault) ?? ""
+        rig.tell("$disk $fcmd")
+        drop_cache()
+    }
+
+    sleep_s(a.ill)
+    let end = wall_ms()
+    let (pause_ms, failed_cnt, done_cnt, has_late) = std.sync.Shared.with_mutex(state) { mut st => {
+        let p = longest_pause_ms(st.done, since, end)
+        let fc: u64 = 0
+        for f in st.failed { if f.0 >= since { fc += 1 } }
+        let late = false
+        let cutoff = if end > 10_000 { end - 10_000 } else { 0 }
+        for d in st.done { if d.0 > cutoff { late = true } }
+        (p, fc, st.done.len(), late)
+    } }
+
+    std.sync.Shared.with(over) { s => s.store(true, .Release) }
+    threads.drain_with { move t => { let _ = std.sys.Thread.join(move t) } }
+
+    let other_url = rig.servers[0].url.clone()
+    for i in 0..rig.servers.len_linear() {
+        if i != machine {
+            other_url = rig.servers[i].url.clone()
+            break
+        }
+    }
+    let may_stop = a.machines == 1 && (disk < 2 || fault == "kill") && !has_late
+    if !may_stop {
+        for b in watch_read_all(other_url, state) { said.push(b.clone()) }
+    }
+    let lives = rig.servers[machine].alive()
+    if !has_late && !may_stop {
+        said.push("nothing works any more")
+    }
+
+    if fault == "full" {
+        let _ = try std.sys.Fs.remove(filler_path)
+    } else {
+        rig.tell("$disk ok")
+    }
+
+    if lives {
+        if !rig.servers[machine].terminate_ref(SIGTERM, 20_000) {
+            said.push("the machine with the bad disk doesn't stop within 20 s of SIGTERM")
+        }
+    }
+
+    if a.fs == "ext4" || a.fs == "xfs" {
+        let dev = rig.loops[disk].clone()
+        let d = rig.dirs[disk].clone()
+        let _ = sh_quiet(["umount", d.clone()])
+        if !sh_quiet(["mount", dev.clone(), d.clone()]) {
+            let force = if a.fs == "ext4" { "-F" } else { "-f" }
+            let _ = sh_quiet(["mkfs.${a.fs}", "-q", force, dev.clone()])
+            let _ = sh_quiet(["mount", dev, d])
+            say("  $fault $disk: the file system was beyond repair, so the disk came back empty")
+        }
+    }
+
+    match rig_start_machine(rig.binary, rig.machines, rig.per, rig.dirs, rig.inside, rig.folder, machine) {
+        .Err(e) => said.push("the machine doesn't start again: ${e.msg}"),
+        .Ok(restarted) => {
+            if a.machines == 1 && !restarted.ready(12) {
+                let log_text = read_text(restarted.log)
+                if log_text.contains("log.lost") {
+                    let env: Vec<(str, str)> = [
+                        ("S0_ACCESS_KEY", ROOT_ACCESS.clone()),
+                        ("S0_SECRET_KEY", ROOT_SECRET.clone()),
+                        ("S0_SERVER", restarted.url.clone()),
+                    ]
+                    let back = try { run_cmd_env([a.binary.clone(), "restore", "--yes"], env)? } catch { e => { said.push("the restore fails: ${e.msg}"); std.sys.Output { status: .Unknown, stdout: "", stderr: "" } } }
+                    if back.stdout.contains("complete: yes") {
+                        say("  $fault $disk: the log was lost, and a restore brought it back")
+                    } else if !back.stdout.is_empty() || !back.stderr.is_empty() {
+                        said.push("the restore fails: ${tail_chars(back.stdout, 200)} ${tail_chars(back.stderr, 200)}")
+                    }
+                }
+            }
+            if !restarted.ready(40) {
+                let tail = tail_chars(read_text(restarted.log).trim(), 200)
+                said.push("the machine doesn't start again: $tail")
+            }
+            let old = std.mem.replace(mut rig.servers[machine], move restarted)
+            old.reap()
+        },
+    }
+
+    for i in 0..rig.servers.len_linear() {
+        if rig.servers[i].alive() {
+            for b in watch_read_all(rig.servers[i].url.clone(), state) { said.push(b.clone()) }
+        }
+    }
+    let _ = std.sync.Shared.with_mutex(state) { mut st => {
+        for w in st.wrong { said.push(w.clone()) }
+    } }
+    std.sync.Shared.release_atomic(move over)
+    std.sync.Shared.release_mutex(move state)
+
+    let state_word = if may_stop { "waited" } else if lives { "went on" } else { "ended" }
+    let pause_s = (pause_ms.to_f64()) / 1000.0
+    let summary = if said.is_empty() {
+        "nothing lost"
+    } else {
+        let joined = ""
+        let lim = if said.len() < 3 { said.len() } else { 3 }
+        for i in 0..lim {
+            if i > 0 { joined.push("; ") }
+            joined.push(said[i])
+        }
+        "BAD ${said.len()} $joined"
+    }
+    say("$fault on disk $disk: $done_cnt requests, $failed_cnt failed, longest pause ${pause_s} s, machine $state_word: $summary")
+    rig.close()
+    !said.is_empty()
+}
+
+pub fn run_faults(args: [str]) -> u8 needs { std.sys.Host, std.sys.Threads } {
+    let a = match parse_faults_args(args) {
+        .Ok(v) => v,
+        .Err(e) => { eprint(e.msg); eprint(faults_usage()); return 2 },
+    }
+    if a.help { say(faults_usage()); return 0 }
+
+    make_dir(a.out) catch { e => { eprint(e.msg); return 1 } }
+    let baddisk = if !a.baddisk.is_empty() {
+        a.baddisk.clone()
+    } else {
+        compile_baddisk("${a.out}/baddisk") catch { e => { eprint(e.msg); return 1 } }
+    }
+
+    let bad: u64 = 0
+    for fault in a.only.split(",") {
+        let f = fault.trim()
+        if f.is_empty() { continue }
+        if fault_cmd(f) is .None {
+            eprint("unknown fault: $f")
+            return 2
+        }
+        for d_str in a.disk.split(",") {
+            let d_t = d_str.trim()
+            if d_t.is_empty() { continue }
+            let d = parse_u64(d_t, "--disk") catch { e => { eprint(e.msg); return 2 } }
+            if run_one_fault(a, baddisk, f, d) { bad += 1 }
+        }
+    }
+    if bad > 0 { 1 } else { 0 }
+}

@@ -1,0 +1,249 @@
+namespace crash_suite
+
+pub struct FillArgs {
+    pub binary: str,
+    pub size_mb: u64,
+    pub object_bytes: u64,
+    pub starts: u64,
+    pub out: str,
+    pub help: bool,
+}
+
+pub fn FillArgs.default() -> FillArgs {
+    FillArgs {
+        binary: "",
+        size_mb: 1024,
+        object_bytes: 16_000,
+        starts: 3,
+        out: "/dev/shm/s0-fill",
+        help: false,
+    }
+}
+
+pub fn parse_fill_args(args: [str]) -> Result<FillArgs, CrashErr> {
+    let a = FillArgs.default()
+    let i: u64 = 0
+    while i < args.len() {
+        let cur = args[i]
+        if cur == "--help" || cur == "-h" {
+            a.help = true
+            return .Ok(a)
+        } else if cur == "--size" {
+            i += 1
+            if i >= args.len() { return .Err(err("--size requires a value")) }
+            a.size_mb = parse_u64(args[i], "--size")?
+        } else if cur == "--object" {
+            i += 1
+            if i >= args.len() { return .Err(err("--object requires a value")) }
+            a.object_bytes = parse_u64(args[i], "--object")?
+        } else if cur == "--starts" {
+            i += 1
+            if i >= args.len() { return .Err(err("--starts requires a value")) }
+            a.starts = parse_u64(args[i], "--starts")?
+        } else if cur == "--out" {
+            i += 1
+            if i >= args.len() { return .Err(err("--out requires a value")) }
+            a.out = args[i].clone()
+        } else if cur.starts_with("-") {
+            return .Err(err("unknown flag for fill: $cur"))
+        } else if a.binary.is_empty() {
+            a.binary = cur.clone()
+        } else {
+            return .Err(err("unexpected argument for fill: $cur"))
+        }
+        i += 1
+    }
+    if !a.help && a.binary.is_empty() {
+        return .Err(err("fill requires BINARY"))
+    }
+    .Ok(a)
+}
+
+pub fn fill_usage() -> str {
+    "usage: crash_suite fill BINARY [--size 1024] [--object 16000] [--starts 3] [--out /dev/shm/s0-fill]\nFills a disk of bs3 with objects until it refuses more, and verifies reads, deletes and restarts. Needs root."
+}
+
+struct FillState {
+    stored: Map<str, bool>,
+    why: Vec<str>,
+}
+
+struct FillArg {
+    me: u64,
+    url: str,
+    object_bytes: u64,
+    over: std.sync.Shared<std.sync.Atomic<bool>>,
+    state: std.sync.Shared<std.sync.Mutex<FillState>>,
+}
+
+priv fn fill_worker(move arg: FillArg) needs { std.sys.Net, std.sys.Clock } {
+    let c = S3.new(arg.url)
+    let n: u64 = 0
+    let bad: u64 = 0
+    loop {
+        if (std.sync.Shared.with(arg.over) { s => s.load(.Acquire) }) { break }
+        n += 1
+        let key = "${arg.me}/$n"
+        match c.put("box", key, body(key, 0, arg.object_bytes)) {
+            .Ok(_) => {
+                let _ = std.sync.Shared.with_mutex(arg.state) { mut st => st.stored.insert(key, true) }
+                bad = 0
+            },
+            .Err(e) => {
+                bad += 1
+                let _ = std.sync.Shared.with_mutex(arg.state) { mut st => st.why.push(e.msg) }
+                if bad > 1 { break }
+            },
+        }
+    }
+    std.sync.Shared.release_atomic(move arg.over)
+    std.sync.Shared.release_mutex(move arg.state)
+}
+
+priv fn check_full(url: str, object_bytes: u64, mut stored: Map<str, bool>, when: str, mut said: Vec<str>) needs { std.sys.Net, std.sys.Clock } {
+    let c = S3.new(url)
+    let keys: Vec<str> = []
+    for (k, _) in stored.entries() { keys.push(k.clone()) }
+    keys.sort()
+    if keys.is_empty() {
+        said.push("$when: no objects were stored")
+        return
+    }
+    let step = keys.len() / 300
+    if step == 0 { step = 1 }
+    let lost: u64 = 0
+    let last_err = ""
+    let i: u64 = 0
+    while i < keys.len() {
+        let key = keys[i]
+        match c.get("box", key) {
+            .Found { data } => {
+                if !bytes_eq(data.view_of(), body(key, 0, object_bytes).view_of()) {
+                    said.push("$when: $key has other bytes")
+                }
+            },
+            .Missing => {
+                lost += 1
+                last_err = "missing $key"
+                if lost > 1 { break }
+            },
+            .Failed { why } => {
+                lost += 1
+                last_err = why
+                if lost > 1 { break }
+            },
+        }
+        i += step
+    }
+    if lost > 0 {
+        said.push("$when: objects can't be read: $last_err")
+    }
+    let last_key = keys[keys.len() - 1]
+    match c.delete("box", last_key) {
+        .Ok(_) => { let _ = stored.remove(last_key) },
+        .Err(e) => said.push("$when: a delete fails: ${e.msg}"),
+    }
+}
+
+pub fn run_fill(args: [str]) -> u8 needs { std.sys.Host, std.sys.Threads } {
+    let a = match parse_fill_args(args) {
+        .Ok(v) => v,
+        .Err(e) => { eprint(e.msg); eprint(fill_usage()); return 2 },
+    }
+    if a.help { say(fill_usage()); return 0 }
+
+    let folder = a.out.clone()
+    let data = "$folder/d"
+    remove_tree_if(folder)
+    make_dir(data) catch { e => { eprint(e.msg); return 1 } }
+    truncate_file("$folder/disk", a.size_mb << 20) catch { e => { eprint(e.msg); return 1 } }
+    let dev = attach("$folder/disk", []) catch { e => { eprint(e.msg); return 1 } }
+    let _ = sh(["mkfs.ext4", "-q", dev.clone()]) catch { e => { eprint(e.msg); unmount_all([dev], [data]); return 1 } }
+    let _ = sh(["mount", dev.clone(), data.clone()]) catch { e => { eprint(e.msg); unmount_all([dev], [data]); return 1 } }
+
+    let log = "$folder/log"
+    let s0 = match start_s0_res(a.binary, [data.clone()], log, [], []) {
+        .Ok(s) => s,
+        .Err(e) => { eprint(e.msg); unmount_all([dev], [data]); return 1 },
+    }
+    let said: Vec<str> = []
+    let _ = s0.ready(30)
+    let _ = S3.new(s0.url.clone()).create_bucket("box")
+    let over = std.sync.Shared.new_atomic<bool>(false)
+    let state = std.sync.Shared.new_mutex(FillState { stored: Map.new(), why: [] })
+    let threads: Vec<std.sys.Thread<()>> = Vec.new_linear<std.sys.Thread<()>>()
+    let begun = wall_ms()
+    for me in 0..8 {
+        let arg = FillArg {
+            me,
+            url: s0.url.clone(),
+            object_bytes: a.object_bytes,
+            over: over.share(),
+            state: state.share(),
+        }
+        match std.sys.Thread.spawn(arg, .{ stack_bytes: .Some(2 * 1024 * 1024) }, { move x => fill_worker(move x) }) {
+            .Ok(t) => threads.push_linear(t),
+            .Err(e) => {
+                let ea = e.arg
+                std.sync.Shared.release_atomic(move ea.over)
+                std.sync.Shared.release_mutex(move ea.state)
+            },
+        }
+    }
+    threads.drain_with { move t => { let _ = std.sys.Thread.join(move t) } }
+    std.sync.Shared.with(over) { s => s.store(true, .Release) }
+    let stored: Map<str, bool> = Map.new()
+    let why: Vec<str> = []
+    let _ = std.sync.Shared.with_mutex(state) { mut st => {
+        stored = std.mem.replace(mut st.stored, Map.new())
+        why = std.mem.replace(mut st.why, [])
+    } }
+    std.sync.Shared.release_atomic(move over)
+    std.sync.Shared.release_mutex(move state)
+
+    let secs = (wall_ms() - begun) / 1000
+    let uniq: Map<str, bool> = Map.new()
+    for w in why { uniq.insert(w.clone(), true) }
+    let uniq_list: Vec<str> = []
+    for (k, _) in uniq.entries() { uniq_list.push(k.clone()) }
+    uniq_list.sort()
+    let w_text = ""
+    for i in 0..uniq_list.len() {
+        if i > 0 { w_text.push(", ") }
+        w_text.push(uniq_list[i])
+    }
+    say("$secs s: ${stored.len()} objects stored, then: [$w_text]")
+    let df_out = sh(["df", "-m", data.clone()]) catch { CrashErr { msg } => "df unavailable: $msg" }
+    let df_lines = df_out.lines()
+    if !df_lines.is_empty() { say(df_lines[df_lines.len() - 1]) }
+    let du_out = sh(["du", "-m", "-d1", data.clone()]) catch { CrashErr { msg } => "du unavailable: $msg" }
+    if !du_out.is_empty() { say(du_out) }
+
+    check_full(s0.url.clone(), a.object_bytes, mut stored, "full", mut said)
+    for i in 0..a.starts {
+        let sig = if i % 2 == 1 { SIGKILL } else { SIGTERM }
+        let _ = s0.terminate_ref(sig, 20_000)
+        match start_s0_res(a.binary, [data.clone()], log, [], []) {
+            .Err(e) => { said.push("start ${i + 1} on a full disk fails: ${e.msg}"); break },
+            .Ok(next) => {
+                let old = std.mem.replace(mut s0, move next)
+                old.reap()
+            },
+        }
+        if !s0.ready(30) {
+            said.push("start ${i + 1} on a full disk fails")
+            break
+        }
+        check_full(s0.url.clone(), a.object_bytes, mut stored, "after start ${i + 1}", mut said)
+    }
+    s0.stop(SIGKILL)
+    unmount_all([dev], [data])
+    say(read_tail(log, 600))
+    if said.is_empty() {
+        say("reads, deletes and a restart work on a full disk")
+        0
+    } else {
+        for s in said { say(s) }
+        1
+    }
+}

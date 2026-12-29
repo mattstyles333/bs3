@@ -1,0 +1,503 @@
+namespace crash_suite
+
+pub const ROOT_ACCESS: str = "crashtest"
+pub const ROOT_SECRET: str = "crash-test-only-secret"
+pub const GONE: str = "gone"
+pub const SIGKILL: i32 = 9
+pub const SIGTERM: i32 = 15
+pub const NS: u64 = 1_000_000_000
+
+pub struct CrashErr { pub msg: str }
+
+pub fn err(msg: str) -> CrashErr { CrashErr { msg: msg.clone() } }
+
+pub fn say(s: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out("$s\n") }
+pub fn eprint(s: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(s) }
+
+pub fn now_ns() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() }
+pub fn wall_ms() -> u64 needs { std.sys.Clock } { (std.sys.Clock.wall().ns / 1_000_000).to_u64() }
+pub fn sleep_ns(ns: u64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.nanos(ns)) }
+pub fn sleep_ms(ms: u64) needs { std.sys.Clock } { sleep_ns(ms * 1_000_000) }
+pub fn sleep_s(sec: u64) needs { std.sys.Clock } { sleep_ns(sec * NS) }
+
+/// A small deterministic generator (xoshiro256**), seeded from bytes or a number.
+pub struct Rng { s: [u64; 4] }
+
+fn splitmix(st: u64) -> (u64, u64) {
+    let next = st.wrapping_add(0x9e3779b97f4a7c15)
+    let z = next
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9)
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb)
+    (next, z ^ (z >> 31))
+}
+
+pub fn Rng.new(seed: u64) -> Rng {
+    let s: [u64; 4] = [0, 0, 0, 0]
+    let st = seed
+    for i in 0..4 {
+        let (next, v) = splitmix(st)
+        st = next
+        s[i] = v
+    }
+    Rng { s }
+}
+
+pub fn Rng.from_bytes(b: [u8]) -> Rng {
+    let s: [u64; 4] = [0, 0, 0, 0]
+    for i in 0..4 {
+        let at = i * 8
+        if at + 8 <= b.len() { s[i] = std.bytes.load_u64_le(b, at) }
+    }
+    if s[0] == 0 && s[1] == 0 && s[2] == 0 && s[3] == 0 { s[0] = 1 }
+    Rng { s }
+}
+
+fn rotl(x: u64, k: u64) -> u64 { (x << k) | (x >> (64 - k)) }
+
+pub fn Rng.next(mut r: Rng) -> u64 {
+    let result = rotl(r.s[1].wrapping_mul(5), 7).wrapping_mul(9)
+    let t = r.s[1] << 17
+    r.s[2] ^= r.s[0]
+    r.s[3] ^= r.s[1]
+    r.s[1] ^= r.s[2]
+    r.s[0] ^= r.s[3]
+    r.s[2] ^= t
+    r.s[3] = rotl(r.s[3], 45)
+    result
+}
+
+pub fn Rng.range(mut r: Rng, n: u64) -> u64 { if n == 0 { 0 } else { r.next() % n } }
+
+pub fn Rng.chance(mut r: Rng) -> f64 {
+    let bits = r.next() >> 11
+    bits.to_f64() * (1.0 / 9007199254740992.0)
+}
+
+pub fn Rng.indexOf(mut r: Rng, n: u64) -> u64 { r.range(n) }
+
+/// The bytes of one object, the same every time they are asked for.
+pub fn body(key: str, n: u64, size: u64) -> Vec<u8> {
+    let seed = std.crypto.sha256(std.bytes.of_str("$key/$n"))
+    let rng = Rng.from_bytes(seed)
+    let out: Vec<u8> = Vec.with_capacity(size)
+    let full = size / 8
+    for _ in 0..full { out.push_u64_le(rng.next()) }
+    let left = size % 8
+    if left > 0 {
+        let v = rng.next()
+        for i in 0..left { out.push_byte(((v >> (8 * i)) & 255).to_u8()) }
+    }
+    out
+}
+
+pub fn cmd_of(args: Vec<str>) -> std.sys.Command {
+    let c = std.sys.command(args[0].clone())
+    for i in 1..args.len() { std.sys.arg(mut c, args[i].clone()) }
+    c
+}
+
+pub fn env_with(extra: Vec<(str, str)>) -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    for ent in std.os.environ_bytes() {
+        let t = std.text.from_utf8_lossy(ent.view_of())
+        let eq = t.find("=") ?? t.len()
+        let key = t[..eq].clone()
+        let skip = false
+        for (k, _) in extra { if key == k { skip = true } }
+        if !skip && !t.is_empty() { out.push(t) }
+    }
+    for (k, v) in extra {
+        let line = "$k=$v"
+        out.push(move line)
+    }
+    out
+}
+
+pub fn run_cmd(args: Vec<str>) -> std.sys.Output needs { std.sys.Process } fails { CrashErr } {
+    let c = cmd_of(args)
+    std.sys.Process.run_status(c) catch {
+        std.sys.IoError { kind, .. } => fail err("${args[0]}: ${kind.message()}"),
+    }
+}
+
+pub fn run_cmd_env(args: Vec<str>, extra: Vec<(str, str)>) -> std.sys.Output needs { std.sys.Process, std.sys.Env } fails { CrashErr } {
+    let c = cmd_of(args)
+    c.env = .Some(env_with(extra))
+    std.sys.Process.run_status(c) catch {
+        std.sys.IoError { kind, .. } => fail err("${args[0]}: ${kind.message()}"),
+    }
+}
+
+pub fn ok_exit(out: std.sys.Output) -> bool {
+    match out.status {
+        .Code { code } => code == 0,
+        _ => false,
+    }
+}
+
+pub fn sh(args: Vec<str>) -> str needs { std.sys.Process } fails { CrashErr } {
+    let out = run_cmd(args)?
+    if !ok_exit(out) {
+        fail err("${args[0]} failed: ${out.stderr.trim()} ${out.stdout.trim()}")
+    }
+    out.stdout.trim().clone()
+}
+
+pub fn sh_quiet(args: Vec<str>) -> bool needs { std.sys.Process } {
+    let c = cmd_of(args)
+    let out = try { std.sys.Process.run_status(c)? } catch { std.sys.IoError { .. } => return false }
+    ok_exit(out)
+}
+
+pub fn spawn_logged(args: Vec<str>, log: str, extra: Vec<(str, str)>) -> std.sys.IoChild needs { std.sys.Process, std.sys.Env } fails { CrashErr } {
+    let c = std.sys.command("sh")
+    std.sys.arg(mut c, "-c")
+    std.sys.arg(mut c, "log=\"$1\"; shift; exec \"$@\" >>\"$log\" 2>&1")
+    std.sys.arg(mut c, "sh")
+    std.sys.arg(mut c, log.clone())
+    for a in args { std.sys.arg(mut c, a.clone()) }
+    c.env = .Some(env_with(extra))
+    let opts = std.sys.SpawnOptions.piped()
+    opts.stdin = .Null
+    opts.stdout = .Null
+    opts.stderr = .Null
+    std.sys.spawn_io(c, opts) catch {
+        std.sys.IoError { kind, .. } => fail err("can't spawn ${args[0]}: ${kind.message()}"),
+    }
+}
+
+pub fn spawn_capture(args: Vec<str>) -> std.sys.IoChild needs { std.sys.Process } fails { CrashErr } {
+    let c = cmd_of(args)
+    let opts = std.sys.SpawnOptions.piped()
+    opts.stdin = .Null
+    std.sys.spawn_io(c, opts) catch {
+        std.sys.IoError { kind, .. } => fail err("can't spawn ${args[0]}: ${kind.message()}"),
+    }
+}
+
+pub fn free_port() -> u16 needs { std.sys.Net } fails { CrashErr } {
+    let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0x7f000001), 0)
+    let fd = std.sys.Net.listen(addr, std.sys.ListenOptions { backlog: 8 }) catch {
+        std.sys.IoError { kind, .. } => fail err("free port: ${kind.message()}"),
+    }
+    let port = std.sys.Net.local_port(fd) catch { std.sys.IoError { .. } => 0 }
+    std.sys.Net.close_quiet(move fd)
+    port
+}
+
+pub fn remove_tree_if(path: str) needs { std.sys.Fs, std.sys.Stdio } {
+    if !file_exists(path) { return }
+    try { std.sys.Fs.remove_tree(path)? } catch {
+        std.sys.IoError { kind, .. } => eprint("remove $path: ${kind.message()}"),
+    }
+}
+
+pub fn make_dir(path: str) needs { std.sys.Fs } fails { CrashErr } {
+    std.sys.Fs.make_dir_all(path) catch {
+        std.sys.IoError { kind, .. } => fail err("mkdir $path: ${kind.message()}"),
+    }
+}
+
+pub fn file_exists(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false } }
+
+pub fn write_file(path: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { CrashErr } {
+    std.sys.Fs.write(path, bytes) catch {
+        std.sys.IoError { kind, .. } => fail err("write $path: ${kind.message()}"),
+    }
+}
+
+pub fn read_text(path: str) -> str needs { std.sys.Fs } {
+    read_tail(path, std.u64.MAX)
+}
+
+pub fn read_tail(path: str, max: u64) -> str needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(path, .Read) catch { std.sys.IoError { .. } => return "" }
+    defer std.sys.Fs.close_quiet(move fd)
+    let size = std.sys.Fs.size(fd) catch { std.sys.IoError { .. } => 0 }
+    let at = if size > max { size - max } else { 0 }
+    let buf = std.bytes.Bytes.new()
+    let _ = std.sys.Fs.read_at(fd, at, size - at, mut buf) catch { std.sys.IoError { .. } => 0 }
+    std.text.from_utf8_lossy(buf.view_of())
+}
+
+pub fn tail_chars(s: str, max: u64) -> str {
+    if s.len() <= max { return s.clone() }
+    s[s.len() - max..].clone()
+}
+
+pub fn truncate_file(path: str, size: u64) needs { std.sys.Fs } fails { CrashErr } {
+    let fd = std.sys.Fs.open(path, .ReadWriteCreateTrunc) catch {
+        std.sys.IoError { kind, .. } => fail err("open $path: ${kind.message()}"),
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.truncate(fd, size) catch {
+        std.sys.IoError { kind, .. } => fail err("truncate $path: ${kind.message()}"),
+    }
+}
+
+pub fn write_ctl(path: str, text: str) needs { std.sys.Fs } fails { CrashErr } {
+    let fd = std.sys.Fs.open(path, .ReadWrite) catch {
+        std.sys.IoError { kind, .. } => fail err("open $path: ${kind.message()}"),
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, text) catch {
+        std.sys.IoError { kind, .. } => fail err("write $path: ${kind.message()}"),
+    }
+}
+
+pub fn write_proc(path: str, text: str) needs { std.sys.Fs } fails { CrashErr } {
+    let fd = std.sys.Fs.open(path, .WriteOnly) catch {
+        std.sys.IoError { kind, .. } => fail err("open $path: ${kind.message()}"),
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, text) catch {
+        std.sys.IoError { kind, .. } => fail err("write $path: ${kind.message()}"),
+    }
+}
+
+pub fn attach(path: str, options: Vec<str>) -> str needs { std.sys.Process, std.sys.Clock } fails { CrashErr } {
+    let args: Vec<str> = ["losetup", "-f", "--show"]
+    for o in options { args.push(o.clone()) }
+    args.push(path.clone())
+    let i: u64 = 0
+    while i < 20 {
+        let c = cmd_of(args)
+        let out = std.sys.Process.run_status(c) catch { std.sys.IoError { kind, .. } => fail err("losetup: ${kind.message()}") }
+        if ok_exit(out) { return out.stdout.trim().clone() }
+        if i == 19 { fail err("losetup failed: ${out.stderr.trim()}") }
+        sleep_ms(50)
+        i += 1
+    }
+    fail err("losetup failed")
+}
+
+pub fn mount_all(paths: Vec<str>, dirs: Vec<str>) -> Vec<str> needs { std.sys.Process, std.sys.Clock } fails { CrashErr } {
+    let loops: Vec<str> = []
+    for i in 0..paths.len() {
+        let dev = attach(paths[i].clone(), [])?
+        loops.push(dev.clone())
+        let blk = run_cmd(["blkid", "-o", "value", "-s", "TYPE", dev.clone()])?
+        let xfs = ok_exit(blk) && blk.stdout.trim() == "xfs"
+        let args: Vec<str> = ["mount"]
+        if xfs {
+            args.push("-o")
+            args.push("nouuid")
+        }
+        args.push(dev.clone())
+        args.push(dirs[i].clone())
+        let m = run_cmd(args)?
+        if !ok_exit(m) {
+            unmount_all(loops, dirs)
+            fail err("mount failed: ${m.stderr.trim()}")
+        }
+    }
+    loops
+}
+
+pub fn unmount_all(loops: Vec<str>, dirs: Vec<str>) needs { std.sys.Process } {
+    for d in dirs { let _ = sh_quiet(["umount", d.clone()]) }
+    for x in loops { let _ = sh_quiet(["losetup", "-d", x.clone()]) }
+}
+
+pub fn read_seq_fd(fd: std.os.Fd, mut buf: std.bytes.Bytes) -> u64 needs { std.sys.Fs } {
+    buf.clear()
+    let n = std.sys.Fs.read_at(fd, 0, 8, mut buf) catch { std.sys.IoError { .. } => 0 }
+    if n < 8 { 0 } else { std.bytes.load_u64_le(buf.view_of(), 0) }
+}
+
+pub const ROOT_USER: str = "MINIO_ROOT_USER"
+pub const ROOT_PASS: str = "MINIO_ROOT_PASSWORD"
+
+/// One running s0 process.
+pub struct S0 { pub port: u16, pub url: str, pub log: str, pub child: std.sys.IoChild }
+
+pub fn S0.start(binary: str, dirs: Vec<str>, log: str, options: Vec<str>, extra_env: Vec<(str, str)>) -> S0 needs { std.sys.Process, std.sys.Env, std.sys.Net } fails { CrashErr } {
+    let port = free_port()?
+    let args: Vec<str> = [binary.clone(), "server", "--listen", "127.0.0.1:$port", "--gateways", "2"]
+    for d in dirs {
+        args.push("--data")
+        args.push(d.clone())
+    }
+    for o in options { args.push(o.clone()) }
+    let env: Vec<(str, str)> = [(ROOT_USER.clone(), ROOT_ACCESS.clone()), (ROOT_PASS.clone(), ROOT_SECRET.clone())]
+    for e in extra_env { env.push(e.clone()) }
+    let child = spawn_logged(args, log.clone(), env)?
+    S0 { port, url: "http://127.0.0.1:$port", log: log.clone(), child }
+}
+
+pub fn S0.memory(binary: str, log: str) -> S0 needs { std.sys.Process, std.sys.Env, std.sys.Net } fails { CrashErr } {
+    let port = free_port()?
+    let args: Vec<str> = [binary.clone(), "server", "--memory", "--listen", "127.0.0.1:$port", "--gateways", "2"]
+    let env: Vec<(str, str)> = [(ROOT_USER.clone(), ROOT_ACCESS.clone()), (ROOT_PASS.clone(), ROOT_SECRET.clone())]
+    let child = spawn_logged(args, log.clone(), env)?
+    S0 { port, url: "http://127.0.0.1:$port", log: log.clone(), child }
+}
+
+pub fn S0.ready(mut s: S0, seconds: u64) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Process } {
+    let end = now_ns() + seconds * NS
+    let c = S3.new(s.url.clone())
+    while now_ns() < end {
+        let dead = try { s.child.try_wait()? } catch { std.sys.IoError { .. } => Option.Some(std.sys.Exit.Unknown) }
+        if dead is .Some(_) { return false }
+        if c.list_buckets() { return true }
+        sleep_ms(20)
+    }
+    false
+}
+
+pub fn S0.signal(s: S0, sig: i32) needs { std.sys.Process } {
+    let pid = s.child.pid()
+    if pid > 0 { let _ = (try std.sys.Process.kill(pid.to_u64(), sig)) }
+}
+
+pub fn S0.alive(mut s: S0) -> bool needs { std.sys.Process } {
+    let dead = try { s.child.try_wait()? } catch { std.sys.IoError { .. } => Option.Some(std.sys.Exit.Unknown) }
+    dead is .None
+}
+
+/// Like `terminate`, but keeps `s` so callers storing `S0` in a `Vec` can replace it after.
+pub fn S0.terminate_ref(mut s: S0, sig: i32, wait_ms: u64) -> bool needs { std.sys.Process, std.sys.Clock } {
+    let already = try { s.child.try_wait()? } catch { std.sys.IoError { .. } => Option.Some(std.sys.Exit.Unknown) }
+    if already is .Some(_) { return true }
+    let pid = s.child.pid()
+    if pid > 0 { let _ = (try std.sys.Process.kill(pid.to_u64(), sig)) }
+    let waited: Option<std.sys.Exit> = try { s.child.wait_within(wait_ms * 1_000_000)? } catch { std.sys.IoError { .. } => Option.None }
+    if waited is .Some(_) { return true }
+    if sig != SIGKILL {
+        if pid > 0 { let _ = (try std.sys.Process.kill(pid.to_u64(), SIGKILL)) }
+        let _ = try s.child.wait_within(20 * NS)
+    }
+    false
+}
+
+/// Sends `sig`, waits up to `wait_ms`; lets SIGKILL finish it if it would not stop. True if it stopped on `sig` in time.
+pub fn S0.terminate(move s: S0, sig: i32, wait_ms: u64) -> bool needs { std.sys.Process, std.sys.Clock } {
+    let S0 { port: _, url: _, log: _, child } = move s
+    let already = try { child.try_wait()? } catch { std.sys.IoError { .. } => Option.Some(std.sys.Exit.Unknown) }
+    if already is .Some(_) {
+        std.sys.IoChild.abort(move child)
+        return true
+    }
+    let pid = child.pid()
+    if pid > 0 { let _ = (try std.sys.Process.kill(pid.to_u64(), sig)) }
+    let waited: Option<std.sys.Exit> = try { child.wait_within(wait_ms * 1_000_000)? } catch { std.sys.IoError { .. } => Option.None }
+    if waited is .Some(_) {
+        std.sys.IoChild.abort(move child)
+        return true
+    }
+    if sig != SIGKILL {
+        if pid > 0 { let _ = (try std.sys.Process.kill(pid.to_u64(), SIGKILL)) }
+        let _ = try child.wait_within(20 * NS)
+    }
+    std.sys.IoChild.abort(move child)
+    false
+}
+
+pub fn S0.stop(move s: S0, sig: i32) needs { std.sys.Process, std.sys.Clock } {
+    let _ = s.terminate(sig, 20_000)
+}
+
+pub fn S0.reap(move s: S0) needs { std.sys.Process } {
+    let S0 { port: _, url: _, log: _, child } = move s
+    std.sys.IoChild.abort(move child)
+}
+
+pub fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+pub fn parse_u64(s: str, label: str) -> Result<u64, CrashErr> {
+    if s.is_empty() { return .Err(err("$label: empty number")) }
+    let n: u64 = 0
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c < '0' || c > '9' { return .Err(err("$label: bad number '$s'")) }
+        n = n * 10 + (c - '0').to_u64()
+    }
+    .Ok(n)
+}
+
+pub fn parse_f64(s: str, label: str) -> Result<f64, CrashErr> {
+    if s.is_empty() { return .Err(err("$label: empty number")) }
+    let whole: f64 = 0.0
+    let frac: f64 = 0.0
+    let scale: f64 = 1.0
+    let seen_dot = false
+    let digits: u64 = 0
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == '.' && !seen_dot {
+            seen_dot = true
+        } else if c >= '0' && c <= '9' {
+            let d = (c - '0').to_f64()
+            digits += 1
+            if seen_dot {
+                scale *= 10.0
+                frac += d / scale
+            } else {
+                whole = whole * 10.0 + d
+            }
+        } else {
+            return .Err(err("$label: bad number '$s'"))
+        }
+    }
+    if digits == 0 { return .Err(err("$label: bad number '$s'")) }
+    .Ok(whole + frac)
+}
+
+pub fn compile_baddisk(out_path: str) -> str needs { std.sys.Process } fails { CrashErr } {
+    let pkg = sh(["pkg-config", "--cflags", "--libs", "fuse3"])?
+    let args: Vec<str> = ["gcc", "-O2", "-o", out_path.clone(), "tests/crash/baddisk.c"]
+    for tok in pkg.split(" ") {
+        let t = tok.trim()
+        if !t.is_empty() { args.push(t.clone()) }
+    }
+    let _ = sh(args)?
+    out_path.clone()
+}
+
+pub fn start_s0_res(binary: str, dirs: Vec<str>, log: str, options: Vec<str>, extra_env: Vec<(str, str)>) -> Result<S0, CrashErr> needs { std.sys.Process, std.sys.Env, std.sys.Net } {
+    let r: Result<S0, CrashErr> = try {
+        .Ok(S0.start(binary, dirs, log, options, extra_env)?)
+    } catch {
+        e => .Err(e),
+    }
+    r
+}
+
+pub fn drop_cache() needs { std.sys.Fs } {
+    let _ = try write_proc("/proc/sys/vm/drop_caches", "3")
+}
+
+pub fn wait_baddisk_ready(mount: str) needs { std.sys.Fs, std.sys.Clock } {
+    for _ in 0..500 {
+        if file_exists("$mount/ctl") { return }
+        sleep_ms(20)
+    }
+}
+
+pub fn unmount_baddisk(mount: str, move fuse: std.sys.IoChild) needs { std.sys.Process, std.sys.Clock } {
+    let unmounted = false
+    for _ in 0..100 {
+        if sh_quiet(["umount", mount.clone()]) {
+            unmounted = true
+            break
+        }
+        sleep_ms(100)
+    }
+    if !unmounted {
+        let pid = fuse.pid()
+        if pid > 0 { let _ = try std.sys.Process.kill(pid.to_u64(), SIGKILL) }
+    }
+    let _ = try fuse.wait_within(20 * NS)
+    std.sys.IoChild.abort(move fuse)
+}
+
+pub fn self_exe() -> str needs { std.sys.Fs } {
+    std.sys.Fs.read_link("/proc/self/exe") catch { std.sys.IoError { .. } => "crash_suite" }
+}
+

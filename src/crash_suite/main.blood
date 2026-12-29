@@ -1,0 +1,34 @@
+namespace crash_suite
+
+pub shareable extern service Sys {
+    fn unshare(flags: i32) -> i32 fails { std.os.Errno } = "unshare"
+}
+
+priv fn usage() -> str {
+    "usage: crash_suite <power|power-worker|faults|fill|parts|self-check> [args...]\n\nSubcommands:\n  power        Record writes via baddisk and replay power cuts (root + fuse3)\n  power-worker Internal mount-namespace replay worker for power\n  faults       Inject disk faults into a 1- or 3-node cluster (root + fuse3)\n  fill         Fill a disk until ENOSPC and verify reads/deletes/restarts (root)\n  parts        Read large objects across 8 disks with read faults (root + fuse3)\n  self-check   Non-root live smoke test against bs3 server --memory"
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    provide { Sys, std.sys.Threads.Live } {
+        let args = std.os.args()
+        if args.is_empty() || args[0] == "--help" || args[0] == "-h" {
+            say(usage())
+            return if args.is_empty() { 2 } else { 0 }
+        }
+        let cmd = args[0]
+        let rest = args[1..]
+        match cmd {
+            "power" => run_power(rest),
+            "power-worker" => run_power_worker(rest),
+            "faults" => run_faults(rest),
+            "fill" => run_fill(rest),
+            "parts" => run_parts(rest),
+            "self-check" => run_self_check(rest),
+            _ => {
+                eprint("unknown subcommand: $cmd")
+                eprint(usage())
+                2
+            },
+        }
+    }
+}
