@@ -16,13 +16,13 @@ fn client_env(c: ClientTest, extra: Vec<(str, str)>) -> Vec<(str, str)> needs { 
         ("HOME", c.home.clone()),
         ("PATH", path_entries()),
         ("TMPDIR", c.home.clone()),
-        ("LANG", "C.UTF-8".clone()),
+        ("LANG", "C.UTF-8"),
         ("AWS_ACCESS_KEY_ID", c.key.access.clone()),
         ("AWS_SECRET_ACCESS_KEY", c.key.secret.clone()),
         ("AWS_DEFAULT_REGION", REGION.clone()),
         ("AWS_ENDPOINT_URL", c.url.clone()),
-        ("AWS_EC2_METADATA_DISABLED", "true".clone()),
-        ("AWS_MAX_ATTEMPTS", "1".clone()),
+        ("AWS_EC2_METADATA_DISABLED", "true"),
+        ("AWS_MAX_ATTEMPTS", "1"),
     ]
     let out: Vec<(str, str)> = []
     for p in base { out.push(p.clone()) }
@@ -92,7 +92,7 @@ fn make_tree(home: str) -> str needs { std.sys.Host } fails { Failure } {
     for (name, data) in files {
         let p = "$d/$name"
         write_file(p.clone(), data)?;
-        let _ = try { std.sys.Fs.set_times(p.clone(), .At { value: when }, .At { value: when })? } catch { _ => () }
+        let _ = try std.sys.Fs.set_times(p, .At { value: when }, .At { value: when })
     }
     d
 }
@@ -202,15 +202,15 @@ fn test_rclone(c: ClientTest) needs { std.sys.Host } fails { Failure } {
     if !need_program("rclone") { fail Failure { why: "skip: rclone is not installed" } }
     let tree = make_tree(c.home.clone())?
     let env: Vec<(str, str)> = [
-        ("RCLONE_CONFIG_S0_TYPE", "s3".clone()),
-        ("RCLONE_CONFIG_S0_PROVIDER", "Minio".clone()),
+        ("RCLONE_CONFIG_S0_TYPE", "s3"),
+        ("RCLONE_CONFIG_S0_PROVIDER", "Minio"),
         ("RCLONE_CONFIG_S0_ENDPOINT", c.url.clone()),
         ("RCLONE_CONFIG_S0_ACCESS_KEY_ID", c.key.access.clone()),
         ("RCLONE_CONFIG_S0_SECRET_ACCESS_KEY", c.key.secret.clone()),
-        ("RCLONE_S3_UPLOAD_CUTOFF", "8M".clone()),
-        ("RCLONE_S3_CHUNK_SIZE", "5M".clone()),
-        ("RCLONE_RETRIES", "1".clone()),
-        ("RCLONE_LOW_LEVEL_RETRIES", "1".clone()),
+        ("RCLONE_S3_UPLOAD_CUTOFF", "8M"),
+        ("RCLONE_S3_CHUNK_SIZE", "5M"),
+        ("RCLONE_RETRIES", "1"),
+        ("RCLONE_LOW_LEVEL_RETRIES", "1"),
     ]
     let b = "s0:${c.bucket}"
     run_prog(c, ["rclone", "mkdir", b.clone()], env.clone(), true)?
@@ -223,7 +223,7 @@ fn test_rclone(c: ClientTest) needs { std.sys.Host } fails { Failure } {
     let _ = try { std.sys.Fs.remove("$tree/one")? } catch { e => fail Failure { why: "$e" } }
     run_prog(c, ["rclone", "sync", tree.clone(), "$b/t"], env.clone(), true)?
     let lsf = run_prog(c, ["rclone", "lsf", "$b/t"], env.clone(), true)?
-    must(!lsf.split_whitespace().contains("one".clone()), "rclone removed one")?
+    must(!lsf.split_whitespace().contains("one"), "rclone removed one")?
     let _ = run_prog(c, ["rclone", "purge", b], env.clone(), true)?;
 }
 
@@ -232,7 +232,7 @@ fn test_restic(c: ClientTest) needs { std.sys.Host } fails { Failure } {
     let tree = make_tree(c.home.clone())?
     let env: Vec<(str, str)> = [
         ("RESTIC_REPOSITORY", "s3:${c.url}/${c.bucket}"),
-        ("RESTIC_PASSWORD", "test".clone()),
+        ("RESTIC_PASSWORD", "test"),
         ("RESTIC_CACHE_DIR", "${c.home}/cache"),
     ]
     run_prog(c, ["restic", "init"], env.clone(), true)?
@@ -253,19 +253,19 @@ fn test_s3cmd(c: ClientTest) needs { std.sys.Host } fails { Failure } {
     let host = parse_url(c.url).hostport
     let base: Vec<str> = ["s3cmd", "--access_key=${c.key.access}", "--secret_key=${c.key.secret}", "--host=$host", "--host-bucket=$host", "--no-ssl", "--no-progress", "--multipart-chunk-size-mb=5", "--max-retries=1"]
     let b = "s3://${c.bucket}"
-    let mut1 = base.clone(); mut1.push("mb".clone()); mut1.push(b.clone())
+    let mut1 = base.clone(); mut1.push("mb"); mut1.push(b.clone())
     run_prog(c, mut1, [], true)?
-    let mut2 = base.clone(); mut2.push("sync".clone()); mut2.push("$tree/".clone()); mut2.push("$b/t/".clone())
+    let mut2 = base.clone(); mut2.push("sync"); mut2.push("$tree/".clone()); mut2.push("$b/t/".clone())
     run_prog(c, mut2, [], true)?
     let _ = try { std.sys.Fs.make_dir_all("${c.home}/back")? } catch { e => fail Failure { why: "$e" } }
-    let mut3 = base.clone(); mut3.push("sync".clone()); mut3.push("$b/t/".clone()); mut3.push("${c.home}/back/".clone())
+    let mut3 = base.clone(); mut3.push("sync"); mut3.push("$b/t/".clone()); mut3.push("${c.home}/back/".clone())
     run_prog(c, mut3, [], true)?
     same_or_fail(tree.clone(), "${c.home}/back")?
-    let mut4 = base.clone(); mut4.push("info".clone()); mut4.push("$b/t/one".clone())
+    let mut4 = base.clone(); mut4.push("info"); mut4.push("$b/t/one".clone())
     run_prog(c, mut4, [], true)?
-    let mut5 = base.clone(); mut5.push("del".clone()); mut5.push("--recursive".clone()); mut5.push("--force".clone()); mut5.push(b.clone())
+    let mut5 = base.clone(); mut5.push("del"); mut5.push("--recursive"); mut5.push("--force"); mut5.push(b.clone())
     run_prog(c, mut5, [], true)?
-    let mut6 = base.clone(); mut6.push("rb".clone()); mut6.push(b)
+    let mut6 = base.clone(); mut6.push("rb"); mut6.push(b)
     let _ = run_prog(c, mut6, [], true)?;
 }
 
@@ -280,7 +280,7 @@ struct PartArg {
 
 fn upload_part_run(move a: PartArg) -> (u64, u32, str) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
     let api = api_of(a.url.clone(), a.key.clone())
-    let r = api.upload_part(a.bucket.clone(), "big".clone(), a.upload.clone(), a.number, a.data)
+    let r = api.upload_part(a.bucket.clone(), "big", a.upload.clone(), a.number, a.data)
     (a.number, r.status, etag(r))
 }
 
@@ -290,7 +290,7 @@ fn test_multipart_transfers(c: ClientTest) needs { std.sys.Host, std.sys.Threads
     need_ok(api.create_bucket(c.bucket.clone()))?
     let data = try { std.sys.Fs.read("$tree/big.bin")? } catch { e => fail Failure { why: "$e" } }
     let chunk: u64 = 5 * 1024 * 1024
-    let upload = api.create_multipart_upload(c.bucket.clone(), "big".clone())
+    let upload = api.create_multipart_upload(c.bucket.clone(), "big")
     need_ok(upload.clone())?
     let up_id = upload_id(upload)
     let count = (data.len() + chunk - 1) / chunk
@@ -331,17 +331,17 @@ fn test_multipart_transfers(c: ClientTest) needs { std.sys.Host, std.sys.Threads
     handles.drain_with { move t => { let _ = std.sys.Thread.join(move t) } }
     if bad > 0 { fail Failure { why: "$bad upload part(s) failed: $detail" } }
     results.sort_by { a, b => a.0.cmp(b.0) }
-    need_ok(api.complete_multipart_upload(c.bucket.clone(), "big".clone(), up_id, results))?
-    let full = api.get_object(c.bucket.clone(), "big".clone())
+    need_ok(api.complete_multipart_upload(c.bucket.clone(), "big", up_id, results))?
+    let full = api.get_object(c.bucket.clone(), "big")
     need_ok(full.clone())?
     must(full.body == data, "multipart download differs")?
     write_file("${c.home}/back", full.body.clone())?
     let written = try { std.sys.Fs.read("${c.home}/back")? } catch { e => fail Failure { why: "$e" } }
     must(written == data, "downloaded file differs")?
-    let mid = api.get_object(c.bucket.clone(), "big".clone(), range: "bytes=5242870-5242890")
+    let mid = api.get_object(c.bucket.clone(), "big", range: "bytes=5242870-5242890")
     need_ok(mid.clone())?
     must(mid.body == data[5242870..5242891].to_vec(), "range download")?
-    let tail_range = api.get_object(c.bucket.clone(), "big".clone(), range: "bytes=-7")
+    let tail_range = api.get_object(c.bucket.clone(), "big", range: "bytes=-7")
     need_ok(tail_range.clone())?
     let last = data.len() - 7
     must(tail_range.body == data[last..].to_vec(), "suffix range download")?
@@ -359,7 +359,7 @@ fn upload_batch_run(move a: PartBatch) -> Vec<(u64, u32, str)> needs { std.sys.C
     let out: Vec<(u64, u32, str)> = []
     let api = api_of(a.url.clone(), a.key.clone())
     for pair in a.assignments {
-        let r = api.upload_part(a.bucket.clone(), "big".clone(), a.upload.clone(), pair.0, pair.1)
+        let r = api.upload_part(a.bucket, "big", a.upload, pair.0, pair.1)
         out.push((pair.0, r.status, etag(r)))
     }
     out
@@ -368,15 +368,15 @@ fn upload_batch_run(move a: PartBatch) -> Vec<(u64, u32, str)> needs { std.sys.C
 fn test_early_answers_close_the_connection(c: ClientTest) needs { std.sys.Host } fails { Failure } {
     let api = api_of(c.url.clone(), c.key.clone())
     need_ok(api.create_bucket(c.bucket.clone()))?
-    let bad = Key { name: c.key.name.clone(), id: c.key.id.clone(), access: c.key.access.clone(), secret: "wrong".clone(), token: "" }
+    let bad = Key { name: c.key.name.clone(), id: c.key.id.clone(), access: c.key.access.clone(), secret: "wrong", token: "" }
     for name in ["empty", "refused"] {
-        let key = if name == "empty" { c.key.clone() } else { bad.clone() }
+        let key = if name == "empty" { c.key } else { bad }
         let cl = if name == "empty" { "0" } else { "5" }
-        let h = sign("PUT", c.url.clone(), "/${c.bucket}/$name", key, [("content-length", cl.clone())], "UNSIGNED-PAYLOAD", 0)
+        let h = sign("PUT", c.url, "/${c.bucket}/$name", key, [("content-length", "${cl}")], "UNSIGNED-PAYLOAD", 0)
         let head = "PUT /${c.bucket}/$name HTTP/1.1\r\nexpect: 100-continue\r\n"
         for x in h { head.push("${x.0}: ${x.1}\r\n") }
         head.push("\r\n")
-        let first = std.text.ascii_lower_str(std.text.from_utf8_lossy(first_chunk(c.url.clone(), std.bytes.of_str(head), 5)).clone())
+        let first = std.text.ascii_lower_str(std.text.from_utf8_lossy(first_chunk(c.url, std.bytes.of_str(head), 5)).clone())
         let ok = first.starts_with("http/1.1 100 ") || first.contains("\r\nconnection: close\r\n")
         if !ok { fail Failure { why: "$name early answer: ${first[..std.num.min(first.len(), 120)]}" } }
     }
@@ -397,7 +397,7 @@ fn writer_run(move a: WriterArg) needs { std.sys.Clock, std.sys.Net, std.sys.Pol
     let going = true
     while going {
         if (std.sync.Shared.with(a.stop) { s => s.load(.Acquire) }) { break }
-        let _ = api.put_object(a.bucket.clone(), "k".clone(), body.clone())
+        let _ = api.put_object(a.bucket, "k", body)
     }
     std.sync.Shared.release_atomic(move a.stop)
 }
@@ -414,7 +414,7 @@ fn reader_run(move a: ReaderArg) -> (u64, u64) needs { std.sys.Clock, std.sys.Ne
     let reads: u64 = 0
     let wrong: u64 = 0
     for _ in 0..100 {
-        let r = api.get_object(a.bucket.clone(), "k".clone())
+        let r = api.get_object(a.bucket, "k")
         reads += 1
         if r.status != 200 || r.body.len() != a.size {
             wrong += 1
@@ -432,7 +432,7 @@ fn test_readers_never_see_a_mix(c: ClientTest) needs { std.sys.Host, std.sys.Thr
     let api = api_of(c.url.clone(), c.key.clone())
     need_ok(api.create_bucket(c.bucket.clone()))?
     let size: u64 = 300_000
-    need_ok(api.put_object(c.bucket.clone(), "k".clone(), bytes_n('0', size)))?;
+    need_ok(api.put_object(c.bucket.clone(), "k", bytes_n('0', size)))?;
     let stop = std.sync.Shared.new_atomic<bool>(false)
     let spawn_bad = false
     let writers: Vec<std.sys.Thread<()>> = Vec.new_linear<std.sys.Thread<()>>()
@@ -528,7 +528,7 @@ fn test_one_winner(c: ClientTest) needs { std.sys.Host, std.sys.Threads } fails 
         handles.drain_with { move t => { let _ = std.sys.Thread.join(move t) } }
         if bad > 0 { fail Failure { why: "round $i had $bad unexpected statuses" } }
         if winners.len() != 1 { fail Failure { why: "round $i winners: ${winners.len()}" } }
-        let got = api.get_object(c.bucket.clone(), "k$i")
+        let got = api.get_object(c.bucket, "k$i")
         need_ok(got.clone())?
         if got.body != std.bytes.of_str("${winners[0]}") { fail Failure { why: "round $i body" } }
     }
@@ -570,7 +570,7 @@ pub fn run_clients(server: Server, out: str, only: str) -> SecuritySummary needs
     for t in selected.clone() {
         let home = "$out/clients/$t"
         let _ = try std.sys.Fs.remove_tree(home.clone())
-        let _ = try { std.sys.Fs.make_dir_all(home.clone())? } catch { _ => () }
+        let _ = try std.sys.Fs.make_dir_all(home)
         let suffix = random_hex(6) ?? "000000000000"
         let c = ClientTest { url: server.url.clone(), home: home.clone(), key: server.root.clone(), bucket: "cli-$suffix" }
         let r: Result<(), Failure> = try dispatch_client(t.clone(), c)

@@ -1,6 +1,8 @@
 namespace suite
 
-fn say(s: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out("$s\n") }
+fn say(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out("$s\n") ?? ()
+}
 
 fn cache_dir() -> str needs { std.sys.Env } {
     if std.sys.Env.var("S0_TEST_CACHE") is .Some(c) { return c.clone() }
@@ -10,13 +12,13 @@ fn cache_dir() -> str needs { std.sys.Env } {
 
 fn find_repo() -> str needs { std.sys.Fs, std.sys.Env } {
     if std.sys.Env.var("S0_REPO") is .Some(r) { return r.clone() }
-    let here = try { std.path.resolve(".")? } catch { _ => "." }
-    let there = try { std.sys.Fs.exists("$here/workspace.blood")? } catch { _ => false }
+    let here = try { std.path.resolve(".")? } catch { std.sys.IoError { .. } => "." }
+    let there = try { std.sys.Fs.exists("$here/workspace.blood")? } catch { std.sys.IoError { .. } => false }
     if there { return here }
     here
 }
 
-fn build_server(repo: str) -> str needs { std.sys.Env, std.sys.Process, std.sys.Fs } fails { Failure } {
+fn build_server(repo: str) -> str needs { std.sys.Env, std.sys.Process } fails { Failure } {
     let out = "$repo/.blood/s0"
     let home = std.sys.Env.var("HOME") ?? ""
     let path = std.sys.Env.var("PATH") ?? ""
@@ -25,10 +27,10 @@ fn build_server(repo: str) -> str needs { std.sys.Env, std.sys.Process, std.sys.
     std.sys.arg(mut cmd, "build")
     std.sys.arg(mut cmd, "server.main")
     std.sys.arg(mut cmd, "-o")
-    std.sys.arg(mut cmd, out.clone())
-    std.sys.in_dir(mut cmd, repo.clone())
+    std.sys.arg(mut cmd, out)
+    std.sys.in_dir(mut cmd, repo)
     cmd.env = .Some(env_with(env))
-    let done = try { std.sys.Process.run_status(cmd)? } catch { _ => fail Failure { why: "cannot run blood build" } }
+    let done = try { std.sys.Process.run_status(cmd)? } catch { std.sys.IoError { .. } => fail Failure { why: "cannot run blood build" } }
     match done.status {
         .Code { code } => if code != 0 { fail Failure { why: "blood build server.main failed" } },
         _ => fail Failure { why: "blood build server.main was interrupted" },
@@ -42,6 +44,27 @@ fn part_options(part: str) -> Vec<str> {
     else { [] }
 }
 
+fn usage() needs { std.sys.Stdio } {
+    say("suite - test a real bs3 server from the outside")
+    say("")
+    say("usage:")
+    say("  suite [PART ...] [-k TEXT] [--data] [--cluster] [--binary PATH] [--accept] [--out DIR]")
+    say("  suite planted-security")
+    say("  suite planted-attack [WORD]")
+    say("")
+    say("parts: s3 (the required Ceph tests), security, clients. With no part, all three run.")
+    say("  -k TEXT        only tests with TEXT in their name (for s3: in the name or the area)")
+    say("  --data         keep the server data on disk in the --out folder, instead of in memory")
+    say("  --cluster      use three servers that form a cluster, with the data in the --out folder")
+    say("  --binary PATH  test this server binary instead of building one")
+    say("  --accept       write the failures of the s3 part to tests/s3/known-failures.txt")
+    say("  --out DIR      folder for logs and data (default: $$S0_TEST_CACHE/last, or ~/.cache/s0-tests/last)")
+    say("  --help, -h     this text")
+    say("")
+    say("planted-security   break the server one way at a time in a copy; check that the security tests notice each")
+    say("planted-attack [WORD]  the same against the attack harness, only for bugs whose name contains WORD")
+}
+
 fn normal_main(a: Vec<str>) -> u8 needs { std.sys.Host, std.sys.Threads } {
     let parts: Vec<str> = []
     let only = ""
@@ -53,12 +76,15 @@ fn normal_main(a: Vec<str>) -> u8 needs { std.sys.Host, std.sys.Threads } {
     let i: u64 = 0
     while i < a.len() {
         let arg = a[i].clone()
-        if arg == "-k" {
+        if arg == "--help" || arg == "-h" {
+            usage()
+            return 0
+        } else if arg == "-k" {
             if i + 1 < a.len() { only = a[i + 1].clone(); i += 2; continue }
             say("suite: -k needs a value")
             return 2
         } else if arg.starts_with("-k") && arg.len() > 2 {
-            only = arg[2..].clone(); i += 1; continue
+            only = "${arg[2..]}"; i += 1; continue
         } else if arg == "--data" {
             data = true; i += 1; continue
         } else if arg == "--cluster" {
@@ -69,10 +95,14 @@ fn normal_main(a: Vec<str>) -> u8 needs { std.sys.Host, std.sys.Threads } {
             if i + 1 < a.len() { binary_opt = a[i + 1].clone(); i += 2; continue }
             say("suite: --binary needs a value")
             return 2
+        } else if arg.starts_with("--binary=") {
+            binary_opt = "${arg[9..]}"; i += 1; continue
         } else if arg == "--out" {
             if i + 1 < a.len() { out_opt = a[i + 1].clone(); i += 2; continue }
             say("suite: --out needs a value")
             return 2
+        } else if arg.starts_with("--out=") {
+            out_opt = "${arg[6..]}"; i += 1; continue
         } else if arg.starts_with("-") {
             say("suite: unknown option $arg")
             return 2
@@ -85,37 +115,31 @@ fn normal_main(a: Vec<str>) -> u8 needs { std.sys.Host, std.sys.Threads } {
             i += 1
         }
     }
-    let _ = (accept, out_opt.len())
-    if parts.is_empty() { parts.push("s3".clone()); parts.push("security".clone()); parts.push("clients".clone()) }
+    if parts.is_empty() { parts.push("s3"); parts.push("security"); parts.push("clients") }
     let cache = cache_dir()
-    let out = if out_opt.is_empty() { "$cache/last" } else { out_opt.clone() }
-    let out_exists = try { std.sys.Fs.exists(out.clone())? } catch { _ => false }
-    if out_exists {
-        let _ = try std.sys.Fs.remove_tree(out.clone())
-    }
-    try { std.sys.Fs.make_dir_all(out.clone())? } catch { e => { say("suite: cannot make $out: $e"); return 1 } }
+    let out = if out_opt.is_empty() { "$cache/last" } else { out_opt }
+    let out_exists = try { std.sys.Fs.exists(out)? } catch { std.sys.IoError { .. } => false }
+    if out_exists { rm_tree(out) }
+    try { std.sys.Fs.make_dir_all(out)? } catch { e => { say("suite: cannot make $out: $e"); return 1 } }
     let repo = find_repo()
     let binary = if binary_opt.is_empty() {
-        if parts.contains("s3") || parts.contains("clients") || parts.contains("security") {
-            match try build_server(repo.clone()) { .Ok(b) => b, .Err(Failure { why }) => { say("suite: $why"); return 1 } }
-        } else { "".clone() }
-    } else { binary_opt.clone() }
-    let servers = match try Servers.new(binary, out.clone(), data, cluster) { .Ok(s) => s, .Err(Failure { why }) => { say("suite: $why"); return 1 } }
+        match try build_server(repo) { .Ok(b) => b, .Err(Failure { why }) => { say("suite: $why"); return 1 } }
+    } else { binary_opt }
+    let servers = match try Servers.new(binary, out, data, cluster) { .Ok(s) => s, .Err(Failure { why }) => { say("suite: $why"); return 1 } }
     let fine = true
     for part in parts.clone() {
         let started = std.sys.Clock.now()
-        let opts = part_options(part.clone())
+        let opts = part_options(part)
         opts.push("--keys")
         opts.push(servers.keys.clone())
-        let server = match try Servers.start(servers, part.clone(), opts) { .Ok(s) => s, .Err(Failure { why }) => { say("  FAILED: $why"); fine = false; continue } }
+        let server = match try Servers.start(servers, part, opts) { .Ok(s) => s, .Err(Failure { why }) => { say("  FAILED: $why"); fine = false; continue } }
         if part == "security" {
-            let summary = run_security(server, out.clone(), only.clone())
+            let summary = run_security(server, out, only)
             if summary.failed > 0 { fine = false }
         } else if part == "clients" {
-            let summary = run_clients(server, out.clone(), only.clone())
+            let summary = run_clients(server, out, only)
             if summary.failed > 0 { fine = false }
-        } else {
-            say("suite: $part is not wired yet")
+        } else if !run_s3(server, servers, out, only, accept, repo, cache) {
             fine = false
         }
         let trouble = stop_server(move server)
@@ -128,10 +152,24 @@ fn normal_main(a: Vec<str>) -> u8 needs { std.sys.Host, std.sys.Threads } {
 
 pub fn main() -> u8 needs { std.sys.Host, std.sys.Threads } {
     let a = std.os.args()
-    if a.is_empty() { say("suite [s3|security|clients] [-k TEXT] [--data] [--cluster] [--binary PATH] [--accept] [--out DIR]"); return 2 }
-    if a[0] == "planted-security" || a[0] == "planted-attack" {
-        say("suite: ${a[0]} is not wired yet")
-        return 2
+    if !a.is_empty() && (a[0] == "--help" || a[0] == "-h" || a[0] == "help") {
+        usage()
+        return 0
+    }
+    if !a.is_empty() && a[0] == "planted-security" {
+        if a.len() > 1 {
+            say("suite: planted-security takes no arguments")
+            return 2
+        }
+        return run_planted_security()
+    }
+    if !a.is_empty() && a[0] == "planted-attack" {
+        if a.len() > 2 {
+            say("suite: planted-attack takes at most one WORD")
+            return 2
+        }
+        if a.len() > 1 { return run_planted_attack(a[1]) }
+        return run_planted_attack("")
     }
     normal_main(a)
 }

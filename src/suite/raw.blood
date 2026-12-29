@@ -309,11 +309,11 @@ fn close_conn(move c: Conn) needs { std.sys.Net, std.sys.Poll } {
 
 fn dial_conn(url: str, timeout_s: u64) -> Option<Conn> needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
     let p = parse_url(url)
-    let addr = try { std.sys.SocketAddr.parse_ip(p.host, p.port)? } catch { _ => return .None }
-    let fd = try { std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: timeout_s.to_i64(), nsec: 0 }))? } catch { _ => return .None }
-    let poll = try { std.sys.Poll.open()? } catch { _ => { std.sys.Net.close_quiet(move fd); return .None } }
+    let addr = try { std.sys.SocketAddr.parse_ip(p.host, p.port)? } catch { std.Malformed { .. } => return .None }
+    let fd = try { std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: timeout_s.to_i64(), nsec: 0 }))? } catch { std.sys.IoError { .. } => return .None }
+    let poll = try { std.sys.Poll.open()? } catch { std.sys.IoError { .. } => { std.sys.Net.close_quiet(move fd); return .None } }
     let raw = std.os.into_raw(move fd)
-    let _ = try { std.sys.Poll.register(mut poll, raw, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))? } catch { _ => { let _ = try { std.sys.Poll.close(mut poll)? } catch { _ => {} }; std.sys.Net.close_quiet(std.os.from_raw(raw)); return .None } }
+    let _ = try { std.sys.Poll.register(mut poll, raw, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))? } catch { std.sys.IoError { .. } => { let _ = try std.sys.Poll.close(mut poll); std.sys.Net.close_quiet(std.os.from_raw(raw)); return .None } }
     .Some(Conn { fd: raw, poll, buf: std.bytes.Bytes.new(), timeout_ns: timeout_s * 1_000_000_000, closed: false })
 }
 
@@ -335,7 +335,7 @@ fn send_all_conn(c: Conn, data: [u8]) -> bool needs { std.sys.Clock, std.sys.Net
 fn pump(mut c: Conn) -> Option<u64> needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
     if c.closed { return .Some(0) }
     let events: Vec<std.sys.PollEvent> = []
-    let waited = try { std.sys.Poll.wait(mut c.poll, mut events, .Some(c.timeout_ns))? } catch { _ => return .None }
+    let waited = try { std.sys.Poll.wait(mut c.poll, mut events, .Some(c.timeout_ns))? } catch { std.sys.IoError { .. } => return .None }
     if waited == 0 { return .None }
     let f = std.os.from_raw(c.fd)
     let n = try { std.sys.Net.recv_upto(f, mut c.buf, 65536)? } catch {
@@ -568,7 +568,7 @@ pub fn bytes_n(c: u8, n: u64) -> Vec<u8> {
 
 pub fn bytes_repeat(part: str, n: u64) -> Vec<u8> {
     let out = std.bytes.Bytes.with_capacity(part.len() * n)
-    for _ in 0..n { out.push_str(part.clone()) }
+    for _ in 0..n { out.push_str(part) }
     out.into_vec()
 }
 

@@ -126,7 +126,7 @@ fn shutdown_write_raw(raw: i32) needs { std.sys.Net } {
 fn proxy_run(move a: ProxyArg) needs { std.sys.Net, std.sys.Poll } {
     let ProxyArg { listener, stop, backends } = move a
     let poll = try { std.sys.Poll.open()? } catch {
-        _ => { std.sync.Shared.release_atomic(move stop); std.sys.Net.close_quiet(std.os.from_raw(listener)); return }
+        std.sys.IoError { .. } => { std.sync.Shared.release_atomic(move stop); std.sys.Net.close_quiet(std.os.from_raw(listener)); return }
     }
     let lf0 = std.os.from_raw(listener)
     let _ = try std.sys.Net.set_nonblocking(lf0, true)
@@ -149,7 +149,7 @@ fn proxy_run(move a: ProxyArg) needs { std.sys.Net, std.sys.Poll } {
                     let port = backends[turn % backends.len()]
                     turn += 1
                     let addr = std.sys.SocketAddr.localhost(port)
-                    let connected = try { std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 5, nsec: 0 }))? } catch { _ => { std.sys.Net.close_quiet(std.os.from_raw(client_raw)); continue } }
+                    let connected = try { std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 5, nsec: 0 }))? } catch { std.sys.IoError { .. } => { std.sys.Net.close_quiet(std.os.from_raw(client_raw)); continue } }
                     let back_raw = std.os.into_raw(move connected)
                     let bf = std.os.from_raw(back_raw)
                     let _ = try std.sys.Net.set_nonblocking(bf, true)
@@ -172,7 +172,7 @@ fn proxy_run(move a: ProxyArg) needs { std.sys.Net, std.sys.Poll } {
                 if !r.client_eof && (e.readable || e.hangup || e.error) {
                     let tmp = std.bytes.Bytes.new()
                     let rf = std.os.from_raw(r.client)
-                    let n = try { std.sys.Net.recv_upto(rf, mut tmp, 65536)? } catch { _ => 0 }
+                    let n = try { std.sys.Net.recv_upto(rf, mut tmp, 65536)? } catch { std.sys.IoError { .. } => 0 }
                     let _ = std.os.into_raw(move rf)
                     if n == 0 { r.client_eof = true } else { r.to_backend.push_bytes(tmp.view_of()) }
                 }
@@ -191,7 +191,7 @@ fn proxy_run(move a: ProxyArg) needs { std.sys.Net, std.sys.Poll } {
                 if !r.backend_eof && (e.readable || e.hangup || e.error) {
                     let tmp = std.bytes.Bytes.new()
                     let rf = std.os.from_raw(r.backend)
-                    let n = try { std.sys.Net.recv_upto(rf, mut tmp, 65536)? } catch { _ => 0 }
+                    let n = try { std.sys.Net.recv_upto(rf, mut tmp, 65536)? } catch { std.sys.IoError { .. } => 0 }
                     let _ = std.os.into_raw(move rf)
                     if n == 0 { r.backend_eof = true } else { r.to_client.push_bytes(tmp.view_of()) }
                 }
@@ -240,8 +240,8 @@ pub struct Proxy {
 }
 
 fn start_proxy(move backends: Vec<u16>) -> Option<(Proxy, u16)> needs { std.sys.Net, std.sys.Poll, std.sys.Threads } {
-    let bind = try { std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1024 })? } catch { _ => return .None }
-    let port = try { std.sys.Net.local_port(bind)? } catch { _ => { std.sys.Net.close_quiet(move bind); return .None } }
+    let bind = try { std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1024 })? } catch { std.sys.IoError { .. } => return .None }
+    let port = try { std.sys.Net.local_port(bind)? } catch { std.sys.IoError { .. } => { std.sys.Net.close_quiet(move bind); return .None } }
     let raw = std.os.into_raw(move bind)
     let bf = std.os.from_raw(raw)
     let _ = try std.sys.Net.set_nonblocking(bf, true)
@@ -338,7 +338,7 @@ fn start_cluster(binary: str, log: str, folder: str, options: Vec<str>) -> Serve
         let opts: Vec<str> = ["--data", data, "--internal", "127.0.0.1:${inside[i]}", "--name", "m$i", "--bootstrap", names.clone()]
         for o in options { opts.push(o.clone()) }
         let env: Vec<(str, str)> = [("MINIO_ROOT_USER", root.access.clone()), ("MINIO_ROOT_PASSWORD", root.secret.clone()), ("S0_BOOTSTRAP_SECRET", shared.clone())]
-        let .Some(child) = spawn_server(binary, outside[i], opts, env, log.clone()) else { drain_procs(move procs); fail Failure { why: "could not start cluster member $i, see $log" } }
+        let .Some(child) = spawn_server(binary, outside[i], opts, env, log) else { drain_procs(move procs); fail Failure { why: "could not start cluster member $i, see $log" } }
         procs.push_linear(move child)
     }
     for i in 0..3u64 {
@@ -369,9 +369,9 @@ pub fn stop_server(move s: Server) -> str needs { std.sys.Host } {
     let slow = false
     while procs.len_linear() > 0 {
         let .Ok(c) = try procs.pop_linear() else { break }
-        let exited: Option<std.sys.Exit> = try { c.try_wait()? } catch { _ => .None }
+        let exited: Option<std.sys.Exit> = try { c.try_wait()? } catch { std.sys.IoError { .. } => .None }
         if exited is .Some(exit) {
-            if early is .None { early = .Some(exit.clone()) }
+            if early is .None { early = .Some(exit) }
             let _ = try c.wait()
         } else {
             let _ = try std.sys.Process.kill(c.pid().to_u64(), std.os.SIGTERM)
@@ -381,22 +381,25 @@ pub fn stop_server(move s: Server) -> str needs { std.sys.Host } {
     while live.len_linear() > 0 {
         let .Ok(c) = try live.pop_linear() else { break }
         let pid = c.pid().to_u64()
-        let stopped: Option<std.sys.Exit> = try { c.wait_within(15_000_000_000)? } catch { _ => .None }
+        let stopped: Option<std.sys.Exit> = try { c.wait_within(15_000_000_000)? } catch { std.sys.IoError { .. } => .None }
         if stopped is .None {
             let _ = try std.sys.Process.kill(pid, std.sys.SIGKILL)
             slow = true
         }
-        let exit = try { c.wait()? } catch { _ => std.sys.Exit.Unknown }
+        let exit = try { c.wait()? } catch { std.sys.IoError { .. } => std.sys.Exit.Unknown }
         match exit {
-            .Code { code } => { if code != 0 && bad is .None { bad = .Some(exit.clone()) } },
-            _ => { if bad is .None { bad = .Some(exit.clone()) } },
+            .Code { code } => { if code != 0 && bad is .None { bad = .Some(exit) } },
+            _ => { if bad is .None { bad = .Some(exit) } },
         }
     }
     drain_procs(move procs)
     drain_procs(move live)
     if early is .Some(x) { return "the server ended during the tests, with status ${child_exit_text(x)}" }
     if slow { return "the server did not stop within 15 s of SIGTERM" }
-    let text = try { std.sys.Fs.read_text(s.log)? } catch { _ => "" }
+    let text = try { std.sys.Fs.read_text(s.log)? } catch {
+        std.sys.IoError { .. } => return "the server log cannot be read",
+        std.Malformed { .. } => return "the server log cannot be read",
+    }
     if text.contains(s.root.secret) { return "the root secret is in the log" }
     if panic_word(text) { return "the log reports a panic or a trap" }
     if bad is .Some(x) { return "the server stopped with status ${child_exit_text(x)}" }
@@ -421,7 +424,7 @@ pub fn Servers.new(binary: str, out: str, on_disk: bool, cluster: bool) -> Serve
     let text = "${std.text.join(parts, "\n")}\n"
     try { std.sys.write_text(keys.clone(), text)? } catch { e => fail Failure { why: "write keys: $e" } }
     let fd = try { std.sys.Fs.open(keys.clone(), .ReadWrite)? } catch { e => fail Failure { why: "open keys: $e" } }
-    let _ = try { std.sys.set_file_mode(fd, 0o600)? } catch { _ => () }
+    let _ = try std.sys.set_file_mode(fd, 0o600)
     std.sys.Fs.close_quiet(move fd)
     Servers { binary: binary.clone(), out: out.clone(), on_disk, cluster, keys }
 }

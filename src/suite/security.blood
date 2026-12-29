@@ -51,7 +51,7 @@ fn World.read(w: World, bucket: str, key: str) -> Vec<u8> needs { std.sys.Host }
 
 fn sneaky(theirs: str) -> Vec<str> {
     let out: Vec<str> = []
-    for s in SNEAKY { out.push(s.replace("{b}", theirs.clone())) }
+    for s in SNEAKY { out.push(s.replace("{b}", theirs)) }
     out
 }
 
@@ -91,7 +91,7 @@ fn test_delete_body_traversal(w: World) needs { std.sys.Host } fails { Failure }
     let theirs = w.bucket(["victim"])?
     let u = w.client(w.user([rule("Allow", ["s3:*"], [arn(mine), arn(mine, "*")])])?)
     let dels: Vec<(str, str)> = []
-    for s in sneaky(theirs.clone()) { dels.push((s.clone(), "".clone())) }
+    for s in sneaky(theirs.clone()) { dels.push((s.clone(), "")) }
     let _ = u.delete_objects(mine, dels, false)
     let body = w.read(theirs.clone(), "victim")?
     if body != std.bytes.of_str("SECRET victim") { fail Failure { why: "victim changed" } }
@@ -110,7 +110,7 @@ fn test_url_traversal(w: World) needs { std.sys.Host } fails { Failure } {
     all.push("%2e%2e%2f${theirs}%2fvictim")
     for s in all {
         let target = "/$mine/${s.replace("\\", "%5C")}"
-        let got = signed("GET", w.url, target.clone(), key.clone(), [], [], [])
+        let got = signed("GET", w.url, target, key, [], [], [])
         if !(got.status == 400 || got.status == 403 || got.status == 404) || has_secret(got.body) {
             fail Failure { why: "$target: ${Answer.show(got)}" }
         }
@@ -152,8 +152,8 @@ fn test_a_wrong_secret_opens_nothing(w: World) needs { std.sys.Host } fails { Fa
     if refused1.status != 403 { fail Failure { why: "wrong secret: ${Answer.show(refused1)}" } }
     let hello = std.bytes.of_str("hello")
     for payload in ["UNSIGNED-PAYLOAD", sha256_hex(hello), "STREAMING-AWS4-HMAC-SHA256-PAYLOAD"] {
-        let hh = sign("PUT", w.url, "/$b/t", bad.clone(), [], payload, 0)
-        let st = send("PUT", w.url, "/$b/t", hh, hello.clone()).status
+        let hh = sign("PUT", w.url, "/$b/t", bad, [], payload, 0)
+        let st = send("PUT", w.url, "/$b/t", hh, hello).status
         if !(st == 400 || st == 403 || st == 411) { fail Failure { why: "wrong secret payload status $st" } }
     }
     let noauth: Vec<(str, str)> = [("x-amz-content-sha256", mode)]
@@ -199,9 +199,9 @@ fn test_changed_chunk_is_refused(w: World) needs { std.sys.Host } fails { Failur
     unsigned.push_str("0\r\n\r\n")
     attacks.push(("no signatures", unsigned.into_vec()))
     for (name, body) in attacks {
-        let got = send("PUT", w.url, "/$b/k", h.clone(), body)
+        let got = send("PUT", w.url, "/$b/k", h, body)
         if !(got.status == 0 || got.status == 400 || got.status == 403) { fail Failure { why: "$name: ${Answer.show(got)}" } }
-        expect_refused(w.s3().get_object(b.clone(), "k"), ["NoSuchKey"])?
+        expect_refused(w.s3().get_object(b, "k"), ["NoSuchKey"])?
     }
     let ok = send("PUT", w.url, "/$b/k", h, good)
     if ok.status != 200 { fail Failure { why: "good chunked put: ${Answer.show(ok)}" } }
@@ -228,7 +228,7 @@ fn test_unsigned_header_is_never_obeyed(w: World) needs { std.sys.Host } fails {
         let target = presign("PUT", w.url, "/$b/k", w.root, 60, 0, [])
         let got2 = send("PUT", w.url, target, extra.clone(), [])
         if !(got2.status >= 400 && got2.status < 600 && got2.status != 500) { fail Failure { why: "presigned extra ${Answer.show(got2)}" } }
-        expect_refused(w.s3().get_object(b.clone(), "k"), ["NoSuchKey"])?
+        expect_refused(w.s3().get_object(b, "k"), ["NoSuchKey"])?
     }
     let ok = send("PUT", w.url, presign("PUT", w.url, "/$b/k", w.root, 60, 0, []), [], [])
     if ok.status != 200 { fail Failure { why: "control presign put: ${Answer.show(ok)}" } }
@@ -247,7 +247,7 @@ fn test_signature_covers_everything(w: World) needs { std.sys.Host } fails { Fai
         ("GET", "/$b/one", [("x-amz-date", stamp_of(now_secs(5)))]),
     ]
     for (method, target, change) in changes {
-        let got = send(method, w.url, target, merge_headers(h.clone(), change), [])
+        let got = send(method, w.url, target, merge_headers(h, change), [])
         if !(got.status == 400 || got.status == 403) || has_secret(got.body) {
             fail Failure { why: "$method $target: ${Answer.show(got)}" }
         }
@@ -335,8 +335,8 @@ fn test_nobody_gets_nothing(w: World) needs { std.sys.Host } fails { Failure } {
     calls.push(("POST", "/s0/admin/v1/config.set"))
     let extras: Vec<Vec<(str, str)>> = [[], [("if-modified-since", "Wed, 01 Jan 2020 00:00:00 GMT")], [("if-none-match", "*")]]
     for (method, target) in calls {
-        for extra in extras.clone() {
-            let got = send(method, w.url, target.clone(), extra.clone(), [])
+        for extra in extras {
+            let got = send(method, w.url, target, extra, [])
             if !(got.status == 400 || got.status == 403) { fail Failure { why: "$method $target: ${Answer.show(got)}" } }
             for h in ["etag", "last-modified", "x-amz-version-id"] {
                 if got.has_header(h) { fail Failure { why: "$method $target leaked $h" } }
@@ -398,7 +398,7 @@ fn test_object_rights_change_no_settings(w: World) needs { std.sys.Host } fails 
     for sub in ["versioning", "lifecycle", "cors", "policy", "tagging", "notification", "replication", "encryption", "object-lock", "publicAccessBlock", "ownershipControls"] {
         for method in ["GET", "PUT", "DELETE"] {
             let body = if method == "PUT" { std.bytes.of_str("<x/>") } else { [] }
-            let got = signed(method, w.url, "/$b?$sub", key.clone(), [], body, [])
+            let got = signed(method, w.url, "/$b?$sub", key, [], body, [])
             if !(got.status == 403 || got.status == 405 || got.status == 501) {
                 fail Failure { why: "$method $sub: ${Answer.show(got)}" }
             }
@@ -427,10 +427,10 @@ fn test_client_address_cannot_be_claimed(w: World) needs { std.sys.Host } fails 
     if h.status != 200 { fail Failure { why: "local ip: ${Answer.show(h)}" } }
     for name in ["x-forwarded-for", "x-real-ip", "forwarded", "x-client-ip", "true-client-ip", "cf-connecting-ip"] {
         let value = if name == "forwarded" { "for=203.0.113.9" } else { "203.0.113.9" }
-        let extra: Vec<(str, str)> = [(name.clone(), value)]
-        let a = signed("GET", w.url, "/$b/k", elsewhere.clone(), [], [], extra.clone())
+        let extra: Vec<(str, str)> = [("${name}", value)]
+        let a = signed("GET", w.url, "/$b/k", elsewhere, [], [], extra)
         if a.status != 403 { fail Failure { why: "$name forged: ${Answer.show(a)}" } }
-        let b_ok = signed("GET", w.url, "/$b/k", here.clone(), [], [], extra.clone())
+        let b_ok = signed("GET", w.url, "/$b/k", here, [], [], extra)
         if b_ok.status != 200 { fail Failure { why: "$name honest: ${Answer.show(b_ok)}" } }
     }
 }
@@ -440,7 +440,7 @@ fn test_tls_cannot_be_claimed(w: World) needs { std.sys.Host } fails { Failure }
     let key = w.user([rule("Allow", ["s3:GetObject"], [arn(b.clone(), "*")], cond("Bool", "aws:SecureTransport", "true"))])?
     let extras: Vec<Vec<(str, str)>> = [[], [("x-forwarded-proto", "https")], [("forwarded", "proto=https")]]
     for extra in extras {
-        let got = signed("GET", w.url, "/$b/k", key.clone(), [], [], extra)
+        let got = signed("GET", w.url, "/$b/k", key, [], [], extra)
         if got.status != 403 { fail Failure { why: "claimed tls: ${Answer.show(got)}" } }
     }
 }
@@ -451,9 +451,9 @@ fn test_identity_cannot_be_claimed(w: World) needs { std.sys.Host } fails { Fail
     let not_mallory = w.user([rule("Allow", ["s3:GetObject"], [arn(b.clone(), "*")], cond("StringNotEquals", "aws:PrincipalType", "User"))])?
     let pairs: Vec<(Key, str)> = [(root_only.clone(), "root"), (not_mallory.clone(), "Anonymous")]
     for name in ["aws:username", "username", "userid", "aws-username", "x-amz-username", "principaltype", "aws:principaltype"] {
-        for (key, value) in pairs.clone() {
-            let extra: Vec<(str, str)> = if name.contains(":") { [] } else { [(name.clone(), value.clone())] }
-            let st = signed("GET", w.url, "/$b/k", key.clone(), [], [], extra).status
+        for (key, value) in pairs {
+            let extra: Vec<(str, str)> = if name.contains(":") { [] } else { [("${name}", "${value}")] }
+            let st = signed("GET", w.url, "/$b/k", key, [], [], extra).status
             if !(st == 403 || st == 501) { fail Failure { why: "$name header: $st" } }
             let st2 = signed("GET", w.url, "/$b/k?$name=$value", key.clone(), [], [], []).status
             if !(st2 == 400 || st2 == 403 || st2 == 501) { fail Failure { why: "$name query: $st2" } }
@@ -471,7 +471,6 @@ fn test_keys_never_give_more_than_their_maker_has(w: World) needs { std.sys.Host
     let b = w.bucket(["k"])?
     let everything = policy_of([rule("Allow", ["*"], ["*"])])
     let plain = w.user([rule("Allow", ["s3:GetObject"], [arn(b.clone(), "*")])])?
-    let plain_api = w.client(plain.clone())
     let iam = api_of(w.url, plain.clone())
     expect_refused(iam.iam("CreateAccessKey", [("UserName", "root")]), [])?
     expect_refused(iam.iam("CreateUser", [("UserName", "mallory")]), [])?
@@ -486,7 +485,7 @@ fn test_keys_never_give_more_than_their_maker_has(w: World) needs { std.sys.Host
     let sts = api_of(w.url, plain.clone())
     let got = sts.iam("AssumeRole", [("RoleArn", "arn:aws:iam::000000000000:role/any"), ("RoleSessionName", "session"), ("Policy", everything.clone())])
     need_ok(got)?
-    let sess_key = Key { name: "session".clone(), id: "session".clone(), access: access_key_id(got), secret: secret_access_key(got), token: session_token(got) }
+    let sess_key = Key { name: "session", id: "session", access: access_key_id(got), secret: secret_access_key(got), token: session_token(got) }
     let s = api_of(w.url, sess_key.clone())
     let read = s.get_object(b.clone(), "k")
     need_ok(read)?
@@ -499,11 +498,11 @@ fn test_keys_never_give_more_than_their_maker_has(w: World) needs { std.sys.Host
     let acc2 = access_key_id(got2)
     let sec2 = secret_access_key(got2)
     let tok2 = session_token(got2)
-    let key2 = Key { name: "session".clone(), id: "session".clone(), access: acc2.clone(), secret: sec2.clone(), token: tok2.clone() }
-    let h = sign("GET", w.url, "/$b/k", key2.clone(), [("x-amz-security-token", tok2.clone())], EMPTY_SHA, 0)
+    let key2 = Key { name: "session", id: "session", access: acc2.clone(), secret: sec2.clone(), token: tok2.clone() }
+    let h = sign("GET", w.url, "/$b/k", key2, [("x-amz-security-token", tok2.clone())], EMPTY_SHA, 0)
     let refused1 = send("GET", w.url, "/$b/k", h, [])
     if refused1.status != 403 { fail Failure { why: "session policy ignored: ${Answer.show(refused1)}" } }
-    let no_tok = Key { name: "session".clone(), id: "session".clone(), access: acc2, secret: sec2, token: "" }
+    let no_tok = Key { name: "session", id: "session", access: acc2, secret: sec2, token: "" }
     let h2 = sign("GET", w.url, "/$b/k", no_tok, [], EMPTY_SHA, 0)
     let refused2 = send("GET", w.url, "/$b/k", h2, [])
     if !(refused2.status == 400 || refused2.status == 403) { fail Failure { why: "temporary key without token: ${Answer.show(refused2)}" } }
@@ -512,7 +511,7 @@ fn test_keys_never_give_more_than_their_maker_has(w: World) needs { std.sys.Host
 fn test_admin_commands_need_their_own_right(w: World) needs { std.sys.Host } fails { Failure } {
     let key = w.user([rule("Allow", ["s3:*"], ["*"])])?
     for name in ["status", "config.get", "config.set", "disk.wipe", "machine.remove", "token.create", "nonsense"] {
-        let got = signed("POST", w.url, "/s0/admin/v1/$name", key.clone(), [], std.bytes.of_str("{}"), [])
+        let got = signed("POST", w.url, "/s0/admin/v1/$name", key, [], std.bytes.of_str("{}"), [])
         if got.status != 403 { fail Failure { why: "$name: ${Answer.show(got)}" } }
     }
     for target in ["/s0/metrics", "/metrics", "/debug/pprof", "/minio/v2/metrics/cluster", "/minio/admin/v3/info"] {
@@ -528,7 +527,7 @@ fn test_removed_user_and_key_stop_working(w: World) needs { std.sys.Host } fails
     if ok.status != 200 { fail Failure { why: "before revoke: ${Answer.show(ok)}" } }
     need_ok(update_access_key(w.url, w.root, u.name.clone(), u.access.clone(), "Inactive"))?
     for _ in 0..16 {
-        let got = signed("GET", w.url, "/$b/k", u.clone(), [], [], [])
+        let got = signed("GET", w.url, "/$b/k", u, [], [], [])
         if got.status != 403 { fail Failure { why: "revoked key still works: ${Answer.show(got)}" } }
     }
 }
@@ -610,7 +609,7 @@ fn test_compliance_lock_binds_root(w: World) needs { std.sys.Host } fails { Fail
     expect_refused(s3.delete_object(b.clone(), "k", version_id: vid.clone(), bypass: true), [])?
     let rets: Vec<(str, str)> = [("COMPLIANCE", tomorrow(1)), ("GOVERNANCE", tomorrow(3))]
     for (mode, until) in rets {
-        expect_refused(s3.put_object_retention(b.clone(), "k", vid.clone(), mode.clone(), until.clone(), true), [])?
+        expect_refused(s3.put_object_retention(b, "k", vid, mode, until, true), [])?
     }
     let gone = s3.delete_objects(b.clone(), [("k", vid.clone())], true)
     let codes = delete_error_codes(gone)
@@ -672,14 +671,14 @@ fn test_encryption_is_never_skipped_in_silence(w: World) needs { std.sys.Host } 
     let names = ["s3", "kms", "customer"]
     for name in names {
         let got = if name == "s3" {
-            s3.put_object(b.clone(), name.clone(), std.bytes.of_str("x"), server_side_encryption: "AES256")
+            s3.put_object(b, name, std.bytes.of_str("x"), server_side_encryption: "AES256")
         } else if name == "kms" {
-            s3.put_object(b.clone(), name.clone(), std.bytes.of_str("x"), server_side_encryption: "aws:kms")
+            s3.put_object(b, name, std.bytes.of_str("x"), server_side_encryption: "aws:kms")
         } else {
-            s3.put_object(b.clone(), name.clone(), std.bytes.of_str("x"), sse_customer_algorithm: "AES256", sse_customer_key: bytes_n('k', 32))
+            s3.put_object(b, name, std.bytes.of_str("x"), sse_customer_algorithm: "AES256", sse_customer_key: bytes_n('k', 32))
         }
         if got.status >= 300 {
-            expect_refused(s3.get_object(b.clone(), name.clone()), ["NoSuchKey"])?
+            expect_refused(s3.get_object(b, name), ["NoSuchKey"])?
         } else {
             let told = got.has_header("x-amz-server-side-encryption") || got.has_header("x-amz-server-side-encryption-customer-algorithm")
             if !told { fail Failure { why: "stored without encryption, and nobody was told" } }
@@ -716,9 +715,9 @@ fn test_wrong_checksum_stores_nothing(w: World) needs { std.sys.Host } fails { F
         let header = "x-amz-checksum-$name"
         let decoded = std.enc.base64_decode_vec(value, .Standard) ?? []
         let other = base64(bytes_n(0, decoded.len()))
-        let bad = signed("PUT", w.url, "/$b/bad-$name", w.root, [(header.clone(), other)], hello.clone(), [])
+        let bad = signed("PUT", w.url, "/$b/bad-$name", w.root, [("${header}", other)], hello, [])
         if bad.status != 400 { fail Failure { why: "bad $name: ${Answer.show(bad)}" } }
-        let ok = signed("PUT", w.url, "/$b/$name", w.root, [(header.clone(), value.clone())], hello.clone(), [])
+        let ok = signed("PUT", w.url, "/$b/$name", w.root, [("${header}", "${value}")], hello, [])
         if ok.status != 200 { fail Failure { why: "good $name: ${Answer.show(ok)}" } }
     }
     let bad_md5 = signed("PUT", w.url, "/$b/bad-md5", w.root, [("content-md5", base64(bytes_n(0, 16)))], hello, [])
@@ -843,9 +842,9 @@ fn test_hostile_documents(w: World) needs { std.sys.Host } fails { Failure } {
     ]
     let targets: Vec<(str, str)> = [("/$b?delete", "POST"), ("/$b?lifecycle", "PUT"), ("/$b?cors", "PUT"), ("/$b?tagging", "PUT"), ("/$b/k?tagging", "PUT"), ("/$b/k?retention", "PUT")]
     for body in bodies {
-        for (target, method) in targets.clone() {
+        for (target, method) in targets {
             let md5 = md5_b64(body)
-            let got = signed(method, w.url, target.clone(), w.root, [("content-md5", md5)], body.clone(), [])
+            let got = signed(method, w.url, target, w.root, [("content-md5", md5)], body, [])
             if !(got.status >= 400 && got.status < 500) { fail Failure { why: "$target: ${Answer.show(got)}" } }
             if Answer.text(got).contains("root:") { fail Failure { why: "passwd leaked" } }
         }
@@ -874,7 +873,7 @@ fn test_huge_claims_reserve_nothing(w: World) needs { std.sys.Host } fails { Fai
     for _ in 0..50 {
         let h = sign("PUT", w.url, "/$b/k", w.root, [], "UNSIGNED-PAYLOAD", 0)
         let head = build_head("PUT", "/$b/k", h, "5368709120")
-        let connected = try { std.sys.Net.connect(std.sys.SocketAddr.localhost(p.port), .Some(std.os.Timespec { sec: 5, nsec: 0 }))? } catch { _ => continue }
+        let connected = try { std.sys.Net.connect(std.sys.SocketAddr.localhost(p.port), .Some(std.os.Timespec { sec: 5, nsec: 0 }))? } catch { std.sys.IoError { .. } => continue }
         let raw_fd = std.os.into_raw(move connected)
         let cf = std.os.from_raw(raw_fd)
         let _ = try std.sys.Net.send(cf, head)
@@ -898,7 +897,7 @@ fn test_idle_strangers_do_not_shut_others_out(w: World) needs { std.sys.Host } f
     let p = parse_url(w.url)
     let socks: Vec<i32> = []
     for _ in 0..800 {
-        let connected = try { std.sys.Net.connect(std.sys.SocketAddr.localhost(p.port), .Some(std.os.Timespec { sec: 5, nsec: 0 }))? } catch { _ => continue }
+        let connected = try { std.sys.Net.connect(std.sys.SocketAddr.localhost(p.port), .Some(std.os.Timespec { sec: 5, nsec: 0 }))? } catch { std.sys.IoError { .. } => continue }
         socks.push(std.os.into_raw(move connected))
     }
     for i in 0..socks.len() {
@@ -922,7 +921,10 @@ fn test_no_secret_in_the_log(w: World) needs { std.sys.Host } fails { Failure } 
     let bad = Key { name: u.name.clone(), id: u.id.clone(), access: u.access.clone(), secret: "x", token: "" }
     let target = presign("GET", w.url, "/$b/k", bad, 60, 0, [])
     let _ = send("GET", w.url, target, [], [])
-    let text = try { std.sys.Fs.read_text(w.log.clone())? } catch { _ => "" }
+    let text = try { std.sys.Fs.read_text(w.log)? } catch {
+        std.sys.IoError { .. } => fail Failure { why: "cannot read the log" },
+        std.Malformed { .. } => fail Failure { why: "cannot read the log" },
+    }
     if text.contains(w.root.secret) || text.contains(u.secret) || text.contains("X-Amz-Signature") {
         fail Failure { why: "secret or signature in log" }
     }

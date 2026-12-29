@@ -149,7 +149,7 @@ Linux only; needs `/dev/fuse` and `fusermount3`, not libfuse. `--mode s3` works 
 
 - Health: `/bs3/health/live`, `/ready`, `/cluster` (also `/s0/…` and `/minio/health/…`).
 - Metrics: `/bs3/metrics` with the bearer token from `BS3_METRICS_TOKEN` (containers) or `S0_METRICS_TOKEN`.
-- `bs3 help` lists commands. `./check.sh` runs the unit tests, [tests/run.py](tests/run.py) the S3, security and client tests.
+- `bs3 help` lists commands. `./check.sh` runs the unit tests; the S3, security and client tests are the `suite` binary (`blood build suite.main`, then `suite`; `suite --help` lists the parts).
 
 ## License
 
