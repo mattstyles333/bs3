@@ -282,7 +282,7 @@ priv fn fs_resume(mut a: S3, mut o: Op, move all: Vec<base.MetaRsp>, now: base.N
             let _ = q.since
             if !fs_may(mut a, o, .ListObjects, name, [], settings) { return fs_fail(mut a, mut o, denied, mut out) }
             let feed = match std.mem.replace(mut all[1], .Ok) {
-                .Changes { at, reset, keys, etags } => meta.ChangeFeed { cursor: at, reset, keys: move keys, etags: move etags },
+                .Changes { at, reset, keys } => meta.ChangeFeed { cursor: at, reset, keys: move keys },
                 other => return fs_fail(mut a, mut o, fault_of(other), mut out),
             }
             json_reply(mut a, mut o, 200, fsapi.changes_json(feed), mut out)

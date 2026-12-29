@@ -117,7 +117,7 @@ pub enum MetaRsp {
     /// answered with anything but `StaleTerm` proves that it was right: no other leader had confirmed a change before.
     BucketIn { bucket: Bucket, term: u64 }
     FoundMany { at: u64, rows: Vec<StatRow> }
-    Changes { at: u64, reset: bool, keys: Vec<Vec<u8>>, etags: Vec<str> }
+    Changes { at: u64, reset: bool, keys: Vec<Vec<u8>> }
     Renamed { at: u64, moved: u64 }
 }
 

@@ -212,8 +212,8 @@ fn Vfs.find(v: Vfs, parent: u64, name: str) -> Option<u64> needs { base.Outbound
     let ttl = v.config.attr_ttl_s * 1000
     let attempt: u64 = 0
     loop {
-        let (tomb, known, listed, del_epoch, reset_epoch) = v.meta.with { mut m =>
-            if v.config.async_writes && m.tombstones.contains(full) { return (true, Option<u64>.None, true, m.delete_epoch, m.delete_reset_epoch) }
+        let (tomb, known, listed, batch, list_epoch, del_epoch, reset_epoch) = v.meta.with { mut m =>
+            if v.config.async_writes && m.tombstones.contains(full) { return (true, Option<u64>.None, true, false, m.list_epoch, m.delete_epoch, m.delete_reset_epoch) }
             let known: Option<u64> = .None
             let listed = false
             if m.names.lookup(key) is .Some(ino) && m.nodes.lookup(ino) is .Some(n) && (n.local || now < n.at_ms + ttl) { known = .Some(ino) }
@@ -224,10 +224,57 @@ fn Vfs.find(v: Vfs, parent: u64, name: str) -> Option<u64> needs { base.Outbound
                     if !x.dir { break }
                 } }
             }
-            (false, known, listed, m.delete_epoch, m.delete_reset_epoch)
+            let batch = false
+            if known.is_none() && !listed && v.backend.native {
+                if m.last_miss_parent != parent {
+                    m.last_miss_parent = parent
+                } else {
+                    let big = if m.big_dirs.lookup(parent) is .Some(big_at) { now < big_at + ttl } else { false }
+                    if !big { batch = true }
+                }
+            }
+            (false, known, listed, batch, m.list_epoch, m.delete_epoch, m.delete_reset_epoch)
         }
         if tomb { return .None }
         if known.is_some() || listed { return known }
+        if batch {
+            let prefix = v.dir_prefix(p.key)
+            let page = v.backend.readdir_native(prefix, "")?
+            if !page.next.is_empty() {
+                v.meta.with { mut m =>
+                    if m.big_dirs.len() >= 1024 { m.big_dirs.clear() }
+                    m.big_dirs.insert(parent, now)
+                }
+            } else {
+                let retry = false
+                let out: Option<u64> = v.meta.with { mut m =>
+                    if v.config.async_writes && m.tombstones.contains(full) { return .None }
+                    if v.config.async_writes && (m.list_epoch != list_epoch || m.delete_reset_epoch != reset_epoch || (m.deleted_at.lookup(full) ?? 0) > del_epoch) {
+                        if attempt < 8 { retry = true; return .None }
+                        fail FsErr { errno: EIO }
+                    }
+                    let clean: Vec<Item> = Vec.with_capacity(page.items.len())
+                    let found: Option<Item> = .None
+                    for x in page.items {
+                        if x.key == prefix { continue }
+                        if v.config.async_writes && (m.tombstones.contains(x.key) || (m.deleted_at.lookup(x.key) ?? 0) > del_epoch) { continue }
+                        if x.key == full { found = .Some(x.clone()) }
+                        else if x.dir && x.key == "$full/" && found.is_none() { found = .Some(x.clone()) }
+                        clean.push(x.clone())
+                    }
+                    if m.list_epoch == list_epoch && m.delete_reset_epoch == reset_epoch {
+                        if m.listings.len() >= 1024 { m.listings.clear() }
+                        m.listings.insert(parent, Listing { items: move clean, at_ms: now })
+                    }
+                    if found is .Some(x) { return .Some(m.intern(key, x, now)) }
+                    if m.names.lookup(key) is .Some(ino) && m.nodes.lookup(ino) is .Some(n) && n.local { return .Some(ino) }
+                    let _ = m.names.remove(key)
+                    .None
+                }
+                if retry { attempt += 1; continue }
+                return out
+            }
+        }
         let found = v.stat(key)?
         let retry = false
         let out: Option<u64> = v.meta.with { mut m =>
@@ -263,6 +310,7 @@ pub fn Vfs.forget(v: Vfs, ino: u64, nlookup: u64) {
                 if m.named(ino, n.key) { let _ = m.names.remove(n.key) }
                 let _ = m.nodes.remove(ino)
                 let _ = m.listings.remove(ino)
+                let _ = m.big_dirs.remove(ino)
                 true
             }
         } else { false }
@@ -844,7 +892,7 @@ fn Vfs.fill(v: Vfs, mut s: Stage, at: u64, data: [u8]) needs { base.Outbound, st
         if at + data.len() > s.tail.len() { resize(mut s.tail, at + data.len()) }
         s.tail.copy_from_slice(at, data, 0, data.len())
     }
-    while s.streaming && s.tail.len() >= part_size(s.parts.len()) { v.send_part(mut s, part_size(s.parts.len()))? }
+    while s.streaming && s.tail.len() > part_size(s.parts.len()) { v.send_part(mut s, part_size(s.parts.len()))? }
 }
 
 /// Schedules `s` for background commit while holding `v.gates[ino % GATES]`.

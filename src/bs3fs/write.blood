@@ -72,7 +72,7 @@ fn Vfs.send_part(v: Vfs, mut s: Stage, n: u64) needs { base.Outbound, std.sys.Cl
     let rest: Vec<u8> = Vec.with_capacity(if whole { if s.streaming { part_size(s.parts.len() + 1) } else { 0 } } else { s.tail.len() - n })
     if !whole { rest.push_bytes(s.tail[n..s.tail.len()]) }
     let body = std.mem.replace(mut s.tail, move rest)
-    if !whole { body.truncate(n) }
+    if !whole { body = base.copy_of(body[0..n]) }
     // The part's bytes stay counted until its worker has sent them.
     let moved = std.num.min(s.charged, n)
     s.charged -= moved

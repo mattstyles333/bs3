@@ -78,7 +78,7 @@ priv struct Stored { rest: Rest, answers: Vec<u8> }
 /// Changes of current rows that are kept for `changes_since`.
 pub const CHANGES_MAX: u64 = 8192
 
-pub struct ChangeEntry { pub index: u64, pub bucket: u64, pub key: Vec<u8>, pub etag: str }
+pub struct ChangeEntry { pub index: u64, pub bucket: u64, pub key: Vec<u8> }
 /// In memory only. Every change behind `floor` is here; what happened up to it may be missing.
 pub struct ChangeRing { pub entries: std.VecDeque<ChangeEntry>, pub floor: u64 }
 
@@ -128,11 +128,11 @@ pub fn State.new() -> State {
     }
 }
 
-pub fn State.note_change(mut s: State, bucket: u64, move key: Vec<u8>, move etag: str) {
+pub fn State.note_change(mut s: State, bucket: u64, move key: Vec<u8>) {
     if s.changes.entries.len() >= CHANGES_MAX {
         if s.changes.entries.pop_front() is .Some(old) { s.changes.floor = old.index }
     }
-    s.changes.entries.push_back(ChangeEntry { index: s.at.index, bucket, key: move key, etag: move etag })
+    s.changes.entries.push_back(ChangeEntry { index: s.at.index, bucket, key: move key })
 }
 
 const GENERATION: u64 = 1 << 40
@@ -315,10 +315,7 @@ priv fn put_row(mut s: State, move key: Vec<u8>, move val: Vec<u8>, dead: bool, 
     if born {
         if try { head(val)? } is .Ok(o) { let _ = s.usage.modify(bucket) { u => u.objects += 1; u.bytes += o.size } }
     }
-    if kind == CURRENT && key.len() >= 9 {
-        let etag = if dead { "" } else { etag_of(val) ?? "" }
-        s.note_change(bucket, key[9..].to_vec(), move etag)
-    }
+    if kind == CURRENT && key.len() >= 9 { s.note_change(bucket, key[9..].to_vec()) }
     let gone: Option<Worth> = .None
     let size = key.len() + 64
     s.mem.bytes += size + val.len()
