@@ -5,7 +5,7 @@ const UNKNOWN_INO: u64 = 4_294_967_295
 const CHANGES_EVERY_MS: u64 = 1000
 
 /// `key` is below the mounted prefix and has no slash at its end. `local` means that the newest content is still here.
-struct Node { key: str, dir: bool, size: u64, mtime_ms: u64, etag: str, at_ms: u64, lookups: u64, local: bool, gen: u64 }
+struct Node { key: str, dir: bool, size: u64, mtime_ms: u64, etag: str, at_ms: u64, lookups: u64, local: bool, gen: u64, write_gen: u64 }
 
 /// `next` is where a read in order would go on, `streak` how many came so.
 @derive(Copy)
@@ -13,13 +13,15 @@ struct Handle { ino: u64, write: bool, next: u64, streak: u64 }
 
 struct Listing { items: Vec<Item>, at_ms: u64 }
 
+struct DirSnap { items: Vec<Item>, del_epoch: u64, reset_epoch: u64 }
+
 /// Everything the workers share, except the write buffers. Never held during a request to the server.
 struct Meta {
     nodes: Map<u64, Node>
     names: Map<str, u64>
     handles: Map<u64, Handle>
     /// Open directories: what `readdir` returns for one handle stays the same while it is read.
-    dirs: Map<u64, Vec<Item>>
+    dirs: Map<u64, DirSnap>
     listings: Map<u64, Listing>
     blocks: Blocks
     /// The windows on their way, by cache key, with the inode.
@@ -28,17 +30,31 @@ struct Meta {
     last_fh: u64
     /// The last version number given to a node's content.
     last_gen: u64
+    /// Monotonic counter bumped only by content writes/truncates/unlinks/commits (not `setattr`).
+    last_write_gen: u64
     cursor: u64
     /// When the change feed was last asked, and when the last question that was answered was asked.
     polled_ms: u64
     synced_ms: u64
     /// A question to the change feed is queued or on its way.
     polling: bool
+    /// Full object keys deleted locally whose batched S3 DELETE has not finished yet (refcounted).
+    tombstones: Map<str, u64>
+    /// Full object keys whose DELETE had an uncertain outcome. Stored alongside tombstones/names for atomic checks.
+    fenced: Map<str, bool>
+    /// Bumped whenever listings are invalidated so late LIST answers never repopulate stale caches.
+    list_epoch: u64
+    /// Bumped whenever a delete or rename removes/moves a key so late STAT answers never resurrect it.
+    delete_epoch: u64
+    /// Maps full key -> `delete_epoch` at unlink/delete completion (capped at 4096 entries).
+    deleted_at: Map<str, u64>
+    /// Bumped whenever `deleted_at` is cleared or a rename moves keys.
+    delete_reset_epoch: u64
 }
 
 fn Meta.new(cache_mb: u64) -> Meta {
-    let m = Meta { nodes: Map.new(), names: Map.new(), handles: Map.new(), dirs: Map.new(), listings: Map.new(), blocks: Blocks.new(cache_mb), loading: Map.new(), last_ino: ROOT, last_fh: 0, last_gen: 0, cursor: 0, polled_ms: 0, synced_ms: 0, polling: false }
-    m.nodes.insert(ROOT, Node { key: "", dir: true, size: 0, mtime_ms: 0, etag: "", at_ms: 0, lookups: 1, local: false, gen: 0 })
+    let m = Meta { nodes: Map.new(), names: Map.new(), handles: Map.new(), dirs: Map.new(), listings: Map.new(), blocks: Blocks.new(cache_mb), loading: Map.new(), last_ino: ROOT, last_fh: 0, last_gen: 0, last_write_gen: 0, cursor: 0, polled_ms: 0, synced_ms: 0, polling: false, tombstones: Map.new(), fenced: Map.new(), list_epoch: 0, delete_epoch: 0, deleted_at: Map.new(), delete_reset_epoch: 0 }
+    m.nodes.insert(ROOT, Node { key: "", dir: true, size: 0, mtime_ms: 0, etag: "", at_ms: 0, lookups: 1, local: false, gen: 0, write_gen: 0 })
     m.names.insert("", ROOT)
     m
 }
@@ -64,7 +80,7 @@ fn Meta.intern(mut m: Meta, key: str, x: Item, now: u64) -> u64 {
     m.last_ino += 1
     let ino = m.last_ino
     let gen = m.new_gen()
-    m.nodes.insert(ino, Node { key: key.clone(), dir: x.dir, size: x.size, mtime_ms: x.mtime_ms, etag: x.etag.clone(), at_ms: now, lookups: 0, local: false, gen })
+    m.nodes.insert(ino, Node { key: key.clone(), dir: x.dir, size: x.size, mtime_ms: x.mtime_ms, etag: x.etag.clone(), at_ms: now, lookups: 0, local: false, gen, write_gen: 0 })
     m.names.insert(key.clone(), ino)
     ino
 }
@@ -73,6 +89,12 @@ fn Meta.intern(mut m: Meta, key: str, x: Item, now: u64) -> u64 {
 fn Meta.new_gen(mut m: Meta) -> u64 {
     m.last_gen += 1
     m.last_gen
+}
+
+/// Bumped only by content changes (writes, truncates, unlinks, async commits), never by `setattr`.
+fn Meta.new_write_gen(mut m: Meta) -> u64 {
+    m.last_write_gen += 1
+    m.last_write_gen
 }
 
 fn Meta.writing(m: Meta, ino: u64) -> bool {
@@ -90,6 +112,7 @@ fn Meta.put_node(mut m: Meta, ino: u64, move n: Node) {
 
 /// Forgets the listings of every directory above `key`: a change can make or remove any of them.
 fn Meta.touched(mut m: Meta, key: str) {
+    m.list_epoch += 1
     let at = key.clone()
     loop {
         at = parent_of(at)
@@ -102,6 +125,33 @@ fn Meta.touched(mut m: Meta, key: str) {
 fn Meta.unnamed(mut m: Meta, key: str) {
     let _ = m.names.remove(key)
     m.touched(key)
+}
+
+fn Meta.mark_deleted(mut m: Meta, full: str) {
+    m.delete_epoch += 1
+    if m.deleted_at.len() >= 4096 {
+        m.deleted_at.clear()
+        m.delete_reset_epoch += 1
+    }
+    m.deleted_at.insert(full.clone(), m.delete_epoch)
+}
+
+fn Meta.was_deleted_since(m: Meta, full: str, del_epoch: u64, reset_epoch: u64) -> bool {
+    if m.tombstones.contains(full) { return true }
+    if m.delete_reset_epoch != reset_epoch { return true }
+    if m.deleted_at.lookup(full) is .Some(at) && at > del_epoch { return true }
+    false
+}
+
+fn Meta.is_fenced(m: Meta, full: str, is_dir: bool) -> bool {
+    if m.fenced.is_empty() { return false }
+    if m.fenced.contains(full) { return true }
+    if is_dir {
+        for k in m.fenced.keys_view() {
+            if k.starts_with(full) { return true }
+        }
+    }
+    false
 }
 
 fn Meta.named(m: Meta, ino: u64, key: str) -> bool { m.names.lookup(key) == .Some(ino) }
@@ -123,6 +173,9 @@ fn Meta.moved(mut m: Meta, from: str, to: str) {
         m.names.insert(move key, x.1)
     }
     m.listings.clear()
+    m.list_epoch += 1
+    m.delete_epoch += 1
+    m.delete_reset_epoch += 1
 }
 
 fn Meta.changed(mut m: Meta, prefix: str, c: Changes) {
@@ -130,6 +183,7 @@ fn Meta.changed(mut m: Meta, prefix: str, c: Changes) {
     m.cursor = if c.reset { c.cursor } else { std.num.max(m.cursor, c.cursor) }
     if c.reset {
         m.listings.clear()
+        m.list_epoch += 1
         let all: Vec<u64> = []
         for k in m.nodes.keys_view() { all.push(k) }
         for ino in all { m.expire(ino) }

@@ -12,8 +12,70 @@ pub fn Vfs.unlink(v: Vfs, parent: u64, name: str) needs { base.Outbound, std.sys
     let ino = v.find(parent, name)? ?? (fail FsErr { errno: ENOENT })
     let n = v.node(ino)?
     if n.dir { fail FsErr { errno: EISDIR } }
-    let others = v.gates[ino % GATES].with { mut _g => v.delete_held(parent, ino, n)? }
-    if !others { v.keep_dir(parent_of(n.key))? }
+    if v.config.async_writes {
+        v.gates[ino % GATES].with { mut _g =>
+            v.wait_inode(ino)
+            let cur = v.meta.with { mut m =>
+                let p = m.node(parent)?
+                let expected = child_of(p.key, name)?
+                let c = m.node(ino)?
+                if c.dir { fail FsErr { errno: EISDIR } }
+                if c.key != expected || !m.named(ino, c.key) { fail FsErr { errno: ENOENT } }
+                c
+            }
+            let (gone, others) = v.delete_async_held(parent, ino, cur)
+            v.del_state.with { mut d => d.queue.push(DelItem { key: gone, dir: if others { "" } else { parent_of(cur.key) } }) }
+            let _ = v.delete_pending.fetch_add(1, .AcqRel)
+            let _ = v.del_wake.try_send(1)
+        }
+        return
+    }
+    let parent_dir = v.gates[ino % GATES].with { mut _g =>
+        let cur = v.meta.with { mut m =>
+            let p = m.node(parent)?
+            let expected = child_of(p.key, name)?
+            let c = m.node(ino)?
+            if c.dir { fail FsErr { errno: EISDIR } }
+            if c.key != expected || !m.named(ino, c.key) { fail FsErr { errno: ENOENT } }
+            c
+        }
+        let others = v.delete_held(parent, ino, cur)?
+        if others { "" } else { parent_of(cur.key) }
+    }
+    if !parent_dir.is_empty() { v.keep_dir(parent_dir)? }
+}
+
+/// Async unlink under inode gate: discards staged data, removes name, adds tombstone.
+fn Vfs.delete_async_held(v: Vfs, parent: u64, ino: u64, n: Node) -> (str, bool) needs { base.Outbound, std.sys.Clock } {
+    let gone = v.full(n.key)
+    let now = wall_ms()
+    let ttl = v.config.attr_ttl_s * 1000
+    let others = v.meta.with { mut m =>
+        let left: Vec<Item> = []
+        let at: u64 = 0
+        if m.listings.get_view(parent) is .Some(l) && now < l.at_ms + ttl {
+            at = l.at_ms
+            for x in l.items { if x.key != gone { left.push(Item { key: x.key.clone(), dir: x.dir, size: x.size, mtime_ms: x.mtime_ms, etag: x.etag.clone() }) } }
+        }
+        m.unnamed(n.key)
+        m.mark_deleted(gone)
+        let c = m.tombstones.lookup(gone) ?? 0
+        m.tombstones.insert(gone.clone(), c + 1)
+        if m.nodes.lookup(ino) is .Some(x) {
+            x.local = false
+            x.write_gen = m.new_write_gen()
+            m.nodes.insert(ino, move x)
+        }
+        let others = !left.is_empty()
+        if others { m.listings.insert(parent, Listing { items: move left, at_ms: at }) }
+        others || m.sibling(n.key, now, ttl)
+    }
+    v.async_state.with { mut a =>
+        let _ = a.errors.remove(ino)
+        let _ = a.failed_keys.remove(n.key)
+    }
+    if v.take(ino) is .Some(s) { v.discard(ino, move s) }
+    (gone, others)
 }
 
 /// Deletes a file's object. Whether a listing or a name that is still trusted shows something else
@@ -31,10 +93,15 @@ fn Vfs.delete_held(v: Vfs, parent: u64, ino: u64, n: Node) -> bool needs { base.
             for x in l.items { if x.key != gone { left.push(Item { key: x.key.clone(), dir: x.dir, size: x.size, mtime_ms: x.mtime_ms, etag: x.etag.clone() }) } }
         }
         m.unnamed(n.key)
+        m.mark_deleted(gone)
         let others = !left.is_empty()
         // The listing stays as old as it was, less the name that went.
         if others { m.listings.insert(parent, Listing { items: move left, at_ms: at }) }
         others || m.sibling(n.key, now, ttl)
+    }
+    v.async_state.with { mut a =>
+        let _ = a.errors.remove(ino)
+        let _ = a.failed_keys.remove(n.key)
     }
     if v.take(ino) is .Some(s) { v.discard(ino, move s) }
     others
@@ -55,9 +122,34 @@ fn Meta.sibling(m: Meta, key: str, now: u64, ttl: u64) -> bool {
 
 pub fn Vfs.mkdir(v: Vfs, parent: u64, name: str, mode: u32) -> FsEntry needs { base.Outbound, std.sys.Clock } fails { FsErr } {
     v.writable()?
-    if v.find(parent, name)?.is_some() { fail FsErr { errno: EEXIST } }
     let key = child_of(v.node(parent)?.key, name)?
-    let _ = v.backend.put(v.dir_prefix(key), [])?
+    let full = v.full(key)
+    let dir_p = v.dir_prefix(key)
+    loop {
+        if v.config.async_writes {
+            let tomb = v.meta.with { mut m =>
+                if m.is_fenced(dir_p, false) || m.is_fenced(full, false) { fail FsErr { errno: EIO } }
+                m.tombstones.contains(dir_p) || m.tombstones.contains(full)
+            }
+            if tomb {
+                v.drain_deletes()?
+                continue
+            }
+        }
+        if v.find(parent, name)?.is_some() { fail FsErr { errno: EEXIST } }
+        if v.config.async_writes {
+            let tomb = v.meta.with { mut m =>
+                if m.is_fenced(dir_p, false) || m.is_fenced(full, false) { fail FsErr { errno: EIO } }
+                m.tombstones.contains(dir_p) || m.tombstones.contains(full)
+            }
+            if tomb {
+                v.drain_deletes()?
+                continue
+            }
+        }
+        break
+    }
+    let _ = v.backend.put(dir_p, [])?
     let now = wall_ms()
     let ino = v.meta.with { mut m =>
         let ino = m.intern(key, Item { key: "", dir: true, size: 0, mtime_ms: now, etag: "" }, now)
@@ -69,6 +161,7 @@ pub fn Vfs.mkdir(v: Vfs, parent: u64, name: str, mode: u32) -> FsEntry needs { b
 
 /// Whether nothing is in the directory but its own marker.
 fn Vfs.empty_dir(v: Vfs, key: str) -> bool needs { base.Outbound, std.sys.Clock } fails { FsErr } {
+    if v.config.async_writes { v.drain_deletes()? }
     let prefix = v.dir_prefix(key)
     for x in v.backend.list_page(prefix, "", "", 2)?.items { if x.key != prefix { return false } }
     !v.meta.with { mut m =>
@@ -117,24 +210,52 @@ pub fn Vfs.rename(v: Vfs, parent: u64, name: str, newparent: u64, newname: str, 
     if to == n.key { return }
     if n.dir && to.starts_with("${n.key}/") { fail FsErr { errno: EINVAL } }
     let overwrite = (flags & 1) == 0
+    let there_ino: u64 = 0
     if v.find(newparent, newname)? is .Some(there) {
         if !overwrite { fail FsErr { errno: EEXIST } }
         let t = v.node(there)?
         if n.dir && !t.dir { fail FsErr { errno: ENOTDIR } }
         if !n.dir && t.dir { fail FsErr { errno: EISDIR } }
         if t.dir && !v.empty_dir(t.key)? { fail FsErr { errno: ENOTEMPTY } }
+        there_ino = there
     }
-    v.move_held(0, ino, n, to, overwrite)?
+    v.move_held(0, ino, there_ino, n, to, overwrite)?
     v.keep_dir(parent_of(n.key))?
 }
 
 /// Takes every gate, in order, and then moves, so that no buffer is written while names change.
-fn Vfs.move_held(v: Vfs, gate: u64, ino: u64, n: Node, to: str, overwrite: bool) needs { base.Outbound, std.sys.Clock } fails { FsErr } {
+fn Vfs.move_held(v: Vfs, gate: u64, ino: u64, there_ino: u64, n: Node, to: str, overwrite: bool) needs { base.Outbound, std.sys.Clock } fails { FsErr } {
     if gate < GATES {
-        v.gates[gate].with { mut _g => v.move_held(gate + 1, ino, n, to, overwrite)? }
+        v.gates[gate].with { mut _g => v.move_held(gate + 1, ino, there_ino, n, to, overwrite)? }
         return
     }
     let below = "${n.key}/"
+    let from = if n.dir { v.dir_prefix(n.key) } else { v.full(n.key) }
+    let dest = if n.dir { v.dir_prefix(to) } else { v.full(to) }
+    if v.config.async_writes {
+        if n.dir { v.wait_all_commits() }
+        else {
+            v.wait_inode(ino)
+            if there_ino != 0 { v.wait_inode(there_ino) }
+            let cur_there = v.meta.with { mut m => m.names.lookup(to) ?? 0 }
+            if cur_there != 0 && cur_there != there_ino { v.wait_inode(cur_there) }
+        }
+        v.drain_deletes()?
+        let fenced = v.meta.with { mut m => m.is_fenced(dest, n.dir) || (!n.dir && m.is_fenced(v.dir_prefix(to), false)) }
+        if fenced { fail FsErr { errno: EIO } }
+        // Peek (do NOT consume) failed PUT errors so retrying rename keeps failing until rewritten.
+        let prior_err = v.async_state.with { mut a =>
+            if a.errors.lookup(ino) is .Some(e) && e != 0 { return e }
+            if a.failed_keys.lookup(n.key) is .Some(e) && e != 0 { return e }
+            if n.dir {
+                for k in a.failed_keys.keys_view() {
+                    if k.starts_with(below) { return a.failed_keys.lookup(k) ?? EIO }
+                }
+            }
+            0
+        }
+        if prior_err != 0 { fail FsErr { errno: prior_err } }
+    }
     let ids: Vec<u64> = []
     v.writes.with { mut w => for id in w.keys_view() { ids.push(id) } }
     let pending: Vec<u64> = []
@@ -146,8 +267,6 @@ fn Vfs.move_held(v: Vfs, gate: u64, ino: u64, n: Node, to: str, overwrite: bool)
         if v.node(id)?.key == to { replaced.push(id); continue }
         if v.take(id) is .Some(s) { v.commit_into(id, move s, false)? }
     }
-    let from = if n.dir { v.dir_prefix(n.key) } else { v.full(n.key) }
-    let dest = if n.dir { v.dir_prefix(to) } else { v.full(to) }
     let done = v.backend.native && v.backend.rename_native(from, dest, Move { prefix: n.dir, overwrite })?
     if !done {
         if n.dir { v.copy_tree(from, dest)? } else {
@@ -156,6 +275,19 @@ fn Vfs.move_held(v: Vfs, gate: u64, ino: u64, n: Node, to: str, overwrite: bool)
         }
     }
     for id in replaced { if v.take(id) is .Some(s) { v.discard(id, move s) } }
+    if v.config.async_writes {
+        v.async_state.with { mut a =>
+            let _ = a.failed_keys.remove(to)
+            if n.dir {
+                let under = "$to/"
+                let drop: Vec<str> = []
+                for k in a.failed_keys.keys_view() {
+                    if k.starts_with(under) { drop.push(k.clone()) }
+                }
+                for k in drop { let _ = a.failed_keys.remove(k) }
+            }
+        }
+    }
     v.meta.with { mut m =>
         m.moved(n.key, to)
         m.expire(ino)

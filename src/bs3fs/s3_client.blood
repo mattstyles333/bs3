@@ -59,6 +59,194 @@ pub fn Backend.delete(b: Backend, key: str) needs { base.Outbound, std.sys.Clock
     if r.status != 404 { expect_ok(r)? }
 }
 
+fn push_xml_escaped(mut out: std.bytes.Bytes, s: str) {
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == '&' { out.push_str("&amp;") }
+        else if c == '<' { out.push_str("&lt;") }
+        else if c == '>' { out.push_str("&gt;") }
+        else if c == '"' { out.push_str("&quot;") }
+        else if c == '\'' { out.push_str("&apos;") }
+        else if c == '\r' { out.push_str("&#13;") }
+        else { out.push_byte(c) }
+    }
+}
+
+fn xml_escaped_len(s: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == '&' || c == '\r' { n += 5 }
+        else if c == '<' || c == '>' { n += 4 }
+        else if c == '"' || c == '\'' { n += 6 }
+        else { n += 1 }
+    }
+    n
+}
+
+/// False if `s` contains any XML 1.0-illegal control byte (bytes < 0x20 other than tab/LF/CR).
+fn xml_safe_key(s: str) -> bool {
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c < 32 && c != '\t' && c != '\n' && c != '\r' { return false }
+    }
+    true
+}
+
+const DELETE_BATCH_MAX_KEYS: u64 = 1000
+const DELETE_BATCH_MAX_BYTES: u64 = 1_500_000
+
+/// True only for S3 errors that guarantee the server rejected the DELETE without executing it.
+fn is_definitive_delete_rejection(code: str) -> bool {
+    code == "AccessDenied"
+        || code == "InvalidArgument"
+        || code == "InvalidRequest"
+        || code == "MalformedXML"
+        || code == "MethodNotAllowed"
+        || code == "NotImplemented"
+        || code == "SignatureDoesNotMatch"
+        || code == "InvalidAccessKeyId"
+        || code == "ExpiredToken"
+        || code == "AccountProblem"
+        || code == "AllAccessDisabled"
+        || code == "NoSuchBucket"
+        || code == "KeyTooLongError"
+}
+
+/// Per-key outcome of `delete_many`, so partial successes are never replayed.
+pub struct DeleteOutcome {
+    pub deleted: Vec<str>
+    pub rejected: Vec<str>
+    pub uncertain: Vec<str>
+    pub errno: i32
+}
+
+fn delete_one_classified(b: Backend, key: str, mut out: DeleteOutcome) needs { base.Outbound, std.sys.Clock } {
+    let res = try b.send("DELETE", b.object_path(key), [], [], [])
+    match res {
+        .Ok(r) => {
+            if (r.status >= 200 && r.status < 300) || r.status == 404 {
+                out.deleted.push(key.clone())
+            } else if r.status >= 400 && r.status < 500 && r.status != 408 && r.status != 429 {
+                out.rejected.push(key.clone())
+                if out.errno == 0 { out.errno = errno_of(r.status) }
+            } else {
+                out.uncertain.push(key.clone())
+                if out.errno == 0 { out.errno = errno_of(r.status) }
+            }
+        }
+        .Err(e) => {
+            out.uncertain.push(key.clone())
+            if out.errno == 0 { out.errno = e.errno }
+        }
+    }
+}
+
+/// Deletes many keys using S3 `DeleteObjects` in chunks of up to 1,000 keys and 1.5 MB XML.
+/// Keys with XML 1.0-illegal control characters fall back to single percent-encoded `DELETE`.
+pub fn Backend.delete_many(b: Backend, keys: Vec<str>) -> DeleteOutcome needs { base.Outbound, std.sys.Clock } {
+    let out = DeleteOutcome { deleted: [], rejected: [], uncertain: [], errno: 0 }
+    if keys.is_empty() { return out }
+    let xml_keys: Vec<str> = []
+    for k in keys {
+        if xml_safe_key(k) { xml_keys.push(k.clone()) }
+        else { delete_one_classified(b, k, mut out) }
+    }
+    if xml_keys.is_empty() { return out }
+    if xml_keys.len() == 1 {
+        delete_one_classified(b, xml_keys[0], mut out)
+        return out
+    }
+    let at: u64 = 0
+    while at < xml_keys.len() {
+        let x = std.bytes.Bytes.with_capacity(std.num.min(xml_keys.len() - at, DELETE_BATCH_MAX_KEYS) * 48 + 64)
+        x.push_str("<Delete><Quiet>true</Quiet>")
+        let chunk: Vec<str> = []
+        while at < xml_keys.len() && chunk.len() < DELETE_BATCH_MAX_KEYS {
+            let k = xml_keys[at].clone()
+            let entry_len = 25 + xml_escaped_len(k)
+            if !chunk.is_empty() && x.len() + entry_len + 9 > DELETE_BATCH_MAX_BYTES { break }
+            x.push_str("<Object><Key>")
+            push_xml_escaped(mut x, k)
+            x.push_str("</Key></Object>")
+            chunk.push(move k)
+            at += 1
+        }
+        x.push_str("</Delete>")
+        if chunk.len() == 1 {
+            delete_one_classified(b, chunk[0], mut out)
+            continue
+        }
+        let body = std.bytes.Bytes.into_vec(move x)
+        let md5 = std.enc.base64_str(std.crypto.md5(body.view_of()), .Standard)
+        let res = try b.send("POST", b.bucket_path(), [("delete", "")], [("content-md5", md5), ("content-type", "application/xml")], move body)
+        match res {
+            .Err(e) => {
+                for k in chunk { out.uncertain.push(k.clone()) }
+                if out.errno == 0 { out.errno = e.errno }
+            }
+            .Ok(r) => {
+                if r.status >= 400 && r.status < 500 && r.status != 408 && r.status != 429 {
+                    let e = errno_of(r.status)
+                    for k in chunk { out.rejected.push(k.clone()) }
+                    if out.errno == 0 { out.errno = e }
+                } else if r.status < 200 || r.status >= 300 {
+                    let e = errno_of(r.status)
+                    for k in chunk { out.uncertain.push(k.clone()) }
+                    if out.errno == 0 { out.errno = e }
+                } else {
+                    let parsed = try { bucket.read(r.body)? }
+                    match parsed {
+                        .Ok(doc) => {
+                            if doc.name != "DeleteResult" {
+                                for k in chunk { out.uncertain.push(k.clone()) }
+                                if out.errno == 0 { out.errno = EIO }
+                            } else {
+                                let rej_keys: Map<str, i32> = Map.new()
+                                let unc_keys: Map<str, i32> = Map.new()
+                                let malformed = for n in doc.kids {
+                                    if n.name == "Error" {
+                                        let ek = n.get_text("Key") ?? ""
+                                        if ek.is_empty() { break true }
+                                        let code = n.get_text("Code") ?? ""
+                                        let errno = if code == "AccessDenied" { EACCES } else { EIO }
+                                        if is_definitive_delete_rejection(code) {
+                                            rej_keys.insert(move ek, errno)
+                                        } else {
+                                            unc_keys.insert(move ek, errno)
+                                        }
+                                    }
+                                } else { false }
+                                if malformed {
+                                    for k in chunk { out.uncertain.push(k.clone()) }
+                                    if out.errno == 0 { out.errno = EIO }
+                                } else {
+                                    for k in chunk {
+                                        if unc_keys.lookup(k) is .Some(e) {
+                                            out.uncertain.push(k.clone())
+                                            if out.errno == 0 { out.errno = e }
+                                        } else if rej_keys.lookup(k) is .Some(e) {
+                                            out.rejected.push(k.clone())
+                                            if out.errno == 0 { out.errno = e }
+                                        } else {
+                                            out.deleted.push(k.clone())
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        .Err(_) => {
+                            for k in chunk { out.uncertain.push(k.clone()) }
+                            if out.errno == 0 { out.errno = EIO }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
 /// S3 may answer 200 and put the error in the body.
 fn expect_result(r: base.HttpReply, name: str) -> bucket.Node fails { FsErr } {
     expect_ok(r)?

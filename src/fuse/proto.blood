@@ -39,6 +39,7 @@ pub const OP_DESTROY: u32 = 38
 pub const OP_BATCH_FORGET: u32 = 42
 pub const OP_READDIRPLUS: u32 = 44
 pub const OP_RENAME2: u32 = 45
+pub const OP_SYNCFS: u32 = 50
 
 pub const ASYNC_READ: u32 = 1
 pub const BIG_WRITES: u32 = 32
@@ -134,6 +135,7 @@ pub enum Request {
     Releasedir { fh: u64 },
     Fsync { fh: u64 },
     Fsyncdir,
+    Syncfs,
     Statfs,
     Access { mask: u32 },
     Init { init: InitIn },
@@ -259,6 +261,8 @@ pub fn parse(opcode: u32, b: [u8]) -> Request fails { Bad } {
         .Fsync { fh: u64_at(b, 0) }
     } else if opcode == OP_FSYNCDIR {
         .Fsyncdir
+    } else if opcode == OP_SYNCFS {
+        .Syncfs
     } else if opcode == OP_STATFS {
         .Statfs
     } else if opcode == OP_ACCESS {

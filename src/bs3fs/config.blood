@@ -19,6 +19,7 @@ pub struct MountConfig {
     pub read_only: bool
     pub allow_other: bool
     pub plain_http: bool
+    pub async_writes: bool
     pub uid: u32
     pub gid: u32
 }
@@ -38,13 +39,14 @@ usage: bs3 mount [options] BUCKET[/PREFIX] MOUNTPOINT
   --read-only, -r     refuse every change
   --allow-other       let other users of this machine see the mount
   --plain-http        allow http:// to another machine, only on a private network
+  --async             write behind on close and batch deletes (fsync/fsyncdir/rename wait; wait for mount process exit after umount)
 
 Keys come from BS3_ACCESS_KEY and BS3_SECRET_KEY (or S0_..., or MINIO_ROOT_USER and MINIO_ROOT_PASSWORD),
 a session token from BS3_SESSION_TOKEN or S0_SESSION_TOKEN.
 """
 
 pub fn parse_mount_args(args: [str]) -> MountConfig needs { std.sys.Env, std.sys.Fs } fails { BadMount } {
-    let c = MountConfig { server: env_first(["BS3_SERVER", "S0_SERVER"]) ?? "http://127.0.0.1:9000", bucket: "", prefix: "", mountpoint: "", access: "", secret: "", session_token: env_first(["BS3_SESSION_TOKEN", "S0_SESSION_TOKEN"]) ?? "", r#region: "us-east-1", mode: .Auto, cache_mb: 32, attr_ttl_s: 1, workers: 8, read_only: false, allow_other: false, plain_http: false, uid: own_id("Uid:"), gid: own_id("Gid:") }
+    let c = MountConfig { server: env_first(["BS3_SERVER", "S0_SERVER"]) ?? "http://127.0.0.1:9000", bucket: "", prefix: "", mountpoint: "", access: "", secret: "", session_token: env_first(["BS3_SESSION_TOKEN", "S0_SESSION_TOKEN"]) ?? "", r#region: "us-east-1", mode: .Auto, cache_mb: 32, attr_ttl_s: 1, workers: 8, read_only: false, allow_other: false, plain_http: false, async_writes: false, uid: own_id("Uid:"), gid: own_id("Gid:") }
     for (a, s) in [("BS3_ACCESS_KEY", "BS3_SECRET_KEY"), ("S0_ACCESS_KEY", "S0_SECRET_KEY"), ("MINIO_ROOT_USER", "MINIO_ROOT_PASSWORD")] {
         let access = std.sys.Env.var_non_empty(a)
         let secret = std.sys.Env.var_non_empty(s)
@@ -60,6 +62,7 @@ pub fn parse_mount_args(args: [str]) -> MountConfig needs { std.sys.Env, std.sys
         if name == "--read-only" || name == "-r" { c.read_only = true; continue }
         if name == "--allow-other" { c.allow_other = true; continue }
         if name == "--plain-http" { c.plain_http = true; continue }
+        if name == "--async" { c.async_writes = true; continue }
         if !name.starts_with("-") { rest.push(name); continue }
         if i == args.len() { fail BadMount { why: "$name needs a value, or isn't an option" } }
         let v = args[i].clone()
