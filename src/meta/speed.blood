@@ -165,7 +165,7 @@ priv fn rest(mut w: World, what: str) needs { std.sys.Clock, std.sys.Stdio } {
     w.spent = 0
 }
 
-pub fn main() -> u8 needs { std.sys.Clock, std.sys.Stdio } {
+pub fn bench() -> u8 needs { std.sys.Clock, std.sys.Stdio } {
     let w = fresh(std.u64.MAX)
     turn(mut w, [mail_to(base.at(0, .Log), 0, .LogEv { e: .Start { checkpoint: .None, at: base.LogPos { term: 0, index: 0 } } }), mail_to(base.at(0, .Log), 0, .LogEv { e: .Led { term: 1 } })])
     turn(mut w, [change(1, .CreateBucket { name: "x", owner: "o", locks: false }), change(2, .CreateBucket { name: "v", owner: "o", locks: true })])

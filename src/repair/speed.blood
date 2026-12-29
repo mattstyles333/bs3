@@ -119,7 +119,7 @@ priv fn refill(name: str, machines: u32, per: u32, n: u64, len: u64) needs { std
     say("$name ($want shards)", w, "shard", want, turns)
 }
 
-pub fn main() needs { std.sys.Clock, std.sys.Stdio } {
+pub fn bench() needs { std.sys.Clock, std.sys.Stdio } {
     sweep("look, 1 machine of 4 disks", 1, 4, 50000)
     sweep("look, 7 machines of 3 disks", 7, 3, 50000)
     sweep("look, 12 machines of 8 disks", 12, 8, 50000)

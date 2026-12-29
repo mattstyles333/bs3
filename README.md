@@ -89,7 +89,7 @@ BS3 is slower at single-file deletes and, against unsynced Garage, one-connectio
 
 ## One machine
 
-Needs Linux (x86-64-v3) and Blood 0.0.25.
+Needs Linux (x86-64-v3) and Blood 0.0.26.
 
 ```sh
 blood pkg fetch && blood build server.main -o bs3
