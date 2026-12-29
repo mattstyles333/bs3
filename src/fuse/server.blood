@@ -132,7 +132,10 @@ priv fn answer(node: u64, req: Request, body: [u8], mut out: std.bytes.Bytes) ->
         // `ENOSYS` makes the kernel stop asking and allow.
         .Access { .. } | .Unknown | .Init { .. } => .Fail { errno: ENOSYS },
         .Interrupt => .Silent,
-        .Destroy => .Last,
+        .Destroy => {
+            Handler.destroy()
+            .Last
+        }
     }
 }
 

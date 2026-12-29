@@ -7,7 +7,7 @@ priv fn entry(e: bs3fs.FsEntry) -> fuse.EntryOut { fuse.EntryOut { ino: e.ino, g
 priv fn opened(o: bs3fs.FsOpen) -> fuse.OpenOut { fuse.OpenOut { fh: o.fh, flags: o.flags } }
 priv fn err(e: bs3fs.FsErr) -> fuse.FuseErr { fuse.FuseErr { errno: e.errno } }
 
-priv layer Files(v: bs3fs.Vfs): fuse.Handler needs { base.Outbound, std.sys.Clock } {
+priv layer Files(v: bs3fs.Vfs): fuse.Handler needs { base.Outbound, std.sys.Clock, std.sys.Stdio } {
 
     fn lookup(parent: u64, name: str) -> fuse.EntryOut fails { fuse.FuseErr } {
         try { entry(bs3fs.Vfs.lookup(v, parent, name)?) } catch { bs3fs.FsErr { errno } => fail fuse.FuseErr { errno } }
@@ -73,6 +73,11 @@ priv layer Files(v: bs3fs.Vfs): fuse.Handler needs { base.Outbound, std.sys.Cloc
         fuse.StatfsOut { blocks: s.blocks, bfree: s.bfree, bavail: s.bavail, files: s.files, ffree: s.ffree, bsize: s.bsize, namelen: s.namelen, frsize: s.frsize }
     }
     fn forget(ino: u64, nlookup: u64) { bs3fs.Vfs.forget(v, ino, nlookup) }
+    fn destroy() {
+        if (try bs3fs.Vfs.drain(v)) is .Err(e) {
+            std.sys.Stdio.eprintln("bs3: error draining async operations on unmount (errno ${e.errno})")
+        }
+    }
 }
 
 /// Serves `v` until the mount is gone. A function of its own, so that the layer may borrow it.
@@ -81,11 +86,11 @@ priv fn serve_files(v: bs3fs.Vfs, opts: fuse.MountOpts) -> u8 needs { base.Outbo
 }
 
 /// One fork for each background seat: they block for as long as the mount lives, so none may share one.
-priv fn work_from(v: bs3fs.Vfs, seat: u64) needs { base.Outbound, std.sys.Clock, std.tasks.Tasks } {
-    if seat + 1 == bs3fs.BACKGROUND { bs3fs.Vfs.work(v, seat); return }
+priv fn work_from(v: bs3fs.Vfs, seat: u64, count: u64) needs { base.Outbound, std.sys.Clock, std.tasks.Tasks } {
+    if seat + 1 == count { bs3fs.Vfs.work(v, seat); return }
     scope {
         let one = fork { bs3fs.Vfs.work(v, seat) }
-        work_from(v, seat + 1)
+        work_from(v, seat + 1, count)
         std.tasks.Task.join_ok(move one)
     }
 }
@@ -105,14 +110,17 @@ priv fn run_mount(args: [str]) -> u8 needs { fuse.Scm, std.tasks.Tasks, std.sys.
             defer std.sys.Signals.close(move signals)?
             let opts = fuse.MountOpts { mountpoint: c.mountpoint.clone(), fsname: "bs3:${c.bucket}", subtype: "bs3", read_only: c.read_only, allow_other: c.allow_other, workers: c.workers, max_write: 0, max_readahead: 0 }
             let v = bs3fs.Vfs.new(c)?
+            let workers = bs3fs.Vfs.worker_count(v)
             let code: u8 = 1
             // The workers that upload parts and read ahead live as long as the mount.
             scope {
-                let background = fork { work_from(v, 0) }
+                let background = fork { work_from(v, 0, workers) }
                 code = serve_files(v, opts)
                 if (try bs3fs.Vfs.drain(v)) is .Err(e) {
                     std.sys.Stdio.eprintln("bs3: error draining async operations (errno ${e.errno})")
+                    code = 1
                 }
+                if bs3fs.Vfs.drain_failed(v) { code = 1 }
                 bs3fs.Vfs.stop(v)
                 std.tasks.Task.join_ok(move background)
             }

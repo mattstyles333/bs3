@@ -5,7 +5,7 @@ const UNKNOWN_INO: u64 = 4_294_967_295
 const CHANGES_EVERY_MS: u64 = 1000
 
 /// `key` is below the mounted prefix and has no slash at its end. `local` means that the newest content is still here.
-struct Node { key: str, dir: bool, size: u64, mtime_ms: u64, etag: str, at_ms: u64, lookups: u64, local: bool, gen: u64 }
+struct Node { key: str, dir: bool, size: u64, mtime_ms: u64, etag: str, at_ms: u64, lookups: u64, local: bool, gen: u64, write_gen: u64 }
 
 /// `next` is where a read in order would go on, `streak` how many came so.
 @derive(Copy)
@@ -28,6 +28,8 @@ struct Meta {
     last_fh: u64
     /// The last version number given to a node's content.
     last_gen: u64
+    /// Monotonic counter bumped only by content writes/truncates/unlinks/commits (not `setattr`).
+    last_write_gen: u64
     cursor: u64
     /// When the change feed was last asked, and when the last question that was answered was asked.
     polled_ms: u64
@@ -39,8 +41,8 @@ struct Meta {
 }
 
 fn Meta.new(cache_mb: u64) -> Meta {
-    let m = Meta { nodes: Map.new(), names: Map.new(), handles: Map.new(), dirs: Map.new(), listings: Map.new(), blocks: Blocks.new(cache_mb), loading: Map.new(), last_ino: ROOT, last_fh: 0, last_gen: 0, cursor: 0, polled_ms: 0, synced_ms: 0, polling: false, tombstones: Map.new() }
-    m.nodes.insert(ROOT, Node { key: "", dir: true, size: 0, mtime_ms: 0, etag: "", at_ms: 0, lookups: 1, local: false, gen: 0 })
+    let m = Meta { nodes: Map.new(), names: Map.new(), handles: Map.new(), dirs: Map.new(), listings: Map.new(), blocks: Blocks.new(cache_mb), loading: Map.new(), last_ino: ROOT, last_fh: 0, last_gen: 0, last_write_gen: 0, cursor: 0, polled_ms: 0, synced_ms: 0, polling: false, tombstones: Map.new() }
+    m.nodes.insert(ROOT, Node { key: "", dir: true, size: 0, mtime_ms: 0, etag: "", at_ms: 0, lookups: 1, local: false, gen: 0, write_gen: 0 })
     m.names.insert("", ROOT)
     m
 }
@@ -66,7 +68,7 @@ fn Meta.intern(mut m: Meta, key: str, x: Item, now: u64) -> u64 {
     m.last_ino += 1
     let ino = m.last_ino
     let gen = m.new_gen()
-    m.nodes.insert(ino, Node { key: key.clone(), dir: x.dir, size: x.size, mtime_ms: x.mtime_ms, etag: x.etag.clone(), at_ms: now, lookups: 0, local: false, gen })
+    m.nodes.insert(ino, Node { key: key.clone(), dir: x.dir, size: x.size, mtime_ms: x.mtime_ms, etag: x.etag.clone(), at_ms: now, lookups: 0, local: false, gen, write_gen: 0 })
     m.names.insert(key.clone(), ino)
     ino
 }
@@ -77,9 +79,21 @@ fn Meta.new_gen(mut m: Meta) -> u64 {
     m.last_gen
 }
 
+/// Bumped only by content changes (writes, truncates, unlinks, async commits), never by `setattr`.
+fn Meta.new_write_gen(mut m: Meta) -> u64 {
+    m.last_write_gen += 1
+    m.last_write_gen
+}
+
 fn Meta.writing(m: Meta, ino: u64) -> bool {
     for k in m.handles.keys_view() { if m.handles.get_view(k) is .Some(h) && h.ino == ino && h.write { return true } }
     false
+}
+
+fn Meta.writers(m: Meta, ino: u64) -> u64 {
+    let n: u64 = 0
+    for k in m.handles.keys_view() { if m.handles.get_view(k) is .Some(h) && h.ino == ino && h.write { n += 1 } }
+    n
 }
 
 fn Meta.counted(mut m: Meta, ino: u64) {

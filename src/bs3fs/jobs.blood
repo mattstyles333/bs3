@@ -51,13 +51,22 @@ struct DelItem { key: str, dir: str }
 
 struct DelState {
     queue: Vec<DelItem>
+    /// Keys whose batched DELETE failed; tombstones stay active until a retry succeeds.
+    failed: Vec<DelItem>
     draining: bool
     stopped: bool
 }
 
 fn DelState.new() -> DelState {
-    DelState { queue: [], draining: false, stopped: false }
+    DelState { queue: [], failed: [], draining: false, stopped: false }
 }
+
+/// Number of background workers needed for this mount config.
+pub fn Vfs.worker_count(v: Vfs) -> u64 {
+    if v.config.async_writes { BACKGROUND } else { READERS + UPLOADERS }
+}
+
+pub fn Vfs.drain_failed(v: Vfs) -> bool { v.drain_failed.load(.Acquire) }
 
 /// The block of a job that reads none.
 const NO_BLOCK: BlockKey = BlockKey { ino: 0, gen: 0, index: 0, small: false }
@@ -109,12 +118,13 @@ fn Vfs.run_commit(v: Vfs, move cj: CommitJob) needs { base.Outbound, std.sys.Clo
         .Ok((etag, _)) => {
             let now = wall_ms()
             v.meta.with { mut m =>
-                if m.nodes.lookup(ino) is .Some(x) && x.gen == gen {
+                if m.nodes.lookup(ino) is .Some(x) && x.write_gen == gen {
                     x.size = size
                     x.etag = etag.clone()
                     x.local = false
                     x.at_ms = now
                     x.gen = m.new_gen()
+                    x.write_gen = m.new_write_gen()
                     m.nodes.insert(ino, move x)
                 }
                 m.touched(key)
@@ -122,7 +132,7 @@ fn Vfs.run_commit(v: Vfs, move cj: CommitJob) needs { base.Outbound, std.sys.Clo
         }
         .Err(e) => {
             v.meta.with { mut m =>
-                if m.nodes.lookup(ino) is .Some(x) && x.gen == gen {
+                if m.nodes.lookup(ino) is .Some(x) && x.write_gen == gen {
                     x.local = false
                     m.nodes.insert(ino, move x)
                 }
@@ -175,37 +185,52 @@ fn Vfs.delete_loop(v: Vfs) needs { base.Outbound, std.sys.Clock } {
             keys.push(item.key.clone())
             if !item.dir.is_empty() { dirs.insert(item.dir.clone(), true) }
         }
-        if (try v.backend.delete_many(keys)) is .Err(e) {
+        let res = try v.backend.delete_many(keys)
+        if res is .Err(e) {
             v.async_state.with { mut a => if a.last_error == 0 { a.last_error = e.errno } }
-        }
-        for d in dirs.keys_view() {
-            let has_live = v.meta.with { mut m =>
-                let below = "$d/"
-                for k in m.names.keys_view() {
-                    if k.starts_with(below) { break true }
-                } else { false }
+            v.del_state.with { mut d =>
+                for item in batch { d.failed.push(DelItem { key: item.key.clone(), dir: item.dir.clone() }) }
             }
-            if !has_live {
-                if (try v.keep_dir(d)) is .Err(e) {
-                    v.async_state.with { mut a => if a.last_error == 0 { a.last_error = e.errno } }
-                }
-            }
+            let _ = v.delete_pending.fetch_sub(count, .AcqRel)
+            let _ = v.ticks.try_send(0)
+            continue
         }
-        v.meta.with { mut m =>
-            for k in keys {
-                if m.tombstones.lookup(k) is .Some(c) {
-                    if c <= 1 { let _ = m.tombstones.remove(k) }
-                    else { m.tombstones.insert(k.clone(), c - 1) }
-                }
-            }
-        }
+        v.finish_deleted_batch(keys, dirs)
         let _ = v.delete_pending.fetch_sub(count, .AcqRel)
         let _ = v.ticks.try_send(0)
     }
 }
 
-/// Waits until any in-flight async commit for `ino` finishes. Never holds a gate.
-fn Vfs.wait_commit(v: Vfs, ino: u64) {
+/// Runs `keep_dir` for emptied dirs, clears tombstones, and invalidates affected listings after a confirmed delete.
+fn Vfs.finish_deleted_batch(v: Vfs, keys: Vec<str>, dirs: Map<str, bool>) needs { base.Outbound, std.sys.Clock } {
+    for d in dirs.keys_view() {
+        let has_live = v.meta.with { mut m =>
+            let below = "$d/"
+            for k in m.names.keys_view() {
+                if k.starts_with(below) { break true }
+            } else { false }
+        }
+        if !has_live {
+            if (try v.keep_dir(d)) is .Err(e) {
+                v.async_state.with { mut a => if a.last_error == 0 { a.last_error = e.errno } }
+            }
+        }
+    }
+    v.meta.with { mut m =>
+        for k in keys {
+            if m.tombstones.lookup(k) is .Some(c) {
+                if c <= 1 { let _ = m.tombstones.remove(k) }
+                else { m.tombstones.insert(k.clone(), c - 1) }
+            }
+            let rel = if k.starts_with(v.config.prefix) { k[v.config.prefix.len()..].clone() } else { k.clone() }
+            m.touched(rel)
+        }
+    }
+}
+
+/// Waits until any in-flight async commit for `ino` finishes. Safe to call while holding `v.gates[ino % GATES]`
+/// because background workers never acquire gates.
+fn Vfs.wait_inode(v: Vfs, ino: u64) {
     if !v.config.async_writes { return }
     loop {
         let busy = v.async_state.with { mut a => a.in_flight.contains(ino) }
@@ -220,29 +245,58 @@ fn Vfs.wait_all_commits(v: Vfs) {
     while v.commit_pending.load(.Acquire) > 0 { v.tick() }
 }
 
-/// Wakes the deleter in drain mode and waits until all queued and in-flight deletes finish.
-fn Vfs.drain_deletes(v: Vfs) {
+/// Wakes the deleter in drain mode, waits until queued/in-flight deletes finish, and retries any failed deletes.
+/// Tombstones remain active if retry still fails, returning `FsErr`.
+fn Vfs.drain_deletes(v: Vfs) needs { base.Outbound, std.sys.Clock } fails { FsErr } {
     if !v.config.async_writes { return }
-    if v.delete_pending.load(.Acquire) == 0 { return }
-    v.del_state.with { mut d => d.draining = true }
-    let _ = v.del_wake.try_send(1)
-    while v.delete_pending.load(.Acquire) > 0 {
+    if v.delete_pending.load(.Acquire) > 0 {
+        v.del_state.with { mut d => d.draining = true }
         let _ = v.del_wake.try_send(1)
-        v.tick()
+        while v.delete_pending.load(.Acquire) > 0 {
+            let _ = v.del_wake.try_send(1)
+            v.tick()
+        }
+    }
+    let failed: Vec<DelItem> = v.del_state.with { mut d => std.mem.replace(mut d.failed, []) }
+    if failed.is_empty() { return }
+    let keys: Vec<str> = Vec.with_capacity(failed.len())
+    let dirs: Map<str, bool> = Map.new()
+    for item in failed {
+        keys.push(item.key.clone())
+        if !item.dir.is_empty() { dirs.insert(item.dir.clone(), true) }
+    }
+    let retry = try v.backend.delete_many(keys)
+    match retry {
+        .Ok(_) => v.finish_deleted_batch(keys, dirs),
+        .Err(e) => {
+            v.del_state.with { mut d =>
+                for item in failed { d.failed.push(DelItem { key: item.key.clone(), dir: item.dir.clone() }) }
+            }
+            v.async_state.with { mut a => if a.last_error == 0 { a.last_error = e.errno } }
+            fail e
+        }
     }
 }
 
 /// Flushes all pending async commits and batched deletes, returning any recorded error.
-pub fn Vfs.drain(v: Vfs) fails { FsErr } {
+pub fn Vfs.drain(v: Vfs) needs { base.Outbound, std.sys.Clock } fails { FsErr } {
     if !v.config.async_writes { return }
     v.wait_all_commits()
-    v.drain_deletes()
+    let del_err = try v.drain_deletes()
+    if del_err is .Err(e) {
+        v.drain_failed.store(true, .Release)
+        v.async_state.with { mut a => a.last_error = 0 }
+        fail e
+    }
     let err = v.async_state.with { mut a =>
         let e = a.last_error
         a.last_error = 0
         e
     }
-    if err != 0 { fail FsErr { errno: err } }
+    if err != 0 {
+        v.drain_failed.store(true, .Release)
+        fail FsErr { errno: err }
+    }
 }
 
 fn Vfs.take_async_err(v: Vfs, ino: u64) fails { FsErr } {

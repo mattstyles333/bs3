@@ -67,23 +67,59 @@ fn push_xml_escaped(mut out: std.bytes.Bytes, s: str) {
         else if c == '>' { out.push_str("&gt;") }
         else if c == '"' { out.push_str("&quot;") }
         else if c == '\'' { out.push_str("&apos;") }
+        else if c == '\r' { out.push_str("&#13;") }
         else { out.push_byte(c) }
     }
 }
 
-/// Deletes up to many keys using S3 `DeleteObjects` in chunks of 1,000.
+fn xml_escaped_len(s: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == '&' || c == '\r' { n += 5 }
+        else if c == '<' || c == '>' { n += 4 }
+        else if c == '"' || c == '\'' { n += 6 }
+        else { n += 1 }
+    }
+    n
+}
+
+/// False if `s` contains any XML 1.0-illegal control byte (bytes < 0x20 other than tab/LF/CR).
+fn xml_safe_key(s: str) -> bool {
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c < 32 && c != '\t' && c != '\n' && c != '\r' { return false }
+    }
+    true
+}
+
+const DELETE_BATCH_MAX_KEYS: u64 = 1000
+const DELETE_BATCH_MAX_BYTES: u64 = 1_500_000
+
+/// Deletes many keys using S3 `DeleteObjects` in chunks of up to 1,000 keys and 1.5 MB XML.
+/// Keys with XML 1.0-illegal control characters fall back to single percent-encoded `DELETE`.
 pub fn Backend.delete_many(b: Backend, keys: Vec<str>) needs { base.Outbound, std.sys.Clock } fails { FsErr } {
     if keys.is_empty() { return }
-    if keys.len() == 1 { b.delete(keys[0])?; return }
+    let xml_keys: Vec<str> = []
+    for k in keys {
+        if xml_safe_key(k) { xml_keys.push(k.clone()) }
+        else { b.delete(k)? }
+    }
+    if xml_keys.is_empty() { return }
+    if xml_keys.len() == 1 { b.delete(xml_keys[0])?; return }
     let at: u64 = 0
-    while at < keys.len() {
-        let end = std.num.min(at + 1000, keys.len())
-        let x = std.bytes.Bytes.with_capacity((end - at) * 48 + 64)
+    while at < xml_keys.len() {
+        let x = std.bytes.Bytes.with_capacity(std.num.min(xml_keys.len() - at, DELETE_BATCH_MAX_KEYS) * 48 + 64)
         x.push_str("<Delete><Quiet>true</Quiet>")
-        for i in at..end {
+        let count: u64 = 0
+        while at < xml_keys.len() && count < DELETE_BATCH_MAX_KEYS {
+            let entry_len = 25 + xml_escaped_len(xml_keys[at])
+            if count > 0 && x.len() + entry_len + 9 > DELETE_BATCH_MAX_BYTES { break }
             x.push_str("<Object><Key>")
-            push_xml_escaped(mut x, keys[i])
+            push_xml_escaped(mut x, xml_keys[at])
             x.push_str("</Key></Object>")
+            at += 1
+            count += 1
         }
         x.push_str("</Delete>")
         let body = std.bytes.Bytes.into_vec(move x)
@@ -93,7 +129,6 @@ pub fn Backend.delete_many(b: Backend, keys: Vec<str>) needs { base.Outbound, st
         for n in doc.kids {
             if n.name == "Error" { fail FsErr { errno: EIO } }
         }
-        at = end
     }
 }
 

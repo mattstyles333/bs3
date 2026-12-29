@@ -13,11 +13,13 @@ pub fn Vfs.unlink(v: Vfs, parent: u64, name: str) needs { base.Outbound, std.sys
     let n = v.node(ino)?
     if n.dir { fail FsErr { errno: EISDIR } }
     if v.config.async_writes {
-        v.wait_commit(ino)
-        let (gone, others) = v.gates[ino % GATES].with { mut _g => v.delete_async_held(parent, ino, n) }
-        v.del_state.with { mut d => d.queue.push(DelItem { key: gone, dir: if others { "" } else { parent_of(n.key) } }) }
-        let _ = v.delete_pending.fetch_add(1, .AcqRel)
-        let _ = v.del_wake.try_send(1)
+        v.gates[ino % GATES].with { mut _g =>
+            v.wait_inode(ino)
+            let (gone, others) = v.delete_async_held(parent, ino, n)
+            v.del_state.with { mut d => d.queue.push(DelItem { key: gone, dir: if others { "" } else { parent_of(n.key) } }) }
+            let _ = v.delete_pending.fetch_add(1, .AcqRel)
+            let _ = v.del_wake.try_send(1)
+        }
         return
     }
     let others = v.gates[ino % GATES].with { mut _g => v.delete_held(parent, ino, n)? }
@@ -39,7 +41,11 @@ fn Vfs.delete_async_held(v: Vfs, parent: u64, ino: u64, n: Node) -> (str, bool) 
         m.unnamed(n.key)
         let c = m.tombstones.lookup(gone) ?? 0
         m.tombstones.insert(gone.clone(), c + 1)
-        if m.nodes.lookup(ino) is .Some(x) { x.local = false; m.nodes.insert(ino, move x) }
+        if m.nodes.lookup(ino) is .Some(x) {
+            x.local = false
+            x.write_gen = m.new_write_gen()
+            m.nodes.insert(ino, move x)
+        }
         let others = !left.is_empty()
         if others { m.listings.insert(parent, Listing { items: move left, at_ms: at }) }
         others || m.sibling(n.key, now, ttl)
@@ -90,7 +96,7 @@ pub fn Vfs.mkdir(v: Vfs, parent: u64, name: str, mode: u32) -> FsEntry needs { b
     let key = child_of(v.node(parent)?.key, name)?
     if v.config.async_writes {
         let tomb = v.meta.with { mut m => m.tombstones.contains(v.dir_prefix(key)) || m.tombstones.contains(v.full(key)) }
-        if tomb { v.drain_deletes() }
+        if tomb { v.drain_deletes()? }
     }
     if v.find(parent, name)?.is_some() { fail FsErr { errno: EEXIST } }
     let _ = v.backend.put(v.dir_prefix(key), [])?
@@ -105,6 +111,7 @@ pub fn Vfs.mkdir(v: Vfs, parent: u64, name: str, mode: u32) -> FsEntry needs { b
 
 /// Whether nothing is in the directory but its own marker.
 fn Vfs.empty_dir(v: Vfs, key: str) -> bool needs { base.Outbound, std.sys.Clock } fails { FsErr } {
+    if v.config.async_writes { v.drain_deletes()? }
     let prefix = v.dir_prefix(key)
     for x in v.backend.list_page(prefix, "", "", 2)?.items { if x.key != prefix { return false } }
     !v.meta.with { mut m =>
@@ -119,7 +126,6 @@ fn Vfs.empty_dir(v: Vfs, key: str) -> bool needs { base.Outbound, std.sys.Clock 
 
 pub fn Vfs.rmdir(v: Vfs, parent: u64, name: str) needs { base.Outbound, std.sys.Clock } fails { FsErr } {
     v.writable()?
-    if v.config.async_writes { v.drain_deletes() }
     let ino = v.find(parent, name)? ?? (fail FsErr { errno: ENOENT })
     let n = v.node(ino)?
     if !n.dir { fail FsErr { errno: ENOTDIR } }
@@ -154,29 +160,48 @@ pub fn Vfs.rename(v: Vfs, parent: u64, name: str, newparent: u64, newname: str, 
     if to == n.key { return }
     if n.dir && to.starts_with("${n.key}/") { fail FsErr { errno: EINVAL } }
     let overwrite = (flags & 1) == 0
+    let there_ino: u64 = 0
     if v.find(newparent, newname)? is .Some(there) {
         if !overwrite { fail FsErr { errno: EEXIST } }
         let t = v.node(there)?
         if n.dir && !t.dir { fail FsErr { errno: ENOTDIR } }
         if !n.dir && t.dir { fail FsErr { errno: EISDIR } }
         if t.dir && !v.empty_dir(t.key)? { fail FsErr { errno: ENOTEMPTY } }
-        if v.config.async_writes { v.wait_commit(there) }
+        there_ino = there
     }
-    if v.config.async_writes {
-        if n.dir { v.wait_all_commits() } else { v.wait_commit(ino) }
-        v.drain_deletes()
-    }
-    v.move_held(0, ino, n, to, overwrite)?
+    v.move_held(0, ino, there_ino, n, to, overwrite)?
     v.keep_dir(parent_of(n.key))?
 }
 
 /// Takes every gate, in order, and then moves, so that no buffer is written while names change.
-fn Vfs.move_held(v: Vfs, gate: u64, ino: u64, n: Node, to: str, overwrite: bool) needs { base.Outbound, std.sys.Clock } fails { FsErr } {
+fn Vfs.move_held(v: Vfs, gate: u64, ino: u64, there_ino: u64, n: Node, to: str, overwrite: bool) needs { base.Outbound, std.sys.Clock } fails { FsErr } {
     if gate < GATES {
-        v.gates[gate].with { mut _g => v.move_held(gate + 1, ino, n, to, overwrite)? }
+        v.gates[gate].with { mut _g => v.move_held(gate + 1, ino, there_ino, n, to, overwrite)? }
         return
     }
     let below = "${n.key}/"
+    if v.config.async_writes {
+        if n.dir { v.wait_all_commits() }
+        else {
+            v.wait_inode(ino)
+            if there_ino != 0 { v.wait_inode(there_ino) }
+        }
+        v.drain_deletes()?
+        let prior_err = v.meta.with { mut m =>
+            let check: Vec<u64> = [ino]
+            if n.dir {
+                for id in m.nodes.keys_view() {
+                    if m.nodes.lookup(id) is .Some(c) && c.key.starts_with(below) { check.push(id) }
+                }
+            }
+            v.async_state.with { mut a =>
+                for id in check {
+                    if a.errors.remove(id) is .Some(e) && e != 0 { break e }
+                } else { 0 }
+            }
+        }
+        if prior_err != 0 { fail FsErr { errno: prior_err } }
+    }
     let ids: Vec<u64> = []
     v.writes.with { mut w => for id in w.keys_view() { ids.push(id) } }
     let pending: Vec<u64> = []
