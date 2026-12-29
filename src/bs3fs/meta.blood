@@ -189,11 +189,16 @@ fn Meta.changed(mut m: Meta, prefix: str, c: Changes) {
         for ino in all { m.expire(ino) }
         return
     }
-    for full in c.keys {
+    for i in 0..c.keys.len() {
+        let full = c.keys[i]
         if !full.starts_with(prefix) { continue }
         let key = full[prefix.len()..].clone()
         if key.ends_with("/") { key = key[..key.len() - 1].clone() }
         if key.is_empty() { continue }
+        let etag = if i < c.etags.len() { c.etags[i].clone() } else { "" }
+        if !etag.is_empty() && m.names.lookup(key) is .Some(ino) && m.nodes.lookup(ino) is .Some(n) && !n.dir && !n.local && n.etag == etag && n.at_ms > 0 {
+            continue
+        }
         if m.names.lookup(key) is .Some(ino) { m.expire(ino); let _ = m.listings.remove(ino) }
         m.touched(key)
     }

@@ -34,7 +34,7 @@ pub fn query(s: State, mut c: Cache, q: base.MetaReq, work: u64) -> base.MetaRsp
         .Changes { bucket, since, max } => {
             if s.buckets.get_view(bucket).is_none() { return sorry("NoSuchBucket") }
             let f = changes_since(s, bucket, since, max)
-            .Changes { at: f.cursor, reset: f.reset, keys: f.keys.clone() }
+            .Changes { at: f.cursor, reset: f.reset, keys: f.keys.clone(), etags: f.etags.clone() }
         }
         .List { q: r, docs } => {
             if docs != 0 && docs < s.docs_ver { return .Failed { fault: .StaleDocs { ver: s.docs_ver } } }

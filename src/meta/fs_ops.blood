@@ -5,7 +5,7 @@ namespace meta
 const RENAME_BYTES: u64 = 4194304
 
 pub struct StatEntry { pub key: Vec<u8>, pub kind: str, pub size: u64, pub mtime_ms: u64, pub etag: str }
-pub struct ChangeFeed { pub cursor: u64, pub reset: bool, pub keys: Vec<Vec<u8>> }
+pub struct ChangeFeed { pub cursor: u64, pub reset: bool, pub keys: Vec<Vec<u8>>, pub etags: Vec<str> }
 
 priv fn entry(key: Vec<u8>, kind: str) -> StatEntry { StatEntry { key: key.clone(), kind: kind.clone(), size: 0, mtime_ms: 0, etag: "" } }
 priv fn deleted(val: [u8]) -> bool fails { Broken } { (head(val) catch { std.Malformed { .. } => fail Broken {} }).deleted }
@@ -62,12 +62,13 @@ pub fn lookup_many(s: State, mut c: Cache, bucket: str, keys: Vec<Vec<u8>>) -> (
 /// Keys of `bucket` that changed after `since`. `reset` means that not all of them are known any more.
 /// More than `max` keys may not fit: then `cursor` stops behind the last index whose keys are all in.
 pub fn changes_since(s: State, bucket: str, since: u64, max: u32) -> ChangeFeed {
-    let reset = ChangeFeed { cursor: s.at.index, reset: true, keys: [] }
+    let reset = ChangeFeed { cursor: s.at.index, reset: true, keys: [], etags: [] }
     let .Some(b) = s.buckets.get_view(bucket) else { return reset }
     if since == 0 || since < s.changes.floor || since > s.at.index { return reset }
     let room = std.num.max(max.to_u64(), 1)
-    let seen: Set<Vec<u8>> = Set.new()
+    let seen: Map<Vec<u8>, u64> = Map.new()
     let keys: Vec<Vec<u8>> = []
+    let etags: Vec<str> = []
     let n = s.changes.entries.len()
     // The ring is in log order, so the first entry after `since` is found by halving.
     let i: u64 = 0
@@ -81,23 +82,32 @@ pub fn changes_since(s: State, bucket: str, since: u64, max: u32) -> ChangeFeed 
         let .Some(first) = s.changes.entries.get(i) else { break }
         let index = first.index
         let group: Vec<Vec<u8>> = []
+        let group_etags: Vec<str> = []
         while i < n {
             let .Some(e) = s.changes.entries.get(i) else { break }
             if e.index != index { break }
             i += 1
-            if e.bucket == b.id && !seen.contains(e.key) {
-                let _ = seen.insert(e.key.clone())
+            if e.bucket != b.id { continue }
+            if seen.lookup(e.key) is .Some(pos) {
+                // Multi-event ambiguity for a key in this window: force clients to invalidate.
+                if pos < keys.len() { etags[pos] = "" }
+                else { group_etags[pos - keys.len()] = "" }
+            } else {
+                let pos = keys.len() + group.len()
+                seen.insert(e.key.clone(), pos)
                 group.push(e.key.clone())
+                group_etags.push(e.etag.clone())
             }
         }
         if keys.len() + group.len() > room {
             if keys.is_empty() { return reset }
-            return ChangeFeed { cursor: done, reset: false, keys: move keys }
+            return ChangeFeed { cursor: done, reset: false, keys: move keys, etags: move etags }
         }
         keys.append_move(move group)
+        etags.append_move(move group_etags)
         done = index
     }
-    ChangeFeed { cursor: s.at.index, reset: false, keys: move keys }
+    ChangeFeed { cursor: s.at.index, reset: false, keys: move keys, etags: move etags }
 }
 
 priv fn refuse(code: str) -> Result<(u64, Vec<Effect>), base.Fault> { .Err(base.s3(code)) }

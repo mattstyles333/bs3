@@ -560,8 +560,10 @@ fn Vfs.read_remote(v: Vfs, ino: u64, fh: u64, n: Node, offset: u64, size: u64) -
             continue
         }
         if coming { v.tick(); continue }
-        let got = if in_order && windows { v.fetch_window(key, window, n.size, at, end, mut out)? }
-            else { v.fetch_small(key, small, n.size, at, end, mut out)? }
+        let got = if in_order && windows {
+            v.read_ahead(key, window, n.size)
+            v.fetch_window(key, window, n.size, at, end, mut out)?
+        } else { v.fetch_small(key, small, n.size, at, end, mut out)? }
         if got == 0 { break }
         at += got
     }
@@ -842,7 +844,7 @@ fn Vfs.fill(v: Vfs, mut s: Stage, at: u64, data: [u8]) needs { base.Outbound, st
         if at + data.len() > s.tail.len() { resize(mut s.tail, at + data.len()) }
         s.tail.copy_from_slice(at, data, 0, data.len())
     }
-    while s.streaming && s.tail.len() > part_size(s.parts.len()) { v.send_part(mut s, part_size(s.parts.len()))? }
+    while s.streaming && s.tail.len() >= part_size(s.parts.len()) { v.send_part(mut s, part_size(s.parts.len()))? }
 }
 
 /// Schedules `s` for background commit while holding `v.gates[ino % GATES]`.

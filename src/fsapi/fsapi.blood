@@ -168,11 +168,16 @@ pub fn readdir_json(l: Listing) -> str {
     done(move o)
 }
 pub fn changes_json(f: meta.ChangeFeed) -> str {
-    let o = std.bytes.Bytes.with_capacity(64 + f.keys.len() * 48)
+    let o = std.bytes.Bytes.with_capacity(64 + f.keys.len() * 88)
     count(mut o, "{\"cursor\":", f.cursor)
     flag(mut o, ",\"reset\":", f.reset)
     keys(mut o, ",\"keys\":[", f.keys)
-    o.push_byte('}')
+    o.push_str(",\"etags\":[")
+    for i in 0..f.keys.len() {
+        if i > 0 { o.push_byte(',') }
+        std.json.push_str(mut o, if i < f.etags.len() { f.etags[i] } else { "" })
+    }
+    o.push_str("]}")
     done(move o)
 }
 pub fn rename_json(cursor: u64, moved: u64) -> str {

@@ -40,6 +40,19 @@ pub fn head(v: [u8]) -> Head fails { std.Malformed } {
     Head { deleted, size: number(v, mut r)? }
 }
 
+/// The bare ETag of a live object, or `.None` for a delete mark or malformed value.
+pub fn etag_of(v: [u8]) -> Option<str> {
+    try {
+        let r = reader(v)?
+        hop(v, mut r)?
+        let _ = number(v, mut r)?
+        if number(v, mut r)? != 0 { return .None }
+        let _ = number(v, mut r)?
+        let etag: str = bind.Pack.unpack(v, mut r)?
+        .Some(move etag)
+    } catch { std.Malformed { .. } => .None }
+}
+
 pub fn has_body(kind: u8) -> bool { kind == CURRENT || kind == HISTORY || kind == PART }
 
 priv fn to_body(kind: u8, v: [u8], mut r: bind.Reader) fails { std.Malformed } {

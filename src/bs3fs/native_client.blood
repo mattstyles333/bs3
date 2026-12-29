@@ -1,7 +1,7 @@
 namespace bs3fs
 
 /// The `/bs3/fs/v1/*` fast path of a BS3 server.
-pub struct Changes { pub cursor: u64, pub reset: bool, pub keys: Vec<str> }
+pub struct Changes { pub cursor: u64, pub reset: bool, pub keys: Vec<str>, pub etags: Vec<str> }
 
 pub fn Backend.probe_native(b: Backend) -> bool needs { base.Outbound, std.sys.Clock } fails { FsErr } {
     let r = b.send("GET", "/bs3/fs/v1/info", [], [], [])?
@@ -113,7 +113,12 @@ fn changes_of(body: [u8]) -> Changes fails { std.json.Bad } {
         let list = found
         while list.next_elem()? is .Some(k) { keys.push(k.as_str() ?? "") }
     }
-    Changes { cursor: num_of(root, "cursor")?, reset: flag_of(root, "reset")?, keys }
+    let etags: Vec<str> = []
+    if root.get_field("etags")? is .Some(found) {
+        let list = found
+        while list.next_elem()? is .Some(e) { etags.push(e.as_str() ?? "") }
+    }
+    Changes { cursor: num_of(root, "cursor")?, reset: flag_of(root, "reset")?, keys, etags }
 }
 
 pub fn Backend.changes(b: Backend, since: u64) -> Changes needs { base.Outbound, std.sys.Clock } fails { FsErr } {
