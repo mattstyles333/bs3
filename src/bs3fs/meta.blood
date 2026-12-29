@@ -5,7 +5,7 @@ const UNKNOWN_INO: u64 = 4_294_967_295
 const CHANGES_EVERY_MS: u64 = 1000
 
 /// `key` is below the mounted prefix and has no slash at its end. `local` means that the newest content is still here.
-struct Node { key: str, dir: bool, size: u64, mtime_ms: u64, etag: str, at_ms: u64, lookups: u64, local: bool, gen: u64, write_gen: u64 }
+struct Node { key: str, dir: bool, size: u64, mtime_ms: u64, etag: str, at_ms: u64, lookups: u64, local: bool, prefetched: bool, gen: u64, write_gen: u64 }
 
 /// `next` is where a read in order would go on, `streak` how many came so.
 @derive(Copy)
@@ -65,7 +65,7 @@ struct Meta {
 
 fn Meta.new(cache_mb: u64) -> Meta {
     let m = Meta { nodes: Map.new(), names: Map.new(), handles: Map.new(), dirs: Map.new(), listings: Map.new(), blocks: Blocks.new(cache_mb), loading: Map.new(), last_ino: ROOT, last_fh: 0, last_gen: 0, last_write_gen: 0, cursor: 0, polled_ms: 0, synced_ms: 0, polling: false, tombstones: Map.new(), fenced: Map.new(), list_epoch: 0, delete_epoch: 0, deleted_at: Map.new(), delete_reset_epoch: 0, last_miss_parent: 0, batched_dirs: Map.new(), no_list: false, prefetched: Map.new() }
-    m.nodes.insert(ROOT, Node { key: "", dir: true, size: 0, mtime_ms: 0, etag: "", at_ms: 0, lookups: 1, local: false, gen: 0, write_gen: 0 })
+    m.nodes.insert(ROOT, Node { key: "", dir: true, size: 0, mtime_ms: 0, etag: "", at_ms: 0, lookups: 1, local: false, prefetched: false, gen: 0, write_gen: 0 })
     m.names.insert("", ROOT)
     m
 }
@@ -83,6 +83,7 @@ fn Meta.intern(mut m: Meta, key: str, x: Item, now: u64) -> u64 {
                 if x.mtime_ms > 0 { n.mtime_ms = x.mtime_ms }
                 n.etag = x.etag.clone()
                 n.at_ms = now
+                n.prefetched = false
                 m.nodes.insert(ino, move n)
             }
             return ino
@@ -91,7 +92,33 @@ fn Meta.intern(mut m: Meta, key: str, x: Item, now: u64) -> u64 {
     m.last_ino += 1
     let ino = m.last_ino
     let gen = m.new_gen()
-    m.nodes.insert(ino, Node { key: key.clone(), dir: x.dir, size: x.size, mtime_ms: x.mtime_ms, etag: x.etag.clone(), at_ms: now, lookups: 0, local: false, gen, write_gen: 0 })
+    m.nodes.insert(ino, Node { key: key.clone(), dir: x.dir, size: x.size, mtime_ms: x.mtime_ms, etag: x.etag.clone(), at_ms: now, lookups: 0, local: false, prefetched: false, gen, write_gen: 0 })
+    m.names.insert(key.clone(), ino)
+    ino
+}
+
+/// Like `Meta.intern`, for an entry promoted from the speculative `PrefetchDir` cache.
+/// Marks the node `prefetched = true` so `Meta.sibling` never lets it suppress `keep_dir`.
+fn Meta.intern_prefetched(mut m: Meta, key: str, x: Item, now: u64) -> u64 {
+    if m.names.lookup(key) is .Some(ino) {
+        if m.nodes.lookup(ino) is .Some(n) {
+            if !n.local {
+                if n.size != x.size || n.etag != x.etag || (x.mtime_ms > 0 && n.mtime_ms != x.mtime_ms) { n.gen = m.new_gen() }
+                n.dir = x.dir
+                n.size = x.size
+                if x.mtime_ms > 0 { n.mtime_ms = x.mtime_ms }
+                n.etag = x.etag.clone()
+                n.at_ms = now
+                n.prefetched = true
+                m.nodes.insert(ino, move n)
+            }
+            return ino
+        }
+    }
+    m.last_ino += 1
+    let ino = m.last_ino
+    let gen = m.new_gen()
+    m.nodes.insert(ino, Node { key: key.clone(), dir: x.dir, size: x.size, mtime_ms: x.mtime_ms, etag: x.etag.clone(), at_ms: now, lookups: 0, local: false, prefetched: true, gen, write_gen: 0 })
     m.names.insert(key.clone(), ino)
     ino
 }
@@ -127,7 +154,7 @@ fn Meta.touched(mut m: Meta, key: str) {
     let at = key.clone()
     loop {
         at = parent_of(at)
-        if m.names.lookup(at) is .Some(ino) { let _ = m.listings.remove(ino); let _ = m.batched_dirs.remove(ino); let _ = m.prefetched.remove(ino) }
+        if m.names.lookup(at) is .Some(ino) { let _ = m.listings.remove(ino); let _ = m.prefetched.remove(ino) }
         if at.is_empty() { break }
     }
 }
@@ -211,6 +238,7 @@ fn Meta.changed(mut m: Meta, prefix: str, c: Changes) {
         if key.ends_with("/") { key = key[..key.len() - 1].clone() }
         if key.is_empty() { continue }
         if m.names.lookup(key) is .Some(ino) { m.expire(ino); let _ = m.listings.remove(ino); let _ = m.prefetched.remove(ino) }
+        if m.names.lookup(parent_of(key)) is .Some(pino) { let _ = m.batched_dirs.remove(pino) }
         m.touched(key)
     }
 }

@@ -131,7 +131,7 @@ fn Meta.sibling(m: Meta, key: str, now: u64, ttl: u64) -> bool {
     if dir.is_empty() { return false }
     let below = "$dir/"
     for k in m.names.keys_view() {
-        if k.starts_with(below) && m.names.lookup(k) is .Some(id) && m.nodes.lookup(id) is .Some(c) && !c.local && !c.dir && !c.etag.is_empty() && now < c.at_ms + ttl { return true }
+        if k.starts_with(below) && m.names.lookup(k) is .Some(id) && m.nodes.lookup(id) is .Some(c) && !c.local && !c.dir && !c.prefetched && !c.etag.is_empty() && now < c.at_ms + ttl { return true }
     }
     false
 }

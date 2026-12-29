@@ -224,25 +224,21 @@ fn Vfs.find(v: Vfs, parent: u64, name: str) -> Option<u64> needs { base.Outbound
                     if !x.dir { break }
                 } }
             }
-            if known.is_none() && !listed && m.prefetched.get_view(parent) is .Some(pd) {
+            if v.config.async_writes && known.is_none() && !listed && m.prefetched.get_view(parent) is .Some(pd) {
                 if now < pd.at_ms + ttl {
                     let found_item = match pd.items.lookup(full) {
                         .Some(x) => Option<Item>.Some(x),
                         .None => pd.items.lookup("$full/"),
                     }
-                    if found_item is .Some(x) && !(v.config.async_writes && (m.tombstones.contains(x.key) || (m.deleted_at.lookup(x.key) ?? 0) > pd.del_epoch)) {
-                        known = .Some(m.intern(key, x, pd.at_ms))
+                    if found_item is .Some(x) && !(m.tombstones.contains(x.key) || (m.deleted_at.lookup(x.key) ?? 0) > pd.del_epoch) {
+                        known = .Some(m.intern_prefetched(key, x, pd.at_ms))
                     }
                 }
             }
             let batch = false
-            if known.is_none() && !listed && v.backend.native && !m.no_list {
-                if m.last_miss_parent != parent {
-                    m.last_miss_parent = parent
-                } else {
-                    let batched = if m.batched_dirs.lookup(parent) is .Some(at) { now < at + ttl } else { false }
-                    if !batched { batch = true }
-                }
+            if v.config.async_writes && known.is_none() && !listed && v.backend.native && !m.no_list && m.last_miss_parent == parent {
+                let batched = if m.batched_dirs.lookup(parent) is .Some(at) { now < at + ttl } else { false }
+                if !batched { batch = true }
             }
             (false, known, listed, batch, m.list_epoch, m.delete_epoch, m.delete_reset_epoch)
         }
@@ -253,10 +249,14 @@ fn Vfs.find(v: Vfs, parent: u64, name: str) -> Option<u64> needs { base.Outbound
             let res = try v.backend.readdir_native(prefix, "")
             match res {
                 .Err(e) => {
-                    if e.errno == EACCES { v.meta.with { mut m => m.no_list = true } }
+                    v.meta.with { mut m =>
+                        m.last_miss_parent = 0
+                        if e.errno == EACCES { m.no_list = true }
+                    }
                 }
                 .Ok(page) => {
                     let hit: Option<u64> = v.meta.with { mut m =>
+                        m.last_miss_parent = 0
                         if m.batched_dirs.len() >= 1024 { m.batched_dirs.clear() }
                         m.batched_dirs.insert(parent, now)
                         if m.list_epoch != list_epoch || m.delete_reset_epoch != reset_epoch { return .None }
@@ -282,7 +282,7 @@ fn Vfs.find(v: Vfs, parent: u64, name: str) -> Option<u64> needs { base.Outbound
                             .None => items.lookup("$full/"),
                         }
                         if found_item is .Some(x) && !(v.config.async_writes && (m.tombstones.contains(x.key) || (m.deleted_at.lookup(x.key) ?? 0) > del_epoch)) {
-                            hit = .Some(m.intern(key, x, now))
+                            hit = .Some(m.intern_prefetched(key, x, now))
                         }
                         if !items.is_empty() { m.prefetched.insert(parent, PrefetchDir { items: move items, at_ms: now, del_epoch }) }
                         hit
@@ -298,6 +298,9 @@ fn Vfs.find(v: Vfs, parent: u64, name: str) -> Option<u64> needs { base.Outbound
                 if m.tombstones.contains(full) { return .None }
                 if attempt < 8 { retry = true; return .None }
                 fail FsErr { errno: EIO }
+            }
+            if v.config.async_writes {
+                m.last_miss_parent = if found.is_some() { parent } else { 0 }
             }
             if found is .Some(x) { return .Some(m.intern(key, x, now)) }
             if m.names.lookup(key) is .Some(ino) && m.nodes.lookup(ino) is .Some(n) && n.local { return .Some(ino) }
@@ -771,6 +774,7 @@ fn Vfs.commit_into(v: Vfs, ino: u64, move s: Stage, last: bool) needs { base.Out
                     x.size = size
                     x.etag = etag.clone()
                     x.local = false
+                    x.prefetched = false
                     x.at_ms = now
                     x.gen = m.new_gen()
                     x.write_gen = m.new_write_gen()
