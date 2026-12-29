@@ -1,0 +1,137 @@
+namespace suite
+
+fn say(s: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out("$s\n") }
+
+fn cache_dir() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("S0_TEST_CACHE") is .Some(c) { return c.clone() }
+    let home = std.sys.Env.var("HOME") ?? "/tmp"
+    "$home/.cache/s0-tests"
+}
+
+fn find_repo() -> str needs { std.sys.Fs, std.sys.Env } {
+    if std.sys.Env.var("S0_REPO") is .Some(r) { return r.clone() }
+    let here = try { std.path.resolve(".")? } catch { _ => "." }
+    let there = try { std.sys.Fs.exists("$here/workspace.blood")? } catch { _ => false }
+    if there { return here }
+    here
+}
+
+fn build_server(repo: str) -> str needs { std.sys.Env, std.sys.Process, std.sys.Fs } fails { Failure } {
+    let out = "$repo/.blood/s0"
+    let home = std.sys.Env.var("HOME") ?? ""
+    let path = std.sys.Env.var("PATH") ?? ""
+    let env: Vec<(str, str)> = [("PATH", "$home/.blood/bin:$path")]
+    let cmd = std.sys.command("blood")
+    std.sys.arg(mut cmd, "build")
+    std.sys.arg(mut cmd, "server.main")
+    std.sys.arg(mut cmd, "-o")
+    std.sys.arg(mut cmd, out.clone())
+    std.sys.in_dir(mut cmd, repo.clone())
+    cmd.env = .Some(env_with(env))
+    let done = try { std.sys.Process.run_status(cmd)? } catch { _ => fail Failure { why: "cannot run blood build" } }
+    match done.status {
+        .Code { code } => if code != 0 { fail Failure { why: "blood build server.main failed" } },
+        _ => fail Failure { why: "blood build server.main was interrupted" },
+    }
+    out
+}
+
+fn part_options(part: str) -> Vec<str> {
+    if part == "s3" { ["--customer-keys-over-http", "--lifecycle-day", "10"] }
+    else if part == "security" { ["--customer-keys-over-http"] }
+    else { [] }
+}
+
+fn normal_main(a: Vec<str>) -> u8 needs { std.sys.Host, std.sys.Threads } {
+    let parts: Vec<str> = []
+    let only = ""
+    let data = false
+    let cluster = false
+    let binary_opt = ""
+    let accept = false
+    let out_opt = ""
+    let i: u64 = 0
+    while i < a.len() {
+        let arg = a[i].clone()
+        if arg == "-k" {
+            if i + 1 < a.len() { only = a[i + 1].clone(); i += 2; continue }
+            say("suite: -k needs a value")
+            return 2
+        } else if arg.starts_with("-k") && arg.len() > 2 {
+            only = arg[2..].clone(); i += 1; continue
+        } else if arg == "--data" {
+            data = true; i += 1; continue
+        } else if arg == "--cluster" {
+            cluster = true; i += 1; continue
+        } else if arg == "--accept" {
+            accept = true; i += 1; continue
+        } else if arg == "--binary" {
+            if i + 1 < a.len() { binary_opt = a[i + 1].clone(); i += 2; continue }
+            say("suite: --binary needs a value")
+            return 2
+        } else if arg == "--out" {
+            if i + 1 < a.len() { out_opt = a[i + 1].clone(); i += 2; continue }
+            say("suite: --out needs a value")
+            return 2
+        } else if arg.starts_with("-") {
+            say("suite: unknown option $arg")
+            return 2
+        } else {
+            if !(arg == "s3" || arg == "security" || arg == "clients") {
+                say("suite: choose from s3, security, clients")
+                return 2
+            }
+            parts.push(arg)
+            i += 1
+        }
+    }
+    let _ = (accept, out_opt.len())
+    if parts.is_empty() { parts.push("s3".clone()); parts.push("security".clone()); parts.push("clients".clone()) }
+    let cache = cache_dir()
+    let out = if out_opt.is_empty() { "$cache/last" } else { out_opt.clone() }
+    let out_exists = try { std.sys.Fs.exists(out.clone())? } catch { _ => false }
+    if out_exists {
+        let _ = try std.sys.Fs.remove_tree(out.clone())
+    }
+    try { std.sys.Fs.make_dir_all(out.clone())? } catch { e => { say("suite: cannot make $out: $e"); return 1 } }
+    let repo = find_repo()
+    let binary = if binary_opt.is_empty() {
+        if parts.contains("s3") || parts.contains("clients") || parts.contains("security") {
+            match try build_server(repo.clone()) { .Ok(b) => b, .Err(Failure { why }) => { say("suite: $why"); return 1 } }
+        } else { "".clone() }
+    } else { binary_opt.clone() }
+    let servers = match try Servers.new(binary, out.clone(), data, cluster) { .Ok(s) => s, .Err(Failure { why }) => { say("suite: $why"); return 1 } }
+    let fine = true
+    for part in parts.clone() {
+        let started = std.sys.Clock.now()
+        let opts = part_options(part.clone())
+        opts.push("--keys")
+        opts.push(servers.keys.clone())
+        let server = match try Servers.start(servers, part.clone(), opts) { .Ok(s) => s, .Err(Failure { why }) => { say("  FAILED: $why"); fine = false; continue } }
+        if part == "security" {
+            let summary = run_security(server, out.clone(), only.clone())
+            if summary.failed > 0 { fine = false }
+        } else if part == "clients" {
+            let summary = run_clients(server, out.clone(), only.clone())
+            if summary.failed > 0 { fine = false }
+        } else {
+            say("suite: $part is not wired yet")
+            fine = false
+        }
+        let trouble = stop_server(move server)
+        if !trouble.is_empty() { say("  FAILED: $trouble"); fine = false }
+        let secs = (std.sys.Clock.now() - started) / 1_000_000_000
+        say("  $secs s, logs in $out")
+    }
+    if fine { 0 } else { 1 }
+}
+
+pub fn main() -> u8 needs { std.sys.Host, std.sys.Threads } {
+    let a = std.os.args()
+    if a.is_empty() { say("suite [s3|security|clients] [-k TEXT] [--data] [--cluster] [--binary PATH] [--accept] [--out DIR]"); return 2 }
+    if a[0] == "planted-security" || a[0] == "planted-attack" {
+        say("suite: ${a[0]} is not wired yet")
+        return 2
+    }
+    normal_main(a)
+}

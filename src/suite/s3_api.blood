@@ -1,0 +1,422 @@
+namespace suite
+
+pub fn enc_component(s: str) -> str {
+    let out = ""
+    std.enc.push_percent(mut out, s, .Component)
+    out
+}
+
+pub fn enc_path(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let plain = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '.' || c == '_' || c == '~' || c == '/'
+        if plain {
+            out.push_byte(c)
+        } else {
+            out.push_byte('%')
+            out.push_byte(std.enc.hex_digit_upper(c.to_u64() / 16))
+            out.push_byte(std.enc.hex_digit_upper(c.to_u64() % 16))
+        }
+    }
+    out.to_str() ?? ""
+}
+
+fn query_of(pairs: Vec<(str, str)>) -> str {
+    let out = ""
+    for i in 0..pairs.len() {
+        if i > 0 { out.push("&") }
+        out.push("${enc_component(pairs[i].0)}=${enc_component(pairs[i].1)}")
+    }
+    out
+}
+
+fn target_of(bucket: str, query: str = "") -> str {
+    let t = "/${enc_component(bucket)}"
+    if !query.is_empty() { t.push("?$query") }
+    t
+}
+
+fn target_key(bucket: str, key: str, query: str = "") -> str {
+    let t = "/${enc_component(bucket)}/${enc_path(key)}"
+    if !query.is_empty() { t.push("?$query") }
+    t
+}
+
+pub fn xml_escape(s: str) -> str {
+    let out = s.replace("&", "&amp;")
+    let out = out.replace("<", "&lt;")
+    let out = out.replace(">", "&gt;")
+    out
+}
+
+pub struct Api { pub url: str, pub key: Key }
+
+pub fn api_of(url: str, key: Key) -> Api { Api { url: url.clone(), key: key.clone() } }
+
+pub struct GetOpts {
+    pub version_id: str = ""
+    pub range: str = ""
+    pub sse_customer_key: Vec<u8> = []
+    pub sse_customer_algorithm: str = ""
+}
+
+pub struct DeleteOpts {
+    pub version_id: str = ""
+    pub bypass: bool = false
+}
+
+pub struct PutOpts {
+    pub content_type: str = ""
+    pub sse_customer_key: Vec<u8> = []
+    pub sse_customer_algorithm: str = ""
+    pub server_side_encryption: str = ""
+    pub object_lock_mode: str = ""
+    pub object_lock_retain_until: str = ""
+    pub object_lock_legal_hold: str = ""
+    pub if_none_match: str = ""
+    pub extra: Vec<(str, str)> = []
+}
+
+pub struct ListOpts {
+    pub prefix: str = ""
+    pub delimiter: str = ""
+    pub max_keys: u64 = 0
+}
+
+pub fn Api.request(a: Api, method: str, target: str, headers: Vec<(str, str)> = [], body: Vec<u8> = []) -> Answer needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    let hs: Vec<(str, str)> = []
+    for x in headers { hs.push(x.clone()) }
+    if !a.key.token.is_empty() { hs.push(("x-amz-security-token", a.key.token.clone())) }
+    let h = sign(method, a.url, target, a.key, hs, sha256_hex(body), 0)
+    send(method, a.url, target, h, body)
+}
+
+pub fn Api.signed_post(a: Api, method: str, target: str, headers: Vec<(str, str)> = [], body: Vec<u8> = []) -> Answer needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    a.request(method, target, headers, body)
+}
+
+// ---- S3 buckets ----
+
+pub fn Api.create_bucket(a: Api, bucket: str, lock: bool = false) -> Answer needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    let h: Vec<(str, str)> = []
+    if lock { h.push(("x-amz-bucket-object-lock-enabled", "true")) }
+    a.request("PUT", target_of(bucket), h, [])
+}
+
+pub fn Api.delete_bucket(a: Api, bucket: str) -> Answer needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    a.request("DELETE", target_of(bucket), [], [])
+}
+
+pub fn Api.list_buckets(a: Api) -> Answer needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    a.request("GET", "/", [], [])
+}
+
+// ---- S3 objects ----
+
+pub fn Api.put_object(a: Api, bucket: str, key: str, body: Vec<u8> = [], opts: PutOpts = PutOpts {}) -> Answer needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    let h: Vec<(str, str)> = []
+    if !opts.content_type.is_empty() { h.push(("content-type", opts.content_type.clone())) }
+    if !opts.sse_customer_key.is_empty() {
+        let alg = if opts.sse_customer_algorithm.is_empty() { "AES256" } else { opts.sse_customer_algorithm.clone() }
+        h.push(("x-amz-server-side-encryption-customer-algorithm", alg))
+        h.push(("x-amz-server-side-encryption-customer-key", base64(opts.sse_customer_key.view_of())))
+        h.push(("x-amz-server-side-encryption-customer-key-md5", base64(std.crypto.md5(opts.sse_customer_key.view_of()))))
+    }
+    if !opts.server_side_encryption.is_empty() { h.push(("x-amz-server-side-encryption", opts.server_side_encryption.clone())) }
+    if !opts.object_lock_mode.is_empty() { h.push(("x-amz-object-lock-mode", opts.object_lock_mode.clone())) }
+    if !opts.object_lock_retain_until.is_empty() { h.push(("x-amz-object-lock-retain-until-date", opts.object_lock_retain_until.clone())) }
+    if !opts.object_lock_legal_hold.is_empty() { h.push(("x-amz-object-lock-legal-hold", opts.object_lock_legal_hold.clone())) }
+    if !opts.if_none_match.is_empty() { h.push(("if-none-match", opts.if_none_match.clone())) }
+    for x in opts.extra { h.push(x.clone()) }
+    a.request("PUT", target_key(bucket, key), h, body)
+}
+
+pub fn Api.get_object(a: Api, bucket: str, key: str, opts: GetOpts = GetOpts {}) -> Answer needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    let q: Vec<(str, str)> = []
+    if !opts.version_id.is_empty() { q.push(("versionId", opts.version_id.clone())) }
+    let h: Vec<(str, str)> = []
+    if !opts.range.is_empty() { h.push(("range", opts.range.clone())) }
+    if !opts.sse_customer_key.is_empty() {
+        let alg = if opts.sse_customer_algorithm.is_empty() { "AES256" } else { opts.sse_customer_algorithm.clone() }
+        h.push(("x-amz-server-side-encryption-customer-algorithm", alg))
+        h.push(("x-amz-server-side-encryption-customer-key", base64(opts.sse_customer_key.view_of())))
+        h.push(("x-amz-server-side-encryption-customer-key-md5", base64(std.crypto.md5(opts.sse_customer_key.view_of()))))
+    }
+    a.request("GET", target_key(bucket, key, query_of(q)), h, [])
+}
+
+pub fn Api.head_object(a: Api, bucket: str, key: str, opts: GetOpts = GetOpts {}) -> Answer needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    let q: Vec<(str, str)> = []
+    if !opts.version_id.is_empty() { q.push(("versionId", opts.version_id.clone())) }
+    let h: Vec<(str, str)> = []
+    if !opts.sse_customer_key.is_empty() {
+        let alg = if opts.sse_customer_algorithm.is_empty() { "AES256" } else { opts.sse_customer_algorithm.clone() }
+        h.push(("x-amz-server-side-encryption-customer-algorithm", alg))
+        h.push(("x-amz-server-side-encryption-customer-key", base64(opts.sse_customer_key.view_of())))
+        h.push(("x-amz-server-side-encryption-customer-key-md5", base64(std.crypto.md5(opts.sse_customer_key.view_of()))))
+    }
+    a.request("HEAD", target_key(bucket, key, query_of(q)), h, [])
+}
+
+pub fn Api.delete_object(a: Api, bucket: str, key: str, opts: DeleteOpts = DeleteOpts {}) -> Answer needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    let q: Vec<(str, str)> = []
+    if !opts.version_id.is_empty() { q.push(("versionId", opts.version_id.clone())) }
+    let h: Vec<(str, str)> = []
+    if opts.bypass { h.push(("x-amz-bypass-governance-retention", "true")) }
+    a.request("DELETE", target_key(bucket, key, query_of(q)), h, [])
+}
+
+pub fn Api.delete_objects(a: Api, bucket: str, objects: Vec<(str, str)>, bypass: bool = false) -> Answer needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    let body = "<Delete xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">"
+    for o in objects {
+        body.push("<Object><Key>${xml_escape(o.0)}</Key>")
+        if !o.1.is_empty() { body.push("<VersionId>${xml_escape(o.1)}</VersionId>") }
+        body.push("</Object>")
+    }
+    body.push("</Delete>")
+    let bytes = std.bytes.of_str(body)
+    let h: Vec<(str, str)> = [("content-md5", md5_b64(bytes)), ("content-type", "application/xml")]
+    if bypass { h.push(("x-amz-bypass-governance-retention", "true")) }
+    a.request("POST", target_of(bucket, "delete"), h, bytes)
+}
+
+pub fn Api.copy_object(a: Api, bucket: str, key: str, copy_source: str) -> Answer needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    let h: Vec<(str, str)> = [("x-amz-copy-source", copy_source.clone())]
+    a.request("PUT", target_key(bucket, key), h, [])
+}
+
+pub fn Api.list_objects_v2(a: Api, bucket: str, opts: ListOpts = ListOpts {}) -> Answer needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    let q: Vec<(str, str)> = [("list-type", "2")]
+    if !opts.prefix.is_empty() { q.push(("prefix", opts.prefix.clone())) }
+    if !opts.delimiter.is_empty() { q.push(("delimiter", opts.delimiter.clone())) }
+    if opts.max_keys > 0 { q.push(("max-keys", "${opts.max_keys}")) }
+    a.request("GET", target_of(bucket, query_of(q)), [], [])
+}
+
+// ---- multipart ----
+
+pub fn Api.create_multipart_upload(a: Api, bucket: str, key: str) -> Answer needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    a.request("POST", target_key(bucket, key, "uploads"), [], [])
+}
+
+pub fn upload_id(a: Answer) -> str { xml_between(Answer.text(a), "<UploadId>", "</UploadId>") }
+
+pub fn Api.upload_part(a: Api, bucket: str, key: str, upload: str, part: u64, body: Vec<u8>) -> Answer needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    let q = query_of([("partNumber", "$part"), ("uploadId", upload.clone())])
+    a.request("PUT", target_key(bucket, key, q), [], body)
+}
+
+pub fn Api.upload_part_copy(a: Api, bucket: str, key: str, upload: str, part: u64, copy_source: str) -> Answer needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    let q = query_of([("partNumber", "$part"), ("uploadId", upload.clone())])
+    a.request("PUT", target_key(bucket, key, q), [("x-amz-copy-source", copy_source.clone())], [])
+}
+
+pub fn Api.complete_multipart_upload(a: Api, bucket: str, key: str, upload: str, parts: Vec<(u64, str)>) -> Answer needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    let body = "<CompleteMultipartUpload xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">"
+    for p in parts { body.push("<Part><ETag>${xml_escape(p.1)}</ETag><PartNumber>${p.0}</PartNumber></Part>") }
+    body.push("</CompleteMultipartUpload>")
+    let bytes = std.bytes.of_str(body)
+    a.request("POST", target_key(bucket, key, query_of([("uploadId", upload.clone())])), [("content-type", "application/xml")], bytes)
+}
+
+// ---- bucket settings and object locks ----
+
+pub fn Api.put_bucket_versioning(a: Api, bucket: str, status: str) -> Answer needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    let body = std.bytes.of_str("<VersioningConfiguration xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Status>${xml_escape(status)}</Status></VersioningConfiguration>")
+    a.request("PUT", target_of(bucket, "versioning"), [("content-type", "application/xml")], body)
+}
+
+pub fn Api.put_bucket_policy(a: Api, bucket: str, policy: str) -> Answer needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    a.request("PUT", target_of(bucket, "policy"), [("content-type", "application/json")], std.bytes.of_str(policy))
+}
+
+pub fn Api.put_object_retention(a: Api, bucket: str, key: str, version_id: str, mode: str, until: str, bypass: bool = false) -> Answer needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    let q: Vec<(str, str)> = []
+    if !version_id.is_empty() { q.push(("versionId", version_id.clone())) }
+    let query = if q.is_empty() { "retention" } else { "retention&${query_of(q)}" }
+    let body = std.bytes.of_str("<Retention xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Mode>${xml_escape(mode)}</Mode><RetainUntilDate>${xml_escape(until)}</RetainUntilDate></Retention>")
+    let h: Vec<(str, str)> = [("content-type", "application/xml")]
+    if bypass { h.push(("x-amz-bypass-governance-retention", "true")) }
+    a.request("PUT", target_key(bucket, key, query), h, body)
+}
+
+pub fn Api.put_object_legal_hold(a: Api, bucket: str, key: str, version_id: str, status: str) -> Answer needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    let q: Vec<(str, str)> = []
+    if !version_id.is_empty() { q.push(("versionId", version_id.clone())) }
+    let query = if q.is_empty() { "legal-hold" } else { "legal-hold&${query_of(q)}" }
+    let body = std.bytes.of_str("<LegalHold xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Status>${xml_escape(status)}</Status></LegalHold>")
+    a.request("PUT", target_key(bucket, key, query), [("content-type", "application/xml")], body)
+}
+
+// ---- extractors ----
+
+pub fn version_id(a: Answer) -> str { a.header_or("x-amz-version-id", "") }
+pub fn etag(a: Answer) -> str { a.header_or("etag", "") }
+
+pub fn list_keys(a: Answer) -> Vec<str> {
+    let out: Vec<str> = []
+    let text = Answer.text(a)
+    for block in xml_all(text, "<Contents>", "</Contents>") {
+        let k = xml_between(block, "<Key>", "</Key>")
+        out.push(xml_unescape(k))
+    }
+    out
+}
+
+pub fn first_etag(a: Answer) -> str {
+    let text = Answer.text(a)
+    let blocks = xml_all(text, "<Contents>", "</Contents>")
+    if blocks.is_empty() { return "" }
+    xml_unescape(xml_between(blocks[0], "<ETag>", "</ETag>"))
+}
+
+pub fn delete_error_codes(a: Answer) -> Vec<str> {
+    let out: Vec<str> = []
+    let text = Answer.text(a)
+    for block in xml_all(text, "<Error>", "</Error>") { out.push(xml_between(block, "<Code>", "</Code>")) }
+    out
+}
+
+// ---- IAM and STS ----
+
+pub fn Api.iam(a: Api, action: str, params: Vec<(str, str)>) -> Answer needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    let sts = action == "AssumeRole" || action == "GetSessionToken" || action == "GetCallerIdentity"
+    let service = if sts { "sts" } else { "iam" }
+    let version = if sts { "2011-06-15" } else { "2010-05-08" }
+    let pairs: Vec<(str, str)> = [("Action", action.clone()), ("Version", version.clone())]
+    for p in params { pairs.push(p.clone()) }
+    let form = query_of(pairs)
+    let body = std.bytes.of_str(form)
+    let h: Vec<(str, str)> = [("content-type", "application/x-www-form-urlencoded; charset=utf-8")]
+    let signed = sign_service("POST", a.url, "/", a.key, h, sha256_hex(body), 0, service)
+    send("POST", a.url, "/", signed, body)
+}
+
+pub fn create_user(url: str, root: Key, name: str) -> Answer needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    api_of(url, root).iam("CreateUser", [("UserName", name.clone())])
+}
+
+pub fn put_user_policy(url: str, root: Key, user: str, policy_name: str, policy: str) -> Answer needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    api_of(url, root).iam("PutUserPolicy", [("UserName", user.clone()), ("PolicyName", policy_name.clone()), ("PolicyDocument", policy.clone())])
+}
+
+pub fn create_access_key(url: str, root: Key, user: str) -> Answer needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    api_of(url, root).iam("CreateAccessKey", [("UserName", user.clone())])
+}
+
+pub fn update_access_key(url: str, root: Key, user: str, access_id: str, status: str) -> Answer needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    api_of(url, root).iam("UpdateAccessKey", [("UserName", user.clone()), ("AccessKeyId", access_id.clone()), ("Status", status.clone())])
+}
+
+pub fn list_users(url: str, root: Key) -> Answer needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    api_of(url, root).iam("ListUsers", [])
+}
+
+pub fn assume_role(url: str, root: Key, role_arn: str, session_name: str, policy: str) -> Answer needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    api_of(url, root).iam("AssumeRole", [("RoleArn", role_arn.clone()), ("RoleSessionName", session_name.clone()), ("Policy", policy.clone())])
+}
+
+pub fn user_id(a: Answer) -> str { xml_between(Answer.text(a), "<UserId>", "</UserId>") }
+
+pub fn access_key_id(a: Answer) -> str {
+    let text = Answer.text(a)
+    let all = xml_all(text, "<AccessKeyId>", "</AccessKeyId>")
+    if all.is_empty() { return "" }
+    all[0].clone()
+}
+
+pub fn secret_access_key(a: Answer) -> str {
+    let text = Answer.text(a)
+    let all = xml_all(text, "<SecretAccessKey>", "</SecretAccessKey>")
+    if all.is_empty() { return "" }
+    all[0].clone()
+}
+
+pub fn session_token(a: Answer) -> str {
+    let text = Answer.text(a)
+    let all = xml_all(text, "<SessionToken>", "</SessionToken>")
+    if all.is_empty() { return "" }
+    all[0].clone()
+}
+
+pub fn user_list(a: Answer) -> Vec<str> {
+    let out: Vec<str> = []
+    let text = Answer.text(a)
+    for block in xml_all(text, "<member>", "</member>") { out.push(xml_between(block, "<UserName>", "</UserName>")) }
+    out
+}
+
+// ---- presigned POST forms ----
+
+pub fn cond_range(lo: u64, hi: u64) -> str { "[\"content-length-range\", $lo, $hi]" }
+
+pub fn cond_field(name: str, value: str) -> str { "{${json_quote(name)}:${json_quote(value)}}" }
+
+pub fn Api.presigned_post(a: Api, bucket: str, key: str, fields: Vec<(str, str)> = [], conditions: Vec<str> = [], expires: i64 = 60) -> Vec<(str, str)> needs { std.sys.Clock } {
+    let when = now_secs()
+    let stamp = stamp_of(when)
+    let day = day_of(when)
+    let scope = "$day/us-east-1/s3/aws4_request"
+    let credential = "${a.key.access}/$scope"
+    let conds: Vec<str> = []
+    for c in conditions { conds.push(c.clone()) }
+    conds.push("{${json_quote("bucket")}:${json_quote(bucket)}}")
+    conds.push("{${json_quote("key")}:${json_quote(key)}}")
+    conds.push("{${json_quote("x-amz-algorithm")}:${json_quote("AWS4-HMAC-SHA256")}}")
+    conds.push("{${json_quote("x-amz-credential")}:${json_quote(credential)}}")
+    conds.push("{${json_quote("x-amz-date")}:${json_quote(stamp)}}")
+    let policy_json = "{${json_quote("expiration")}:${json_quote(iso_of(when + expires))},${json_quote("conditions")}:[${std.text.join(conds, ",")}]}"
+    let policy_b64 = base64(std.bytes.of_str(policy_json))
+    let sig = std.enc.hex_str(std.crypto.hmac_sha256(signing_key(a.key.secret, day), std.bytes.of_str(policy_b64)))
+    let out: Vec<(str, str)> = []
+    for f in fields { out.push(f.clone()) }
+    out.push(("key", key.clone()))
+    out.push(("x-amz-algorithm", "AWS4-HMAC-SHA256"))
+    out.push(("x-amz-credential", credential))
+    out.push(("x-amz-date", stamp))
+    out.push(("policy", policy_b64))
+    out.push(("x-amz-signature", sig))
+    out
+}
+
+pub fn post_multipart(url: str, bucket: str, fields: Vec<(str, str)>, filename: str, data: Vec<u8>) -> Answer needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    let boundary = "----bs3suiteboundary7MA4YWxkTrZu0gW"
+    let body = std.bytes.Bytes.new()
+    for f in fields {
+        body.push_str("--$boundary\r\nContent-Disposition: form-data; name=\"${f.0}\"\r\n\r\n${f.1}\r\n")
+    }
+    body.push_str("--$boundary\r\nContent-Disposition: form-data; name=\"file\"; filename=\"${filename}\"\r\nContent-Type: application/octet-stream\r\n\r\n")
+    body.push_bytes(data)
+    body.push_str("\r\n--$boundary--\r\n")
+    let h: Vec<(str, str)> = [("content-type", "multipart/form-data; boundary=$boundary")]
+    send("POST", url, target_of(bucket), h, body.into_vec())
+}
+
+// ---- policy builders ----
+
+pub fn policy_of(rules: Vec<str>) -> str {
+    "{\"Version\":\"2012-10-17\",\"Statement\":[${std.text.join(rules, ",")}]}"
+}
+
+pub fn rule(effect: str, actions: Vec<str>, resources: Vec<str>, condition: str = "", principal: str = "") -> str {
+    let acts = ""
+    if actions.len() == 1 { acts = json_quote(actions[0]) } else {
+        let parts: Vec<str> = []
+        for a in actions { parts.push(json_quote(a)) }
+        acts = "[${std.text.join(parts, ",")}]"
+    }
+    let res = ""
+    if resources.len() == 1 { res = json_quote(resources[0]) } else {
+        let parts: Vec<str> = []
+        for r in resources { parts.push(json_quote(r)) }
+        res = "[${std.text.join(parts, ",")}]"
+    }
+    let cond = if condition.is_empty() { "" } else { ",\"Condition\":$condition" }
+    let who = if principal.is_empty() { "" } else { ",\"Principal\":${json_quote(principal)}" }
+    "{\"Effect\":${json_quote(effect)}$who,\"Action\":$acts,\"Resource\":$res$cond}"
+}
+
+pub fn arn(bucket: str, key: str = "") -> str {
+    if key.is_empty() { "arn:aws:s3:::$bucket" } else { "arn:aws:s3:::$bucket/$key" }
+}

@@ -1,0 +1,593 @@
+namespace suite
+
+pub struct ClientTest {
+    pub url: str,
+    pub home: str,
+    pub key: Key,
+    pub bucket: str,
+}
+
+fn path_entries() -> str needs { std.sys.Env } {
+    std.sys.Env.var("PATH") ?? "/usr/local/bin:/usr/bin:/bin"
+}
+
+fn client_env(c: ClientTest, extra: Vec<(str, str)>) -> Vec<(str, str)> needs { std.sys.Env } {
+    let base: Vec<(str, str)> = [
+        ("HOME", c.home.clone()),
+        ("PATH", path_entries()),
+        ("TMPDIR", c.home.clone()),
+        ("LANG", "C.UTF-8".clone()),
+        ("AWS_ACCESS_KEY_ID", c.key.access.clone()),
+        ("AWS_SECRET_ACCESS_KEY", c.key.secret.clone()),
+        ("AWS_DEFAULT_REGION", REGION.clone()),
+        ("AWS_ENDPOINT_URL", c.url.clone()),
+        ("AWS_EC2_METADATA_DISABLED", "true".clone()),
+        ("AWS_MAX_ATTEMPTS", "1".clone()),
+    ]
+    let out: Vec<(str, str)> = []
+    for p in base { out.push(p.clone()) }
+    for e in extra {
+        let at: Option<u64> = .None
+        for i in 0..out.len() { if out[i].0 == e.0 { at = .Some(i) } }
+        if at is .Some(i) { out[i].1 = e.1.clone() } else { out.push(e.clone()) }
+    }
+    out
+}
+
+fn tail(s: str, n: u64) -> str {
+    if s.len() <= n { return s.clone() }
+    let at = s.floor_char_boundary(s.len() - n)
+    s[at..].clone()
+}
+
+fn need_program(program: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    std.sys.which(program, .BinaryOnly).is_some()
+}
+
+fn run_prog(c: ClientTest, args: Vec<str>, extra_env: Vec<(str, str)>, ok: bool = true, cwd: str = "") -> str needs { std.sys.Host } fails { Failure } {
+    if args.is_empty() { fail Failure { why: "empty command" } }
+    let cmd = std.sys.command(args[0].clone())
+    for i in 1..args.len() { std.sys.arg(mut cmd, args[i].clone()) }
+    std.sys.in_dir(mut cmd, if cwd.is_empty() { c.home.clone() } else { cwd.clone() })
+    let env = client_env(c, extra_env)
+    let entries: Vec<str> = []
+    for e in env { entries.push("${e.0}=${e.1}") }
+    cmd.env = .Some(entries)
+    cmd.timeout_ns = 100_000_000_000
+    let out = try { std.sys.Process.run_status(cmd)? } catch { e => fail Failure { why: "run ${args[0]}: $e" } }
+    let code: u8 = match out.status {
+        .Code { code } => code,
+        _ => 255,
+    }
+    let okay = code == 0 && !out.timed_out
+    if okay != ok {
+        let head = if args.len() > 4 { "${args[0]} ${args[1]} ${args[2]} ${args[3]}" } else { std.text.join(args.clone(), " ") }
+        fail Failure { why: "$head: status $code\n${tail(out.stdout, 1500)}\n${tail(out.stderr, 1500)}" }
+    }
+    out.stdout
+}
+
+fn write_file(path: str, data: Vec<u8>) needs { std.sys.Fs } fails { Failure } {
+    let slash = path.rfind("/") ?? path.len()
+    if slash > 0 && slash < path.len() {
+        let parent = path[..slash].clone()
+        let _ = try { std.sys.Fs.make_dir_all(parent)? } catch { e => fail Failure { why: "mkdir for $path: $e" } }
+    }
+    try { std.sys.Fs.write(path.clone(), data)? } catch { e => fail Failure { why: "write $path: $e" } }
+}
+
+fn make_tree(home: str) -> str needs { std.sys.Host } fails { Failure } {
+    let d = "$home/tree"
+    let x = try { std.sys.Random.bytes(70_000)? } catch { _ => fail Failure { why: "no random bytes" } }
+    let big = try { std.sys.Random.bytes(20 * 1024 * 1024 + 3)? } catch { _ => fail Failure { why: "no random bytes" } }
+    let files: Vec<(str, Vec<u8>)> = [
+        ("empty", []),
+        ("one", std.bytes.of_str("1")),
+        ("dir/a b+c&d=e.txt", std.bytes.of_str("odd name")),
+        ("dir/é ü.txt", std.bytes.of_str("ünï")),
+        ("dir/deep/er/x", x),
+        ("big.bin", big),
+    ]
+    let when = std.time.Timestamp { ns: 1_700_000_000_000_000_000 }
+    for (name, data) in files {
+        let p = "$d/$name"
+        write_file(p.clone(), data)?;
+        let _ = try { std.sys.Fs.set_times(p.clone(), .At { value: when }, .At { value: when })? } catch { _ => () }
+    }
+    d
+}
+
+fn collect_files(base: str, rel: str, mut out: Vec<(str, Vec<u8>)>) needs { std.sys.Fs } {
+    let dir = if rel.is_empty() { base.clone() } else { "$base/$rel" }
+    let entries = std.sys.Fs.list(dir) ?? []
+    for e in entries {
+        let r = if rel.is_empty() { e.name.clone() } else { "$rel/${e.name}" }
+        if e.kind is .Dir {
+            collect_files(base, r, mut out)
+        } else if e.kind is .File {
+            let data = std.sys.Fs.read("$base/$r") ?? []
+            out.push((move r, move data))
+        }
+    }
+}
+
+fn files_of(base: str) -> Vec<(str, Vec<u8>)> needs { std.sys.Fs } {
+    let out: Vec<(str, Vec<u8>)> = []
+    collect_files(base, "", mut out)
+    out.sort_by { a, b => a.0.cmp(b.0) }
+    out
+}
+
+fn same(a: str, b: str) -> bool needs { std.sys.Fs } {
+    let x = files_of(a)
+    let y = files_of(b)
+    if x.len() != y.len() { return false }
+    for i in 0..x.len() {
+        if x[i].0 != y[i].0 { return false }
+        if x[i].1 != y[i].1 { return false }
+    }
+    true
+}
+
+fn same_or_fail(a: str, b: str) needs { std.sys.Fs } fails { Failure } {
+    if !same(a.clone(), b.clone()) { fail Failure { why: "$a and $b differ" } }
+}
+
+fn test_aws(c: ClientTest) needs { std.sys.Host } fails { Failure } {
+    if !need_program("aws") { fail Failure { why: "skip: aws is not installed" } }
+    let tree = make_tree(c.home.clone())?
+    let b = "s3://${c.bucket}"
+    run_prog(c, ["aws", "s3", "mb", b.clone()], [], true)?
+    run_prog(c, ["aws", "s3", "sync", tree.clone(), "$b/t"], [], true)?
+    run_prog(c, ["aws", "s3", "sync", "$b/t", "${c.home}/back"], [], true)?
+    same_or_fail(tree.clone(), "${c.home}/back")?
+    let again = run_prog(c, ["aws", "s3", "sync", tree.clone(), "$b/t"], [], true)?
+    must(again.is_empty(), "a second sync found something to do")?
+    let listed = run_prog(c, ["aws", "s3", "ls", "--recursive", b.clone()], [], true)?
+    must(listed.contains("20971523"), "big.bin size missing from ls")?
+    run_prog(c, ["aws", "s3", "cp", "$b/t/big.bin", "$b/copy.bin"], [], true)?
+    run_prog(c, ["aws", "s3", "mv", "$b/copy.bin", "$b/moved.bin"], [], true)?
+    run_prog(c, ["aws", "s3", "cp", "$b/moved.bin", "${c.home}/moved.bin"], [], true)?
+    let got = try { std.sys.Fs.read("${c.home}/moved.bin")? } catch { e => fail Failure { why: "$e" } }
+    let want = try { std.sys.Fs.read("$tree/big.bin")? } catch { e => fail Failure { why: "$e" } }
+    must(got == want, "moved.bin differs")?
+    run_prog(c, ["aws", "configure", "set", "default.s3.signature_version", "s3v4"], [], true)?
+    let url = run_prog(c, ["aws", "s3", "presign", "$b/t/one"], [], true)?.trim().clone()
+    let fetched = run_prog(c, ["curl", "-sf", url], [], true)?
+    must(fetched == "1", "presigned download body")?
+    run_prog(c, ["aws", "s3api", "put-bucket-versioning", "--bucket", c.bucket.clone(), "--versioning-configuration", "Status=Enabled"], [], true)?
+    run_prog(c, ["aws", "s3api", "put-object-tagging", "--bucket", c.bucket.clone(), "--key", "t/one", "--tagging", "TagSet=[{Key=a,Value=b}]"], [], true)?
+    let tags = run_prog(c, ["aws", "s3api", "get-object-tagging", "--bucket", c.bucket.clone(), "--key", "t/one"], [], true)?
+    let flat = tags.replace(" ", "").replace("\n", "").replace("\t", "")
+    must(flat.contains("\"TagSet\"") && flat.contains("\"Key\":\"a\"") && flat.contains("\"Value\":\"b\""), "object tags")?
+    run_prog(c, ["aws", "s3", "rm", "--recursive", b.clone()], [], true)?
+    let empty = run_prog(c, ["aws", "s3", "ls", b.clone()], [], true)?
+    must(empty.is_empty(), "bucket not empty after rm")?
+    let _ = run_prog(c, ["aws", "s3", "cp", "$b/t/one", "x"], [], false)?;
+}
+
+fn test_mc(c: ClientTest) needs { std.sys.Host } fails { Failure } {
+    if !need_program("mc") { fail Failure { why: "skip: mc is not installed" } }
+    let tree = make_tree(c.home.clone())?
+    let env: Vec<(str, str)> = [
+        ("MC_HOST_s0", c.url.replace("http://", "http://${c.key.access}:${c.key.secret}@")),
+        ("MC_CONFIG_DIR", "${c.home}/mc"),
+    ]
+    let b = "s0/${c.bucket}"
+    run_prog(c, ["mc", "--quiet", "mb", b.clone()], env.clone(), true)?
+    run_prog(c, ["mc", "--quiet", "mirror", tree.clone(), "$b/t"], env.clone(), true)?
+    run_prog(c, ["mc", "--quiet", "mirror", "$b/t", "${c.home}/back"], env.clone(), true)?
+    same_or_fail(tree.clone(), "${c.home}/back")?
+    let diff = run_prog(c, ["mc", "--quiet", "diff", tree.clone(), "$b/t"], env.clone(), true)?
+    must(diff.is_empty(), "mc diff")?
+    let ls = run_prog(c, ["mc", "--quiet", "ls", "--recursive", b.clone()], env.clone(), true)?
+    must(ls.contains("big.bin"), "mc ls big.bin")?
+    let cat = run_prog(c, ["mc", "--quiet", "cat", "$b/t/one"], env.clone(), true)?
+    must(cat == "1", "mc cat")?
+    run_prog(c, ["mc", "--quiet", "stat", "$b/t/big.bin"], env.clone(), true)?
+    run_prog(c, ["mc", "--quiet", "cp", "$b/t/big.bin", "$b/copy.bin"], env.clone(), true)?
+    run_prog(c, ["mc", "--quiet", "version", "enable", b.clone()], env.clone(), true)?
+    run_prog(c, ["mc", "--quiet", "tag", "set", "$b/t/one", "a=b"], env.clone(), true)?
+    run_prog(c, ["mc", "--quiet", "ilm", "rule", "add", "--expire-days", "30", b.clone()], env.clone(), true)?
+    run_prog(c, ["mc", "--quiet", "anonymous", "set", "download", b.clone()], env.clone(), true)?
+    let anon = run_prog(c, ["curl", "-sf", "${c.url}/${c.bucket}/t/one"], [], true)?
+    must(anon == "1", "anonymous download")?
+    run_prog(c, ["mc", "--quiet", "anonymous", "set", "none", b.clone()], env.clone(), true)?
+    run_prog(c, ["curl", "-sf", "${c.url}/${c.bucket}/t/one"], [], false)?
+    run_prog(c, ["mc", "--quiet", "rm", "--recursive", "--force", "--versions", b.clone()], env.clone(), true)?
+    let _ = run_prog(c, ["mc", "--quiet", "rb", b], env.clone(), true)?;
+}
+
+fn test_rclone(c: ClientTest) needs { std.sys.Host } fails { Failure } {
+    if !need_program("rclone") { fail Failure { why: "skip: rclone is not installed" } }
+    let tree = make_tree(c.home.clone())?
+    let env: Vec<(str, str)> = [
+        ("RCLONE_CONFIG_S0_TYPE", "s3".clone()),
+        ("RCLONE_CONFIG_S0_PROVIDER", "Minio".clone()),
+        ("RCLONE_CONFIG_S0_ENDPOINT", c.url.clone()),
+        ("RCLONE_CONFIG_S0_ACCESS_KEY_ID", c.key.access.clone()),
+        ("RCLONE_CONFIG_S0_SECRET_ACCESS_KEY", c.key.secret.clone()),
+        ("RCLONE_S3_UPLOAD_CUTOFF", "8M".clone()),
+        ("RCLONE_S3_CHUNK_SIZE", "5M".clone()),
+        ("RCLONE_RETRIES", "1".clone()),
+        ("RCLONE_LOW_LEVEL_RETRIES", "1".clone()),
+    ]
+    let b = "s0:${c.bucket}"
+    run_prog(c, ["rclone", "mkdir", b.clone()], env.clone(), true)?
+    run_prog(c, ["rclone", "sync", tree.clone(), "$b/t"], env.clone(), true)?
+    run_prog(c, ["rclone", "check", "--download", tree.clone(), "$b/t"], env.clone(), true)?
+    run_prog(c, ["rclone", "sync", "$b/t", "${c.home}/back"], env.clone(), true)?
+    same_or_fail(tree.clone(), "${c.home}/back")?
+    run_prog(c, ["rclone", "copy", "$b/t", "$b/u"], env.clone(), true)?
+    run_prog(c, ["rclone", "check", "$b/t", "$b/u"], env.clone(), true)?
+    let _ = try { std.sys.Fs.remove("$tree/one")? } catch { e => fail Failure { why: "$e" } }
+    run_prog(c, ["rclone", "sync", tree.clone(), "$b/t"], env.clone(), true)?
+    let lsf = run_prog(c, ["rclone", "lsf", "$b/t"], env.clone(), true)?
+    must(!lsf.split_whitespace().contains("one".clone()), "rclone removed one")?
+    let _ = run_prog(c, ["rclone", "purge", b], env.clone(), true)?;
+}
+
+fn test_restic(c: ClientTest) needs { std.sys.Host } fails { Failure } {
+    if !need_program("restic") { fail Failure { why: "skip: restic is not installed" } }
+    let tree = make_tree(c.home.clone())?
+    let env: Vec<(str, str)> = [
+        ("RESTIC_REPOSITORY", "s3:${c.url}/${c.bucket}"),
+        ("RESTIC_PASSWORD", "test".clone()),
+        ("RESTIC_CACHE_DIR", "${c.home}/cache"),
+    ]
+    run_prog(c, ["restic", "init"], env.clone(), true)?
+    run_prog(c, ["restic", "backup", tree.clone()], env.clone(), true)?
+    write_file("$tree/one", std.bytes.of_str("changed"))?
+    run_prog(c, ["restic", "backup", tree.clone()], env.clone(), true)?
+    run_prog(c, ["restic", "check", "--read-data"], env.clone(), true)?
+    run_prog(c, ["restic", "restore", "latest", "--target", "${c.home}/back"], env.clone(), true)?
+    let restored = "${c.home}/back$tree"
+    same_or_fail(tree.clone(), restored)?
+    run_prog(c, ["restic", "forget", "--keep-last", "1", "--prune"], env.clone(), true)?
+    let _ = run_prog(c, ["restic", "check", "--read-data"], env.clone(), true)?;
+}
+
+fn test_s3cmd(c: ClientTest) needs { std.sys.Host } fails { Failure } {
+    if !need_program("s3cmd") { fail Failure { why: "skip: s3cmd is not installed" } }
+    let tree = make_tree(c.home.clone())?
+    let host = parse_url(c.url).hostport
+    let base: Vec<str> = ["s3cmd", "--access_key=${c.key.access}", "--secret_key=${c.key.secret}", "--host=$host", "--host-bucket=$host", "--no-ssl", "--no-progress", "--multipart-chunk-size-mb=5", "--max-retries=1"]
+    let b = "s3://${c.bucket}"
+    let mut1 = base.clone(); mut1.push("mb".clone()); mut1.push(b.clone())
+    run_prog(c, mut1, [], true)?
+    let mut2 = base.clone(); mut2.push("sync".clone()); mut2.push("$tree/".clone()); mut2.push("$b/t/".clone())
+    run_prog(c, mut2, [], true)?
+    let _ = try { std.sys.Fs.make_dir_all("${c.home}/back")? } catch { e => fail Failure { why: "$e" } }
+    let mut3 = base.clone(); mut3.push("sync".clone()); mut3.push("$b/t/".clone()); mut3.push("${c.home}/back/".clone())
+    run_prog(c, mut3, [], true)?
+    same_or_fail(tree.clone(), "${c.home}/back")?
+    let mut4 = base.clone(); mut4.push("info".clone()); mut4.push("$b/t/one".clone())
+    run_prog(c, mut4, [], true)?
+    let mut5 = base.clone(); mut5.push("del".clone()); mut5.push("--recursive".clone()); mut5.push("--force".clone()); mut5.push(b.clone())
+    run_prog(c, mut5, [], true)?
+    let mut6 = base.clone(); mut6.push("rb".clone()); mut6.push(b)
+    let _ = run_prog(c, mut6, [], true)?;
+}
+
+struct PartArg {
+    url: str,
+    key: Key,
+    bucket: str,
+    upload: str,
+    number: u64,
+    data: Vec<u8>,
+}
+
+fn upload_part_run(move a: PartArg) -> (u64, u32, str) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    let api = api_of(a.url.clone(), a.key.clone())
+    let r = api.upload_part(a.bucket.clone(), "big".clone(), a.upload.clone(), a.number, a.data)
+    (a.number, r.status, etag(r))
+}
+
+fn test_multipart_transfers(c: ClientTest) needs { std.sys.Host, std.sys.Threads } fails { Failure } {
+    let tree = make_tree(c.home.clone())?
+    let api = api_of(c.url.clone(), c.key.clone())
+    need_ok(api.create_bucket(c.bucket.clone()))?
+    let data = try { std.sys.Fs.read("$tree/big.bin")? } catch { e => fail Failure { why: "$e" } }
+    let chunk: u64 = 5 * 1024 * 1024
+    let upload = api.create_multipart_upload(c.bucket.clone(), "big".clone())
+    need_ok(upload.clone())?
+    let up_id = upload_id(upload)
+    let count = (data.len() + chunk - 1) / chunk
+    let workers = std.num.min(8u64, count)
+    let handles: Vec<std.sys.Thread<Vec<(u64, u32, str)>>> = Vec.new_linear<std.sys.Thread<Vec<(u64, u32, str)>>>()
+    let spawn_bad = false
+    for worker in 0..workers {
+        let assignments: Vec<(u64, Vec<u8>)> = []
+        let mut_i = worker
+        while mut_i < count {
+            let start = mut_i * chunk
+            let end = std.num.min(data.len(), start + chunk)
+            assignments.push((mut_i + 1, data[start..end].to_vec()))
+            mut_i += workers
+        }
+        let arg = PartBatch { url: c.url.clone(), key: c.key.clone(), bucket: c.bucket.clone(), upload: up_id.clone(), assignments }
+        let spawned = std.sys.Thread.spawn(arg, .{ stack_bytes: .Some(2 * 1024 * 1024) }, { move a => upload_batch_run(move a) })
+        match spawned {
+            .Ok(t) => handles.push_linear(t),
+            .Err(_) => spawn_bad = true,
+        }
+    }
+    if spawn_bad {
+        handles.drain_with { move t => { let _ = std.sys.Thread.join(move t) } }
+        fail Failure { why: "could not spawn upload worker" }
+    }
+    let results: Vec<(u64, str)> = []
+    let bad: u64 = 0
+    let detail = ""
+    while handles.len_linear() > 0 {
+        let .Ok(t) = try handles.pop_linear() else { break }
+        let got = std.sys.Thread.join(move t)
+        for r in got {
+            if r.1 != 200 { bad += 1; detail = "part ${r.0} status ${r.1}" }
+            results.push((r.0, r.2.clone()))
+        }
+    }
+    handles.drain_with { move t => { let _ = std.sys.Thread.join(move t) } }
+    if bad > 0 { fail Failure { why: "$bad upload part(s) failed: $detail" } }
+    results.sort_by { a, b => a.0.cmp(b.0) }
+    need_ok(api.complete_multipart_upload(c.bucket.clone(), "big".clone(), up_id, results))?
+    let full = api.get_object(c.bucket.clone(), "big".clone())
+    need_ok(full.clone())?
+    must(full.body == data, "multipart download differs")?
+    write_file("${c.home}/back", full.body.clone())?
+    let written = try { std.sys.Fs.read("${c.home}/back")? } catch { e => fail Failure { why: "$e" } }
+    must(written == data, "downloaded file differs")?
+    let mid = api.get_object(c.bucket.clone(), "big".clone(), range: "bytes=5242870-5242890")
+    need_ok(mid.clone())?
+    must(mid.body == data[5242870..5242891].to_vec(), "range download")?
+    let tail_range = api.get_object(c.bucket.clone(), "big".clone(), range: "bytes=-7")
+    need_ok(tail_range.clone())?
+    let last = data.len() - 7
+    must(tail_range.body == data[last..].to_vec(), "suffix range download")?
+}
+
+struct PartBatch {
+    url: str,
+    key: Key,
+    bucket: str,
+    upload: str,
+    assignments: Vec<(u64, Vec<u8>)>,
+}
+
+fn upload_batch_run(move a: PartBatch) -> Vec<(u64, u32, str)> needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    let out: Vec<(u64, u32, str)> = []
+    let api = api_of(a.url.clone(), a.key.clone())
+    for pair in a.assignments {
+        let r = api.upload_part(a.bucket.clone(), "big".clone(), a.upload.clone(), pair.0, pair.1)
+        out.push((pair.0, r.status, etag(r)))
+    }
+    out
+}
+
+fn test_early_answers_close_the_connection(c: ClientTest) needs { std.sys.Host } fails { Failure } {
+    let api = api_of(c.url.clone(), c.key.clone())
+    need_ok(api.create_bucket(c.bucket.clone()))?
+    let bad = Key { name: c.key.name.clone(), id: c.key.id.clone(), access: c.key.access.clone(), secret: "wrong".clone(), token: "" }
+    for name in ["empty", "refused"] {
+        let key = if name == "empty" { c.key.clone() } else { bad.clone() }
+        let cl = if name == "empty" { "0" } else { "5" }
+        let h = sign("PUT", c.url.clone(), "/${c.bucket}/$name", key, [("content-length", cl.clone())], "UNSIGNED-PAYLOAD", 0)
+        let head = "PUT /${c.bucket}/$name HTTP/1.1\r\nexpect: 100-continue\r\n"
+        for x in h { head.push("${x.0}: ${x.1}\r\n") }
+        head.push("\r\n")
+        let first = std.text.ascii_lower_str(std.text.from_utf8_lossy(first_chunk(c.url.clone(), std.bytes.of_str(head), 5)).clone())
+        let ok = first.starts_with("http/1.1 100 ") || first.contains("\r\nconnection: close\r\n")
+        if !ok { fail Failure { why: "$name early answer: ${first[..std.num.min(first.len(), 120)]}" } }
+    }
+}
+
+struct WriterArg {
+    url: str,
+    key: Key,
+    bucket: str,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+    letter: u8,
+    size: u64,
+}
+
+fn writer_run(move a: WriterArg) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    let api = api_of(a.url.clone(), a.key.clone())
+    let body = bytes_n(a.letter, a.size)
+    let going = true
+    while going {
+        if (std.sync.Shared.with(a.stop) { s => s.load(.Acquire) }) { break }
+        let _ = api.put_object(a.bucket.clone(), "k".clone(), body.clone())
+    }
+    std.sync.Shared.release_atomic(move a.stop)
+}
+
+struct ReaderArg {
+    url: str,
+    key: Key,
+    bucket: str,
+    size: u64,
+}
+
+fn reader_run(move a: ReaderArg) -> (u64, u64) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    let api = api_of(a.url.clone(), a.key.clone())
+    let reads: u64 = 0
+    let wrong: u64 = 0
+    for _ in 0..100 {
+        let r = api.get_object(a.bucket.clone(), "k".clone())
+        reads += 1
+        if r.status != 200 || r.body.len() != a.size {
+            wrong += 1
+        } else if r.body.len() > 0 {
+            let first = r.body[0]
+            let mixed = false
+            for b in r.body { if b != first { mixed = true; break } }
+            if mixed { wrong += 1 }
+        }
+    }
+    (reads, wrong)
+}
+
+fn test_readers_never_see_a_mix(c: ClientTest) needs { std.sys.Host, std.sys.Threads } fails { Failure } {
+    let api = api_of(c.url.clone(), c.key.clone())
+    need_ok(api.create_bucket(c.bucket.clone()))?
+    let size: u64 = 300_000
+    need_ok(api.put_object(c.bucket.clone(), "k".clone(), bytes_n('0', size)))?;
+    let stop = std.sync.Shared.new_atomic<bool>(false)
+    let spawn_bad = false
+    let writers: Vec<std.sys.Thread<()>> = Vec.new_linear<std.sys.Thread<()>>()
+    for letter in [49u8, 50u8] {
+        let arg = WriterArg { url: c.url.clone(), key: c.key.clone(), bucket: c.bucket.clone(), stop: stop.share(), letter, size }
+        match std.sys.Thread.spawn(arg, .{}, { move a => writer_run(move a) }) {
+            .Ok(t) => writers.push_linear(t),
+            .Err(e) => {
+                let arg = e.arg
+                std.sync.Shared.release_atomic(move arg.stop)
+                spawn_bad = true
+            },
+        }
+    }
+    let readers: Vec<std.sys.Thread<(u64, u64)>> = Vec.new_linear<std.sys.Thread<(u64, u64)>>()
+    if !spawn_bad {
+        for _ in 0..4u64 {
+            let arg = ReaderArg { url: c.url.clone(), key: c.key.clone(), bucket: c.bucket.clone(), size }
+            match std.sys.Thread.spawn(arg, .{}, { move a => reader_run(move a) }) {
+                .Ok(t) => readers.push_linear(t),
+                .Err(_) => spawn_bad = true,
+            }
+        }
+    }
+    if spawn_bad {
+        std.sync.Shared.with(stop) { s => s.store(true, .Release) }
+        writers.drain_with { move t => { let _ = std.sys.Thread.join(move t) } }
+        readers.drain_with { move t => { let _ = std.sys.Thread.join(move t) } }
+        std.sync.Shared.release_atomic(move stop)
+        fail Failure { why: "could not spawn client threads" }
+    }
+    let reads: u64 = 0
+    let wrong: u64 = 0
+    while readers.len_linear() > 0 {
+        let .Ok(t) = try readers.pop_linear() else { break }
+        let got = std.sys.Thread.join(move t)
+        reads += got.0
+        wrong += got.1
+    }
+    readers.drain_with { move t => { let _ = std.sys.Thread.join(move t) } }
+    std.sync.Shared.with(stop) { s => s.store(true, .Release) }
+    while writers.len_linear() > 0 {
+        let .Ok(t) = try writers.pop_linear() else { break }
+        let _ = std.sys.Thread.join(move t)
+    }
+    writers.drain_with { move t => { let _ = std.sys.Thread.join(move t) } }
+    std.sync.Shared.release_atomic(move stop)
+    if wrong != 0 || reads != 400 { fail Failure { why: "wrong=$wrong reads=$reads" } }
+}
+
+struct WinnerArg {
+    url: str,
+    key: Key,
+    bucket: str,
+    key_name: str,
+    n: u64,
+}
+
+fn winner_run(move a: WinnerArg) -> (u64, u32) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    let api = api_of(a.url.clone(), a.key.clone())
+    let r = api.put_object(a.bucket.clone(), a.key_name.clone(), std.bytes.of_str("${a.n}"), if_none_match: "*")
+    (a.n, r.status)
+}
+
+fn test_one_winner(c: ClientTest) needs { std.sys.Host, std.sys.Threads } fails { Failure } {
+    let api = api_of(c.url.clone(), c.key.clone())
+    need_ok(api.create_bucket(c.bucket.clone()))?
+    for i in 0..30u64 {
+        let handles: Vec<std.sys.Thread<(u64, u32)>> = Vec.new_linear<std.sys.Thread<(u64, u32)>>()
+        let spawn_bad = false
+        for n in 0..8u64 {
+            let arg = WinnerArg { url: c.url.clone(), key: c.key.clone(), bucket: c.bucket.clone(), key_name: "k$i", n }
+            match std.sys.Thread.spawn(arg, .{}, { move a => winner_run(move a) }) {
+                .Ok(t) => handles.push_linear(t),
+                .Err(_) => spawn_bad = true,
+            }
+        }
+        if spawn_bad {
+            handles.drain_with { move t => { let _ = std.sys.Thread.join(move t) } }
+            fail Failure { why: "spawn winner" }
+        }
+        let winners: Vec<u64> = []
+        let bad: u64 = 0
+        while handles.len_linear() > 0 {
+            let .Ok(t) = try handles.pop_linear() else { break }
+            let got = std.sys.Thread.join(move t)
+            if got.1 == 200 {
+                winners.push(got.0)
+            } else if !(got.1 == 409 || got.1 == 412) {
+                bad += 1
+            }
+        }
+        handles.drain_with { move t => { let _ = std.sys.Thread.join(move t) } }
+        if bad > 0 { fail Failure { why: "round $i had $bad unexpected statuses" } }
+        if winners.len() != 1 { fail Failure { why: "round $i winners: ${winners.len()}" } }
+        let got = api.get_object(c.bucket.clone(), "k$i")
+        need_ok(got.clone())?
+        if got.body != std.bytes.of_str("${winners[0]}") { fail Failure { why: "round $i body" } }
+    }
+}
+
+const CLIENT_TESTS: [str; 9] = [
+    "test_aws",
+    "test_mc",
+    "test_rclone",
+    "test_restic",
+    "test_s3cmd",
+    "test_multipart_transfers",
+    "test_early_answers_close_the_connection",
+    "test_readers_never_see_a_mix",
+    "test_one_winner",
+]
+
+fn dispatch_client(name: str, c: ClientTest) needs { std.sys.Host, std.sys.Threads } fails { Failure } {
+    match name {
+        "test_aws" => test_aws(c)?,
+        "test_mc" => test_mc(c)?,
+        "test_rclone" => test_rclone(c)?,
+        "test_restic" => test_restic(c)?,
+        "test_s3cmd" => test_s3cmd(c)?,
+        "test_multipart_transfers" => test_multipart_transfers(c)?,
+        "test_early_answers_close_the_connection" => test_early_answers_close_the_connection(c)?,
+        "test_readers_never_see_a_mix" => test_readers_never_see_a_mix(c)?,
+        "test_one_winner" => test_one_winner(c)?,
+        _ => fail Failure { why: "unknown client test $name" },
+    }
+}
+
+pub fn run_clients(server: Server, out: str, only: str) -> SecuritySummary needs { std.sys.Host, std.sys.Threads } {
+    let selected: Vec<str> = []
+    for t in CLIENT_TESTS { if only.is_empty() || t.contains(only) { selected.push(t.clone()) } }
+    let passed: u64 = 0
+    let failed: u64 = 0
+    let skipped: u64 = 0
+    for t in selected.clone() {
+        let home = "$out/clients/$t"
+        let _ = try std.sys.Fs.remove_tree(home.clone())
+        let _ = try { std.sys.Fs.make_dir_all(home.clone())? } catch { _ => () }
+        let suffix = random_hex(6) ?? "000000000000"
+        let c = ClientTest { url: server.url.clone(), home: home.clone(), key: server.root.clone(), bucket: "cli-$suffix" }
+        let r: Result<(), Failure> = try dispatch_client(t.clone(), c)
+        match r {
+            .Ok(_) => { passed += 1 }
+            .Err(Failure { why }) => {
+                if why.starts_with("skip:") {
+                    skipped += 1
+                    std.sys.Stdio.write_out("  skipped: $t: ${why[6..]}\n") ?? ()
+                } else {
+                    failed += 1
+                    let one = why.replace("\n", " ")
+                    std.sys.Stdio.write_out("FAILED: $t: $one\n") ?? ()
+                }
+            }
+        }
+    }
+    std.sys.Stdio.write_out("clients: $passed of ${selected.len()} passed, $failed failed, $skipped skipped\n") ?? ()
+    SecuritySummary { passed, failed, skipped }
+}
