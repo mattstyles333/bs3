@@ -235,16 +235,15 @@ fn Vfs.apply_delete_outcome(v: Vfs, out: DeleteOutcome, dir_by_key: Map<str, str
     }
 }
 
+/// Whether any named inode below `dir` is not merely prefetched.
+fn Meta.has_named_below(m: Meta, dir: str) -> bool {
+    m.any_below(dir) { id => m.nodes.get_view(id) is .Some(c) && !c.prefetched }
+}
+
 /// Runs `keep_dir` for emptied dirs, clears tombstones, and invalidates affected listings after a confirmed delete.
 fn Vfs.finish_deleted_batch(v: Vfs, keys: Vec<str>, dirs: Map<str, bool>) needs { base.Outbound, std.sys.Clock } {
     for d in dirs.keys_view() {
-        let has_live = v.meta.with { mut m =>
-            let live = false
-            for id in m.below_nodes(d) {
-                if m.nodes.get_view(id) is .Some(c) && !c.prefetched { live = true }
-            }
-            live
-        }
+        let has_live = v.meta.with { mut m => m.has_named_below(d) }
         if !has_live {
             if (try v.keep_dir(d)) is .Err(e) {
                 v.async_state.with { mut a => if a.last_error == 0 { a.last_error = e.errno } }

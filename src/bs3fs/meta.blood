@@ -278,24 +278,23 @@ fn Meta.unlink_name(mut m: Meta, key: str) {
     if existed { m.note_name_removed(key) }
 }
 
-/// Inodes of every named key strictly below `dir`, even where intermediate directories have no name.
-fn Meta.below_nodes(m: Meta, dir: str) -> Vec<u64> {
-    let out: Vec<u64> = []
-    if dir.is_empty() { return out }
+/// Whether any named inode strictly below `dir` matches `f`; stops at the first match.
+fn Meta.any_below(m: Meta, dir: str, f: u64 -> bool from { f }) -> bool {
+    if dir.is_empty() { return false }
     let stack: Vec<str> = []
     stack.push(dir.clone())
     while stack.len() > 0 {
         let d = stack.pop() ?? ""
         if m.children.get_view(d) is .Some(kids) {
             for name in kids.keys_view() {
-                if kids.lookup_str(name) is .Some(id) { out.push(id) }
+                if kids.lookup_str(name) is .Some(id) && f(id) { return true }
             }
         }
         if m.child_dirs.get_view(d) is .Some(subs) {
             for sub in subs.keys_view() { stack.push(sub.clone()) }
         }
     }
-    out
+    false
 }
 
 fn Meta.mark_deleted(mut m: Meta, full: str) {

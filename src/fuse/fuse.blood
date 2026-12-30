@@ -63,6 +63,24 @@ pub struct StatfsOut {
     pub frsize: u32
 }
 
+/// Read data: owned bytes, or a shared cached block with the range to send from it.
+pub linear enum ReadData {
+    Owned { data: Vec<u8> }
+    Shared { data: std.sync.Shared<Vec<u8>>, off: u64, len: u64 }
+}
+
+pub fn ReadData.owned(move data: Vec<u8>) -> ReadData { ReadData.Owned { data } }
+
+pub fn ReadData.shared(move data: std.sync.Shared<Vec<u8>>, off: u64, len: u64) -> ReadData { ReadData.Shared { data, off, len } }
+
+/// Releases the shared block, if any.
+pub fn ReadData.close(move r: ReadData) {
+    match move r {
+        .Owned { data: _ } => {},
+        .Shared { data, off: _, len: _ } => std.sync.Shared.release(move data),
+    }
+}
+
 pub struct MountOpts {
     pub mountpoint: str
     pub fsname: str
@@ -94,7 +112,7 @@ pub shareable service Handler {
     /// `mode` has the caller's umask taken off already, as in `mkdir`.
     fn create(parent: u64, name: str, mode: u32, flags: u32) -> (EntryOut, OpenOut) fails { FuseErr }
     /// Fewer than `size` bytes means the end of the file.
-    fn read(ino: u64, fh: u64, offset: u64, size: u32) -> Vec<u8> fails { FuseErr }
+    fn read(ino: u64, fh: u64, offset: u64, size: u32) -> ReadData fails { FuseErr }
     fn write(ino: u64, fh: u64, offset: u64, data: [u8]) -> u32 fails { FuseErr }
     fn flush(ino: u64, fh: u64) fails { FuseErr }
     fn fsync(ino: u64, fh: u64) fails { FuseErr }
