@@ -24,6 +24,7 @@ priv struct Task {
     logged: bool = false
     moves: bool = false
     loads: bool = false
+    fast: bool = false
 }
 
 priv struct Fetch { what: Want, off: u64, len: u64, data: Vec<u8>, at: u64, tries: u64, idle: bool }
@@ -263,13 +264,13 @@ priv fn request(mut a: Meta, from: base.Addr, id: u64, move r: base.MetaReq, mut
     let judged: u64 = 0
     let q = match move r {
         .QuickBucket { name } => {
-            if a.s.buckets.get_cloned(name) is .Some(b) { return out.reply(from, id, .MetaRsp { r: .BucketIn { bucket: b.clone(), term } }) }
+            if a.s.buckets.get_cloned(name) is .Some(b) { return out.reply(from, id, .MetaRsp { r: .BucketIn { bucket: b, term } }) }
             base.MetaReq.GetBucket { name: move name }
         }
         .CommitIn { req, docs, change, term: t } => { judged = t; base.MetaReq.Commit { req, docs, change: move change } }
         other => other,
     }
-    let t = Task { id: new_id(mut a), who: [(from, id)], q: move q }
+    let t = Task { id: new_id(mut a), who: [(from, id)], q: move q, fast: from.role is .S3 }
     let go = true
     match t.q {
         .Commit { req, change, .. } => {
@@ -383,7 +384,9 @@ priv fn run(mut a: Meta, id: u64, now: base.Now, mut out: base.Out) {
         if t.moves && effects.is_empty() { return finish(mut a, move t, .Ok, mut out) }
         return log_change(mut a, move t, OWN, base.encode(base.MetaRsp.Ok), effects, now)
     }
-    let rsp: base.MetaRsp = try { query(a.s, mut a.c, t.q, a.list_work)? } catch {
+    let rsp: base.MetaRsp = try {
+        if t.fast { query_with(a.s, mut a.c, t.q, a.list_work, true)? } else { query(a.s, mut a.c, t.q, a.list_work)? }
+    } catch {
         Wait { .. } => {
             if (t.q is .List { .. }) && !t.loads {
                 if a.loads >= LOADS { a.tasks.insert(id, move t); a.lists.push_back(id); return }

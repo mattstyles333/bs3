@@ -767,7 +767,7 @@ int bs3_ublk_start_dev(void *ctrl_ptr, int32_t dev_id, int32_t daemon_pid) {
     memset(&cmd, 0, sizeof(cmd));
     cmd.dev_id = (uint32_t)dev_id;
     cmd.queue_id = (uint16_t)-1;
-    cmd.data[0] = (uint64_t)(int64_t)daemon_pid;
+    cmd.data[0] = (__u64)(uint32_t)daemon_pid;
 
     return ctrl_issue_cmd(ctrl, UBLK_U_CMD_START_DEV, &cmd) < 0 ? -1 : 0;
 }
@@ -1047,6 +1047,76 @@ int bs3_ublk_queue_wait(void *q_ptr, uint8_t *out_req, size_t out_len) {
     }
     if (cqe.res == UBLK_IO_RES_ABORT) {
         return 0;
+    }
+    if (cqe.res < 0) {
+        errno = -cqe.res;
+        return -1;
+    }
+
+    uint16_t tag = (uint16_t)cqe.user_data;
+    if (tag >= q->queue_depth) {
+        errno = EPROTO;
+        return -1;
+    }
+
+    const struct ublksrv_io_desc *iod = &q->cmd_buf[tag];
+    uint8_t op = ublksrv_get_op(iod);
+    uint32_t flags = ublksrv_get_flags(iod);
+    uint64_t start_sector = iod->start_sector;
+    uint32_t nr_sectors = iod->nr_sectors;
+
+    put_u16_le(out_req + 0, tag);
+    out_req[2] = op;
+    out_req[3] = 0U;
+    put_u32_le(out_req + 4, flags);
+    put_u64_le(out_req + 8, start_sector);
+    put_u32_le(out_req + 16, nr_sectors);
+    put_u32_le(out_req + 20, (uint32_t)cqe.res);
+    return 1;
+}
+
+/* Non-blocking CQE poll for per-queue pipelining.
+ * Returns:
+ *   1 if a request descriptor was written into out_req (24 bytes LE),
+ *   2 if the queue received UBLK_IO_RES_ABORT (-ENODEV) during teardown,
+ *   0 if no CQE is ready right now,
+ *  -1 on error (errno set).
+ */
+int bs3_ublk_queue_try_wait(void *q_ptr, uint8_t *out_req, size_t out_len) {
+    struct bs3_ublk_queue *q = (struct bs3_ublk_queue *)q_ptr;
+    if (q == NULL || out_req == NULL || out_len < BS3_UBLK_IO_REQ_WIRE_LEN) {
+        errno = EINVAL;
+        return -1;
+    }
+    if (q->owner_tid != current_tid()) {
+        errno = EPERM;
+        return -1;
+    }
+
+    uint32_t head = *q->ring.cq_head;
+    uint32_t tail = __atomic_load_n(q->ring.cq_tail, __ATOMIC_ACQUIRE);
+    if (head == tail) {
+        /* Flush pending task work without waiting for completions. */
+        if (ring_submit_all(&q->ring, 0U, 0U, IORING_ENTER_GETEVENTS) < 0) {
+            return -1;
+        }
+        head = *q->ring.cq_head;
+        tail = __atomic_load_n(q->ring.cq_tail, __ATOMIC_ACQUIRE);
+        if (head == tail) {
+            return 0;
+        }
+    }
+
+    struct io_uring_cqe cqe;
+    uint32_t mask = *q->ring.cq_mask;
+    uint8_t *ptr = q->ring.cqes + (size_t)(head & mask) * q->ring.cqe_size;
+    memcpy(&cqe, ptr, sizeof(cqe));
+    __atomic_store_n(q->ring.cq_head, head + 1U, __ATOMIC_RELEASE);
+    if (q->in_flight_fetches > 0U) {
+        q->in_flight_fetches--;
+    }
+    if (cqe.res == UBLK_IO_RES_ABORT) {
+        return 2;
     }
     if (cqe.res < 0) {
         errno = -cqe.res;

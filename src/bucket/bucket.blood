@@ -55,6 +55,10 @@ pub fn setting(b: base.Bucket, name: str) -> Option<Vec<u8>> {
     for s in b.settings { if s.0 == name { return .Some(s.1.clone()) } }
     .None
 }
+pub fn has_setting(b: base.Bucket, name: str) -> bool {
+    for s in b.settings { if s.0 == name { return true } }
+    false
+}
 pub fn stored(b: base.Bucket, name: str) -> Option<Node> {
     let .Some(doc) = setting(b, name) else { return .None }
     try { .Some(read(doc)?) } catch { std.Malformed { .. } => .None }

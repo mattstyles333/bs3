@@ -69,6 +69,7 @@ pub shareable extern service UblkSys {
     fn del_dev(ctrl: u64, dev_id: i32) -> i32 fails { std.os.Errno } = "bs3_ublk_del_dev"
     fn queue_open(dev: u64, q_id: u16) -> u64 = "bs3_ublk_queue_open"
     fn queue_wait(q: u64, @ptr mut out_req: [u8], out_len: u64) -> i32 fails { std.os.Errno } = "bs3_ublk_queue_wait"
+    fn queue_try_wait(q: u64, @ptr mut out_req: [u8], out_len: u64) -> i32 fails { std.os.Errno } = "bs3_ublk_queue_try_wait"
     fn queue_read_buf(q: u64, tag: u16, @ptr mut dst: [u8], len: u64) -> i32 fails { std.os.Errno } = "bs3_ublk_queue_read_buf"
     fn queue_write_buf(q: u64, tag: u16, @ptr src: [u8], len: u64) -> i32 fails { std.os.Errno } = "bs3_ublk_queue_write_buf"
     fn queue_commit(q: u64, tag: u16, result: i32) -> i32 fails { std.os.Errno } = "bs3_ublk_queue_commit"
@@ -212,24 +213,68 @@ pub fn Queue.open(dev: Dev, q_id: u16) -> Queue needs { UblkSys } fails { UblkEr
     Queue { handle: ptr }
 }
 
+/// Outcome of a non-blocking queue poll.
+@derive(Copy)
+pub enum QueuePoll {
+    /// A request CQE was decoded.
+    Request(IoReq),
+    /// The kernel posted `UBLK_IO_RES_ABORT` during teardown.
+    Abort,
+    /// No CQE is ready right now.
+    Empty,
+}
+
+/// Decodes a 24-byte `bs3_ublk_io_desc` wire record.
+priv fn decode_io_req(v: [u8]) -> IoReq {
+    let tag = std.bytes.load_u16_le(v, 0)
+    let op = v[2]
+    let flags = std.bytes.load_u32_le(v, 4)
+    let start_sector = std.bytes.load_u64_le(v, 8)
+    let nr_sectors = std.bytes.load_u32_le(v, 16)
+    let cqe_res = std.bytes.load_u32_le(v, 20).to_i32()
+    IoReq { tag, op, flags, start_sector, nr_sectors, cqe_res }
+}
+
 /// Waits for the next I/O request CQE. Returns `None` on `UBLK_IO_RES_ABORT` teardown.
 pub fn Queue.wait(q: Queue) -> Option<IoReq> needs { UblkSys } fails { UblkErr } {
-    let raw = std.bytes.Bytes.zeroed(IO_REQ_WIRE_LEN)
-    let mut_raw = raw.slice_mut(0, IO_REQ_WIRE_LEN)
+    let wire = std.bytes.Bytes.zeroed(IO_REQ_WIRE_LEN)
+    Queue.wait_into(q, mut wire)?
+}
+
+/// Blocking wait using a caller-owned 24-byte scratch buffer (zero per-wait allocation).
+pub fn Queue.wait_into(q: Queue, mut wire: std.bytes.Bytes) -> Option<IoReq> needs { UblkSys } fails { UblkErr } {
+    if wire.len() < IO_REQ_WIRE_LEN {
+        fail UblkErr { errno: EINVAL }
+    }
+    let mut_raw = wire.slice_mut(0, IO_REQ_WIRE_LEN)
     let r = try UblkSys.queue_wait(q.handle, mut mut_raw, IO_REQ_WIRE_LEN)
     match r {
         .Ok(rc) => {
             if rc == 0 {
                 .None
             } else {
-                let v = raw.view_of()
-                let tag = std.bytes.load_u16_le(v, 0)
-                let op = v[2]
-                let flags = std.bytes.load_u32_le(v, 4)
-                let start_sector = std.bytes.load_u64_le(v, 8)
-                let nr_sectors = std.bytes.load_u32_le(v, 16)
-                let cqe_res = std.bytes.load_u32_le(v, 20).to_i32()
-                .Some(IoReq { tag, op, flags, start_sector, nr_sectors, cqe_res })
+                .Some(decode_io_req(wire.view_range(0, IO_REQ_WIRE_LEN)))
+            }
+        }
+        .Err(std.os.Errno { code }) => fail UblkErr { errno: code },
+    }
+}
+
+/// Non-blocking poll of completed CQEs for one queue, reusing `wire`.
+pub fn Queue.try_wait_into(q: Queue, mut wire: std.bytes.Bytes) -> QueuePoll needs { UblkSys } fails { UblkErr } {
+    if wire.len() < IO_REQ_WIRE_LEN {
+        fail UblkErr { errno: EINVAL }
+    }
+    let mut_raw = wire.slice_mut(0, IO_REQ_WIRE_LEN)
+    let r = try UblkSys.queue_try_wait(q.handle, mut mut_raw, IO_REQ_WIRE_LEN)
+    match r {
+        .Ok(rc) => {
+            if rc == 1 {
+                .Request(decode_io_req(wire.view_range(0, IO_REQ_WIRE_LEN)))
+            } else if rc == 2 {
+                .Abort
+            } else {
+                .Empty
             }
         }
         .Err(std.os.Errno { code }) => fail UblkErr { errno: code },
