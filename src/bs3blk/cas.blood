@@ -335,26 +335,24 @@ priv fn cas_validate_commit_pair(doc_commit_id: str, expected_commit_id: str) fa
 }
 
 priv fn cas_validate_commit_binding(expected: CasMatch, expected_commit_id: str) fails { BlkErr } {
+    if !is_hex_lower(expected_commit_id, 32) {
+        fail BlkErr {
+            errno: EINVAL,
+            msg: "expected_commit_id must be 32 lowercase hex chars",
+        }
+    }
     match expected {
         .Head(doc) => cas_validate_commit_pair(doc.commit_id, expected_commit_id)?,
         .Name(doc) => cas_validate_commit_pair(doc.commit_id, expected_commit_id)?,
         .Snap(doc) => cas_validate_commit_pair(doc.commit_id, expected_commit_id)?,
         .Pin(doc) => cas_validate_commit_pair(doc.commit_id, expected_commit_id)?,
         .RootDoc { gc_commit_id, op, expect_op_present, .. } => {
-            if !gc_commit_id.is_empty() {
-                cas_validate_commit_pair(gc_commit_id, expected_commit_id)?
-                return
-            }
-            if expect_op_present {
-                if op is .Some(pending) && !pending.commit_id.is_empty() {
-                    cas_validate_commit_pair(pending.commit_id, expected_commit_id)?
-                    return
-                }
-            }
-            if !expected_commit_id.is_empty() {
+            let matches_gc = gc_commit_id == expected_commit_id
+            let matches_op = expect_op_present && op is .Some(pending) && pending.commit_id == expected_commit_id
+            if !matches_gc && !matches_op {
                 fail BlkErr {
                     errno: EINVAL,
-                    msg: "expected_commit_id must be empty when CasMatch carries no commit_id",
+                    msg: "RootDoc CAS expected_commit_id must match gc_commit_id or present op.commit_id",
                 }
             }
         }
