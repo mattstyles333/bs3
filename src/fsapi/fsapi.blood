@@ -117,9 +117,9 @@ priv fn flag(mut o: std.bytes.Bytes, lead: str, on: bool) {
     o.push_str(lead)
     o.push_str(if on { "true" } else { "false" })
 }
-priv fn done(move o: std.bytes.Bytes) -> str { o.to_str() ?? "" }
+priv fn done(move o: std.bytes.Bytes) -> Vec<u8> { std.bytes.Bytes.into_vec(move o) }
 
-pub fn info_json() -> str {
+pub fn info_json() -> Vec<u8> {
     let o = std.bytes.Bytes.with_capacity(256)
     count(mut o, "{\"protocol\":", PROTOCOL.to_u64())
     name(mut o, ",\"server\":", "bs3")
@@ -130,7 +130,7 @@ pub fn info_json() -> str {
     o.push_byte('}')
     done(move o)
 }
-pub fn stat_json(cursor: u64, entries: Vec<meta.StatEntry>) -> str {
+pub fn stat_json(cursor: u64, entries: Vec<meta.StatEntry>) -> Vec<u8> {
     let o = std.bytes.Bytes.with_capacity(64 + entries.len() * 160)
     count(mut o, "{\"cursor\":", cursor)
     o.push_str(",\"entries\":[")
@@ -147,7 +147,7 @@ pub fn stat_json(cursor: u64, entries: Vec<meta.StatEntry>) -> str {
     o.push_str("]}")
     done(move o)
 }
-pub fn readdir_json(l: Listing) -> str {
+pub fn readdir_json(l: Listing) -> Vec<u8> {
     let o = std.bytes.Bytes.with_capacity(128 + l.files.len() * 160 + l.dirs.len() * 48)
     count(mut o, "{\"cursor\":", l.cursor)
     flag(mut o, ",\"more\":", l.more)
@@ -167,7 +167,7 @@ pub fn readdir_json(l: Listing) -> str {
     o.push_str("]}")
     done(move o)
 }
-pub fn changes_json(f: meta.ChangeFeed) -> str {
+pub fn changes_json(f: meta.ChangeFeed) -> Vec<u8> {
     let o = std.bytes.Bytes.with_capacity(64 + f.keys.len() * 48)
     count(mut o, "{\"cursor\":", f.cursor)
     flag(mut o, ",\"reset\":", f.reset)
@@ -175,7 +175,7 @@ pub fn changes_json(f: meta.ChangeFeed) -> str {
     o.push_byte('}')
     done(move o)
 }
-pub fn rename_json(cursor: u64, moved: u64) -> str {
+pub fn rename_json(cursor: u64, moved: u64) -> Vec<u8> {
     let o = std.bytes.Bytes.with_capacity(64)
     count(mut o, "{\"cursor\":", cursor)
     count(mut o, ",\"moved\":", moved)
@@ -184,7 +184,7 @@ pub fn rename_json(cursor: u64, moved: u64) -> str {
 }
 
 /// The HTTP status and body for a fault.
-pub fn error_answer(f: base.Fault) -> (u32, str) {
+pub fn error_answer(f: base.Fault) -> (u32, Vec<u8>) {
     let (code, detail) = match f {
         .S3 { code, detail } => (code.clone(), detail.clone()),
         _ => ("ServiceUnavailable", ""),

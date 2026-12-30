@@ -597,15 +597,26 @@ fn Vfs.read_remote(v: Vfs, ino: u64, fh: u64, n: Node, offset: u64, size: u64) -
     let end = std.num.min(offset + size, n.size)
     let key = v.full(n.key)
     if v.config.cache_mb == 0 { return v.backend.get_range(key, offset, end - offset)? }
+    // A small first read at offset 0 is usually a header probe, so it fetches only small blocks.
+    // Sequential evidence (a second read advancing past the first, or a large first read) promotes
+    // to whole windows and read-ahead.
+    let probe = offset == 0 && size < 131_072 && n.size > 262_144
     // Reads in order reach the workers slightly out of order, so near the end of the last one counts.
     let in_order = v.meta.with { mut m =>
         let in_order = false
         if m.handles.lookup(fh) is .Some(was) {
             let h = was
             let near = offset <= h.next + 4 * CHUNK && end + 4 * CHUNK >= h.next
-            h.streak = if near { h.streak + 1 } else { 0 }
-            h.next = if near { std.num.max(h.next, end) } else { end }
-            in_order = near && (h.streak >= 2 || offset == 0)
+            let old_streak = h.streak
+            let advanced = offset > 0 && end > h.next
+            if near {
+                h.streak = if old_streak == 0 { 1 } else if advanced { old_streak + 1 } else { old_streak }
+                h.next = if end > h.next { end } else { h.next }
+            } else {
+                h.streak = 0
+                h.next = end
+            }
+            in_order = near && (h.streak >= 2 || (offset == 0 && !probe))
             m.handles.insert(fh, move h)
         }
         in_order
