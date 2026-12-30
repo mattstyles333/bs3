@@ -18,6 +18,10 @@ int bs3_csi_unix_listen(const uint8_t *path_bytes, size_t len, int mode) {
         errno = EINVAL;
         return -1;
     }
+    if (memchr(path_bytes, '\0', len) != NULL) {
+        errno = EINVAL;
+        return -1;
+    }
     struct sockaddr_un addr;
     if (len >= sizeof(addr.sun_path)) {
         errno = ENAMETOOLONG;
@@ -94,6 +98,10 @@ int bs3_csi_unix_unlink(const uint8_t *path_bytes, size_t len) {
         errno = EINVAL;
         return -1;
     }
+    if (memchr(path_bytes, '\0', len) != NULL) {
+        errno = EINVAL;
+        return -1;
+    }
     struct sockaddr_un addr;
     if (len >= sizeof(addr.sun_path)) {
         errno = ENAMETOOLONG;
@@ -118,6 +126,10 @@ long long bs3_csi_recv_some(int fd, uint8_t *buf, size_t len) {
     if (len == 0) {
         return 0;
     }
+    if (buf == NULL) {
+        errno = EINVAL;
+        return -1;
+    }
     ssize_t n;
     do {
         n = recv(fd, buf, len, 0);
@@ -127,6 +139,10 @@ long long bs3_csi_recv_some(int fd, uint8_t *buf, size_t len) {
 
 /* Writes all `len` bytes to `fd` with MSG_NOSIGNAL, retrying on EINTR. Returns 0 or -1. */
 int bs3_csi_send_all(int fd, const uint8_t *buf, size_t len) {
+    if (buf == NULL && len > 0) {
+        errno = EINVAL;
+        return -1;
+    }
     size_t off = 0;
     while (off < len) {
         ssize_t n = send(fd, buf + off, len - off, MSG_NOSIGNAL);
