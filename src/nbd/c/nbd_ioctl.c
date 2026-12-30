@@ -7,13 +7,19 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <arpa/inet.h>
 #include <linux/fs.h>
 #include <linux/nbd.h>
+#include <netinet/in.h>
+#include <poll.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/time.h>
+#include <sys/un.h>
 #include <unistd.h>
 
 /* Userspace NBD transmission flag for WRITE_ZEROES (gap bit 6 in <linux/nbd.h>). */
@@ -312,4 +318,261 @@ long long bs3_nbd_sock_recv_some(int fd, uint8_t *buf, size_t len) {
     }
     g_last_errno = 0;
     return (long long)n;
+}
+
+
+/* Sets send and receive timeouts on a socket so blocking userspace NBD loops
+ * can observe the server stop flag. Returns 0 or -1 with errno. */
+int bs3_nbd_sock_set_timeout(int fd, int timeout_ms) {
+    if (fd < 0) {
+        return fail_errno(EBADF);
+    }
+    if (timeout_ms < 0) {
+        return fail_errno(EINVAL);
+    }
+    struct timeval tv;
+    tv.tv_sec = (time_t)(timeout_ms / 1000);
+    tv.tv_usec = (suseconds_t)((timeout_ms % 1000) * 1000);
+    if (setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, (socklen_t)sizeof(tv)) != 0) {
+        return fail_errno(errno);
+    }
+    if (setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, (socklen_t)sizeof(tv)) != 0) {
+        return fail_errno(errno);
+    }
+    g_last_errno = 0;
+    return 0;
+}
+
+/* Binds, chmods, and listens on an AF_UNIX stream socket. Existing sockets are
+ * unlinked; other file types fail with EEXIST. Returns listen fd or -1. */
+int bs3_nbd_unix_listen(const uint8_t *path_bytes, size_t len, int mode) {
+    if (path_bytes == NULL || len == 0u) {
+        return fail_errno(EINVAL);
+    }
+    if (memchr(path_bytes, '\0', len) != NULL) {
+        return fail_errno(EINVAL);
+    }
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    if (len >= sizeof(addr.sun_path)) {
+        return fail_errno(ENAMETOOLONG);
+    }
+    char path[sizeof(addr.sun_path)];
+    memcpy(path, path_bytes, len);
+    path[len] = '\0';
+
+    struct stat st;
+    if (lstat(path, &st) == 0) {
+        if (!S_ISSOCK(st.st_mode)) {
+            return fail_errno(EEXIST);
+        }
+        if (unlink(path) != 0) {
+            return fail_errno(errno);
+        }
+    } else if (errno != ENOENT) {
+        return fail_errno(errno);
+    }
+
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) {
+        return fail_errno(errno);
+    }
+
+    addr.sun_family = (sa_family_t)AF_UNIX;
+    memcpy(addr.sun_path, path, len + 1u);
+    if (bind(fd, (struct sockaddr *)&addr, (socklen_t)sizeof(addr)) != 0) {
+        int e = errno;
+        (void)close(fd);
+        return fail_errno(e);
+    }
+
+    int safe_mode = mode & 0777;
+    if (safe_mode == 0) {
+        safe_mode = 0600;
+    }
+    if (chmod(path, (mode_t)safe_mode) != 0) {
+        int e = errno;
+        (void)close(fd);
+        (void)unlink(path);
+        return fail_errno(e);
+    }
+
+    if (listen(fd, 128) != 0) {
+        int e = errno;
+        (void)close(fd);
+        (void)unlink(path);
+        return fail_errno(e);
+    }
+    g_last_errno = 0;
+    return fd;
+}
+
+/* Unlinks path only when it names a socket. Missing path is success. */
+int bs3_nbd_unix_unlink(const uint8_t *path_bytes, size_t len) {
+    if (path_bytes == NULL || len == 0u) {
+        return fail_errno(EINVAL);
+    }
+    if (memchr(path_bytes, '\0', len) != NULL) {
+        return fail_errno(EINVAL);
+    }
+    struct sockaddr_un addr;
+    if (len >= sizeof(addr.sun_path)) {
+        return fail_errno(ENAMETOOLONG);
+    }
+    char path[sizeof(addr.sun_path)];
+    memcpy(path, path_bytes, len);
+    path[len] = '\0';
+    struct stat st;
+    if (lstat(path, &st) != 0) {
+        if (errno == ENOENT) {
+            g_last_errno = 0;
+            return 0;
+        }
+        return fail_errno(errno);
+    }
+    if (!S_ISSOCK(st.st_mode)) {
+        return fail_errno(EEXIST);
+    }
+    if (unlink(path) != 0) {
+        return fail_errno(errno);
+    }
+    g_last_errno = 0;
+    return 0;
+}
+
+/* Binds and listens on a numeric IPv4/IPv6 TCP address. Empty host binds INADDR_ANY. */
+int bs3_nbd_tcp_listen(const uint8_t *host_bytes, size_t host_len, uint16_t port, int backlog) {
+    if (host_bytes == NULL && host_len > 0u) {
+        return fail_errno(EINVAL);
+    }
+    if (host_len >= 64u) {
+        return fail_errno(EINVAL);
+    }
+    if (host_len > 0u && memchr(host_bytes, '\0', host_len) != NULL) {
+        return fail_errno(EINVAL);
+    }
+    char host[64];
+    memcpy(host, host_bytes, host_len);
+    host[host_len] = '\0';
+
+    int family = AF_INET;
+    struct in_addr v4;
+    struct in6_addr v6;
+    if (host_len == 0u) {
+        v4.s_addr = htonl(INADDR_ANY);
+    } else if (inet_pton(AF_INET, host, &v4) == 1) {
+        family = AF_INET;
+    } else if (inet_pton(AF_INET6, host, &v6) == 1) {
+        family = AF_INET6;
+    } else {
+        return fail_errno(EINVAL);
+    }
+
+    int fd = socket(family, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) {
+        return fail_errno(errno);
+    }
+    int yes = 1;
+    if (setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, (socklen_t)sizeof(yes)) != 0) {
+        int e = errno;
+        (void)close(fd);
+        return fail_errno(e);
+    }
+
+    if (family == AF_INET) {
+        struct sockaddr_in addr4;
+        memset(&addr4, 0, sizeof(addr4));
+        addr4.sin_family = (sa_family_t)AF_INET;
+        addr4.sin_port = htons(port);
+        addr4.sin_addr = v4;
+        if (bind(fd, (struct sockaddr *)&addr4, (socklen_t)sizeof(addr4)) != 0) {
+            int e = errno;
+            (void)close(fd);
+            return fail_errno(e);
+        }
+    } else {
+        struct sockaddr_in6 addr6;
+        memset(&addr6, 0, sizeof(addr6));
+        addr6.sin6_family = (sa_family_t)AF_INET6;
+        addr6.sin6_port = htons(port);
+        addr6.sin6_addr = v6;
+        if (bind(fd, (struct sockaddr *)&addr6, (socklen_t)sizeof(addr6)) != 0) {
+            int e = errno;
+            (void)close(fd);
+            return fail_errno(e);
+        }
+    }
+
+    int safe_backlog = backlog;
+    if (safe_backlog <= 0) {
+        safe_backlog = 128;
+    }
+    if (listen(fd, safe_backlog) != 0) {
+        int e = errno;
+        (void)close(fd);
+        return fail_errno(e);
+    }
+    g_last_errno = 0;
+    return fd;
+}
+
+/* Returns the bound local TCP port for a listening socket. */
+int bs3_nbd_tcp_local_port(int fd) {
+    if (fd < 0) {
+        return fail_errno(EBADF);
+    }
+    struct sockaddr_storage ss;
+    memset(&ss, 0, sizeof(ss));
+    socklen_t slen = (socklen_t)sizeof(ss);
+    if (getsockname(fd, (struct sockaddr *)&ss, &slen) != 0) {
+        return fail_errno(errno);
+    }
+    int port = -1;
+    if (ss.ss_family == AF_INET) {
+        const struct sockaddr_in *a4 = (const struct sockaddr_in *)(const void *)&ss;
+        port = (int)ntohs(a4->sin_port);
+    } else if (ss.ss_family == AF_INET6) {
+        const struct sockaddr_in6 *a6 = (const struct sockaddr_in6 *)(const void *)&ss;
+        port = (int)ntohs(a6->sin6_port);
+    } else {
+        return fail_errno(EAFNOSUPPORT);
+    }
+    g_last_errno = 0;
+    return port;
+}
+
+/* Polls a listening socket for up to timeout_ms, then accepts one connection.
+ * Returns -1 with EAGAIN on timeout or another errno on failure. */
+int bs3_nbd_accept_timeout(int listen_fd, int timeout_ms) {
+    if (listen_fd < 0) {
+        return fail_errno(EBADF);
+    }
+    if (timeout_ms < 0) {
+        return fail_errno(EINVAL);
+    }
+    for (;;) {
+        struct pollfd pfd;
+        pfd.fd = listen_fd;
+        pfd.events = POLLIN;
+        pfd.revents = 0;
+        int pr = poll(&pfd, 1, timeout_ms);
+        if (pr < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return fail_errno(errno);
+        }
+        if (pr == 0) {
+            return fail_errno(EAGAIN);
+        }
+        int cfd = accept4(listen_fd, NULL, NULL, SOCK_CLOEXEC);
+        if (cfd < 0) {
+            if (errno == EINTR || errno == ECONNABORTED) {
+                continue;
+            }
+            return fail_errno(errno);
+        }
+        g_last_errno = 0;
+        return cfd;
+    }
 }

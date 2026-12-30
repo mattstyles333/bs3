@@ -21,6 +21,12 @@ pub shareable extern service NbdSys {
     fn close_fd(fd: i32) -> i32 = "bs3_nbd_close_fd"
     fn sock_send_all(fd: i32, @ptr src: [u8], len: u64) -> i32 = "bs3_nbd_sock_send_all"
     fn sock_recv_some(fd: i32, @ptr mut dst: [u8], len: u64) -> i64 = "bs3_nbd_sock_recv_some"
+    fn sock_set_timeout(fd: i32, timeout_ms: i32) -> i32 = "bs3_nbd_sock_set_timeout"
+    fn unix_listen(@ptr path: [u8], path_len: u64, mode: i32) -> i32 = "bs3_nbd_unix_listen"
+    fn unix_unlink(@ptr path: [u8], path_len: u64) -> i32 = "bs3_nbd_unix_unlink"
+    fn tcp_listen(@ptr host: [u8], host_len: u64, port: u16, backlog: i32) -> i32 = "bs3_nbd_tcp_listen"
+    fn tcp_local_port(fd: i32) -> i32 = "bs3_nbd_tcp_local_port"
+    fn accept_timeout(listen_fd: i32, timeout_ms: i32) -> i32 = "bs3_nbd_accept_timeout"
 }
 
 fn last_err(why: str) -> NbdErr needs { NbdSys } {
@@ -153,4 +159,75 @@ pub fn NbdSock.close(move sock: NbdSock) needs { NbdSys } {
     if fd >= 0 {
         let _ = NbdSys.close_fd(fd)
     }
+}
+
+/// Wraps an owned connected file descriptor as an `NbdSock`.
+pub fn NbdSock.from_fd(fd: i32) -> NbdSock {
+    NbdSock { fd }
+}
+
+/// Releases ownership of the descriptor without closing it.
+pub fn NbdSock.into_raw_fd(move sock: NbdSock) -> i32 {
+    let NbdSock { fd } = move sock
+    fd
+}
+
+/// Returns the underlying descriptor without consuming the handle.
+pub fn NbdSock.raw_fd(sock: NbdSock) -> i32 {
+    sock.fd
+}
+
+/// Sets socket send/receive timeouts in milliseconds so loops can poll `stop`.
+pub fn NbdSock.set_timeout_ms(sock: NbdSock, timeout_ms: i32) -> bool needs { NbdSys } {
+    NbdSys.sock_set_timeout(sock.fd, timeout_ms) == 0
+}
+
+/// Returns the underlying descriptor without consuming the handle.
+pub fn NbdDev.raw_fd(dev: NbdDev) -> i32 {
+    dev.fd
+}
+
+/// Binds, chmods and listens on an AF_UNIX stream socket, returning an owning `NbdSock`.
+pub fn unix_listen(path: str, mode: i32) -> NbdSock needs { NbdSys } fails { NbdErr } {
+    let bytes = std.bytes.of_str(path)
+    let rc = NbdSys.unix_listen(bytes.view_of(), bytes.len(), mode)
+    if rc < 0 {
+        fail last_err("nbd unix_listen failed")
+    }
+    NbdSock { fd: rc }
+}
+
+/// Unlinks `path` only if it is a socket; a missing path is not an error.
+pub fn unix_unlink(path: str) needs { NbdSys } fails { NbdErr } {
+    let bytes = std.bytes.of_str(path)
+    let rc = NbdSys.unix_unlink(bytes.view_of(), bytes.len())
+    if rc < 0 {
+        fail last_err("nbd unix_unlink failed")
+    }
+}
+
+/// Binds and listens on a numeric IPv4/IPv6 TCP address, returning an owning `NbdSock`.
+pub fn tcp_listen(host: str, port: u16, backlog: i32) -> NbdSock needs { NbdSys } fails { NbdErr } {
+    let bytes = std.bytes.of_str(host)
+    let rc = NbdSys.tcp_listen(bytes.view_of(), bytes.len(), port, backlog)
+    if rc < 0 {
+        fail last_err("nbd tcp_listen failed")
+    }
+    NbdSock { fd: rc }
+}
+
+/// Returns the local bound TCP port of a listening socket.
+pub fn tcp_local_port(sock: NbdSock) -> u16 needs { NbdSys } fails { NbdErr } {
+    let port = NbdSys.tcp_local_port(sock.fd)
+    if port <= 0 || port > 65535 {
+        fail last_err("nbd tcp_local_port failed")
+    }
+    port.to_u16()
+}
+
+/// Waits up to `timeout_ms` for a connection and accepts it, or returns `.None` on timeout/error.
+pub fn accept_timeout(listener: NbdSock, timeout_ms: i32) -> Option<NbdSock> needs { NbdSys } {
+    let fd = NbdSys.accept_timeout(listener.fd, timeout_ms)
+    if fd < 0 { return .None }
+    .Some(NbdSock { fd })
 }
