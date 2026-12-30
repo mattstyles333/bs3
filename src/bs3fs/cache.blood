@@ -13,20 +13,105 @@ const PREFETCH: u64 = 4
 @derive(Copy, Eq, Hash)
 pub struct BlockKey { pub ino: u64, pub gen: u64, pub index: u64, pub small: bool }
 
+@derive(Copy)
+struct BlockLink { prev: Option<u64>, next: Option<u64> }
+
 struct BlockEntry { key: BlockKey, data: std.sync.Shared<Vec<u8>> }
 
-/// Read blocks, the oldest go first, bounded by their bytes. A reader takes a shared handle under
-/// the cache lock and copies the bytes outside it.
-pub struct Blocks { map: Map<BlockKey, u64>, slots: Vec<BlockEntry>, order: std.VecDeque<BlockKey>, bytes: u64, max: u64 }
+/// Read blocks in a byte-bounded O(1) LRU slab. A hit moves to MRU on `share`; `put` evicts the LRU
+/// tail. A reader takes a shared handle under the cache lock and copies or sends the bytes outside it.
+pub struct Blocks {
+    map: Map<BlockKey, u64>,
+    slots: Vec<BlockEntry>,
+    links: Vec<BlockLink>,
+    head: Option<u64>,
+    tail: Option<u64>,
+    bytes: u64,
+    max: u64,
+}
 
-pub fn Blocks.new(cache_mb: u64) -> Blocks { Blocks { map: Map.new(), slots: Vec.new_linear<BlockEntry>(), order: std.VecDeque.new<BlockKey>(), bytes: 0, max: cache_mb * 1_048_576 } }
+pub fn Blocks.new(cache_mb: u64) -> Blocks {
+    Blocks { map: Map.new(), slots: Vec.new_linear<BlockEntry>(), links: Vec.new<BlockLink>(), head: .None, tail: .None, bytes: 0, max: cache_mb * 1_048_576 }
+}
+
+/// Detaches `slot` from the LRU list; its neighbors now bypass it.
+fn Blocks.detach(mut b: Blocks, slot: u64) {
+    if slot >= b.links.len() { return }
+    let link = b.links[slot]
+    if link.prev is .Some(p) {
+        let pl = b.links[p]
+        pl.next = link.next
+        b.links[p] = pl
+    } else {
+        b.head = link.next
+    }
+    if link.next is .Some(q) {
+        let ql = b.links[q]
+        ql.prev = link.prev
+        b.links[q] = ql
+    } else {
+        b.tail = link.prev
+    }
+}
+
+/// Moves `slot` to the MRU head in O(1).
+fn Blocks.touch(mut b: Blocks, slot: u64) {
+    if b.head == .Some(slot) { return }
+    b.detach(slot)
+    let old_head = b.head
+    b.links[slot] = BlockLink { prev: .None, next: old_head }
+    if old_head is .Some(h) {
+        let hl = b.links[h]
+        hl.prev = .Some(slot)
+        b.links[h] = hl
+    } else {
+        b.tail = .Some(slot)
+    }
+    b.head = .Some(slot)
+}
+
+/// Removes `slot` from the slab, fixing the moved last entry's links and map index.
+fn Blocks.drop_slot(mut b: Blocks, slot: u64) {
+    if slot >= b.slots.len() { return }
+    b.detach(slot)
+    let last = b.slots.len() - 1
+    let removed = b.slots.swap_remove(slot) catch { std.NotFound { .. } => return }
+    let last_link = b.links.pop() ?? BlockLink { prev: .None, next: .None }
+    if slot != last {
+        b.links[slot] = last_link
+        let moved = b.slots.view_linear()[slot].key
+        b.map.insert(moved, slot)
+        if last_link.prev is .Some(p) {
+            let pl = b.links[p]
+            pl.next = .Some(slot)
+            b.links[p] = pl
+        } else {
+            b.head = .Some(slot)
+        }
+        if last_link.next is .Some(q) {
+            let ql = b.links[q]
+            ql.prev = .Some(slot)
+            b.links[q] = ql
+        } else {
+            b.tail = .Some(slot)
+        }
+    }
+    let BlockEntry { key: _, data } = move removed
+    let n = std.sync.Shared.with(data) { bytes => bytes.len() }
+    std.sync.Shared.release(move data)
+    if b.bytes >= n { b.bytes -= n } else { b.bytes = 0 }
+}
 
 /// A shared handle to the block for `key`, without copying its bytes. The caller releases it.
-pub fn Blocks.share(b: Blocks, key: BlockKey) -> Option<std.sync.Shared<Vec<u8>>> {
+pub fn Blocks.share(mut b: Blocks, key: BlockKey) -> Option<std.sync.Shared<Vec<u8>>> {
     let .Some(slot) = b.map.lookup(key) else { return .None }
-    let entries = b.slots.view_linear()
-    if slot >= entries.len() { return .None }
-    .Some(std.sync.Shared.share(entries[slot].data))
+    let data = {
+        let entries = b.slots.view_linear()
+        if slot >= entries.len() { return .None }
+        std.sync.Shared.share(entries[slot].data)
+    }
+    b.touch(slot)
+    .Some(move data)
 }
 
 /// Appends at most `take` bytes of a shared block, from `skip` on, and releases the handle.
@@ -48,33 +133,27 @@ pub fn Blocks.put(mut b: Blocks, key: BlockKey, move data: Vec<u8>) {
     let n = data.len()
     if n > b.max || b.map.contains(key) { return }
     while b.bytes + n > b.max {
-        let .Some(oldest) = b.order.pop_front() else { break }
-        if b.map.remove(oldest) is .Some(slot) { b.drop_slot(slot) }
+        let .Some(tail) = b.tail else { break }
+        b.drop_slot(tail)
     }
-    let slot = b.slots.len_linear()
+    let slot = b.slots.len()
+    let old_head = b.head
     b.slots.push_linear(BlockEntry { key, data: std.sync.Shared.new(move data) })
-    b.bytes += n
-    b.order.push_back(key)
-    b.map.insert(key, slot)
-}
-
-/// Drops one slot, updating the moved entry's index and releasing its block.
-fn Blocks.drop_slot(mut b: Blocks, slot: u64) {
-    if slot >= b.slots.len_linear() { return }
-    let last = b.slots.len_linear() - 1
-    let removed = b.slots.swap_remove(slot) catch { std.NotFound { .. } => return }
-    if slot != last {
-        let moved = b.slots.view_linear()[slot].key
-        b.map.insert(moved, slot)
+    b.links.push(BlockLink { prev: .None, next: old_head })
+    if old_head is .Some(h) {
+        let hl = b.links[h]
+        hl.prev = .Some(slot)
+        b.links[h] = hl
+    } else {
+        b.tail = .Some(slot)
     }
-    let BlockEntry { key: _, data } = move removed
-    let n = std.sync.Shared.with(data) { bytes => bytes.len() }
-    std.sync.Shared.release(move data)
-    b.bytes -= n
+    b.head = .Some(slot)
+    b.bytes += n
+    b.map.insert(key, slot)
 }
 
 /// Releases every cached block.
 pub fn Blocks.close(move b: Blocks) {
-    let Blocks { map: _, slots, order: _, bytes: _, max: _ } = move b
+    let Blocks { map: _, slots, links: _, head: _, tail: _, bytes: _, max: _ } = move b
     slots.drain_with { move e => { let BlockEntry { key: _, data } = move e; std.sync.Shared.release(move data) } }
 }

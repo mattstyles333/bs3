@@ -570,14 +570,66 @@ pub fn Vfs.create(v: Vfs, parent: u64, name: str, mode: u32, flags: u32) -> (FsE
     (v.hand_out(ino)?, FsOpen { fh, flags: 0 })
 }
 
-pub fn Vfs.read(v: Vfs, ino: u64, fh: u64, offset: u64, size: u32) -> Vec<u8> needs { base.Outbound, std.sys.Clock } fails { FsErr } {
-    let n = v.node(ino)?
-    if n.local {
-        let buffered: Option<Vec<u8>> = v.gates[ino % GATES].with { mut _g => v.read_staged(ino, offset, size.to_u64())? }
-        if buffered is .Some(b) { return b }
-        n = v.node(ino)?
+/// Read bytes: owned, or a shared cached block with the offset and length to send from it.
+pub linear enum ReadSlice {
+    Owned { data: Vec<u8> }
+    Shared { data: std.sync.Shared<Vec<u8>>, off: u64, len: u64 }
+}
+
+pub fn ReadSlice.owned(move data: Vec<u8>) -> ReadSlice { ReadSlice.Owned { data } }
+
+pub fn ReadSlice.shared(move data: std.sync.Shared<Vec<u8>>, off: u64, len: u64) -> ReadSlice { ReadSlice.Shared { data, off, len } }
+
+/// Consumes a slice by handing its bytes to `owned` or its shared block to `shared`.
+pub fn ReadSlice.consume<R: ?Discard>(move s: ReadSlice, owned: fn(move Vec<u8>) -> R, shared: fn(move std.sync.Shared<Vec<u8>>, u64, u64) -> R) -> R {
+    match move s {
+        .Owned { data } => owned(move data),
+        .Shared { data, off, len } => shared(move data, off, len),
     }
-    v.read_remote(ino, fh, n, offset, size.to_u64())?
+}
+
+@derive(Copy)
+struct NodeBrief { size: u64, gen: u64, local: bool }
+
+fn Vfs.read_info(v: Vfs, ino: u64) -> NodeBrief fails { FsErr } {
+    v.meta.with { mut m =>
+        let .Some(n) = m.nodes.get_view(ino) else { fail FsErr { errno: ENOENT } }
+        NodeBrief { size: n.size, gen: n.gen, local: n.local }
+    }
+}
+
+/// The file's full object key, taken only on backend fetches and prefetch scheduling.
+fn Vfs.read_key(v: Vfs, ino: u64) -> Option<str> {
+    v.meta.with { mut m => match m.nodes.get_view(ino) {
+        .Some(n) => Option<str>.Some(v.full(n.key)),
+        .None => .None,
+    } }
+}
+
+// bandage-ignore-next-line unused-function -- public read API kept for callers outside the mount path
+pub fn Vfs.read(v: Vfs, ino: u64, fh: u64, offset: u64, size: u32) -> Vec<u8> needs { base.Outbound, std.sys.Clock } fails { FsErr } {
+    let slice = v.read_shared(ino, fh, offset, size)?
+    ReadSlice.consume(move slice, { move data => data }, { move data, off, len =>
+        let out: Vec<u8> = std.sync.Shared.with(data) { bytes =>
+            if off >= bytes.len() { [] } else {
+                let n = std.num.min(bytes.len() - off, len)
+                base.copy_of(bytes[off..off + n])
+            }
+        }
+        std.sync.Shared.release(move data)
+        out
+    })
+}
+
+pub fn Vfs.read_shared(v: Vfs, ino: u64, fh: u64, offset: u64, size: u32) -> ReadSlice needs { base.Outbound, std.sys.Clock } fails { FsErr } {
+    let info = v.read_info(ino)?
+    if info.local {
+        let buffered: Option<Vec<u8>> = v.gates[ino % GATES].with { mut _g => v.read_staged(ino, offset, size.to_u64())? }
+        if buffered is .Some(b) { return ReadSlice.owned(move b) }
+        let again = v.read_info(ino)?
+        return v.read_remote_slice(ino, fh, again, offset, size.to_u64())?
+    }
+    v.read_remote_slice(ino, fh, info, offset, size.to_u64())?
 }
 
 /// From the buffer or in-flight async commit, or `.None` once the server has all the file.
@@ -615,16 +667,19 @@ fn Vfs.read_staged(v: Vfs, ino: u64, offset: u64, size: u64) -> Option<Vec<u8>> 
 }
 
 /// From the block cache. Reads in order take whole windows and have the next ones fetched ahead;
-/// others fetch only the small blocks they touch.
-fn Vfs.read_remote(v: Vfs, ino: u64, fh: u64, n: Node, offset: u64, size: u64) -> Vec<u8> needs { base.Outbound, std.sys.Clock } fails { FsErr } {
-    if offset >= n.size || size == 0 { return [] }
-    let end = std.num.min(offset + size, n.size)
-    let key = v.full(n.key)
-    if v.config.cache_mb == 0 { return v.backend.get_range(key, offset, end - offset)? }
+/// others fetch only the small blocks they touch. A read inside one cached block is returned
+/// without copying its bytes.
+fn Vfs.read_remote_slice(v: Vfs, ino: u64, fh: u64, info: NodeBrief, offset: u64, size: u64) -> ReadSlice needs { base.Outbound, std.sys.Clock } fails { FsErr } {
+    if offset >= info.size || size == 0 { return ReadSlice.owned([]) }
+    let end = std.num.min(offset + size, info.size)
+    if v.config.cache_mb == 0 {
+        let .Some(key) = v.read_key(ino) else { fail FsErr { errno: ENOENT } }
+        return ReadSlice.owned(v.backend.get_range(key, offset, end - offset)?)
+    }
     // A small first read at offset 0 is usually a header probe, so it fetches only small blocks.
     // Sequential evidence (a second read advancing past the first, or a large first read) promotes
     // to whole windows and read-ahead.
-    let probe = offset == 0 && size < 131_072 && n.size > 262_144
+    let probe = offset == 0 && size < 131_072 && info.size > 262_144
     // Reads in order reach the workers slightly out of order, so near the end of the last one counts.
     let in_order = v.meta.with { mut m =>
         let in_order = false
@@ -648,12 +703,35 @@ fn Vfs.read_remote(v: Vfs, ino: u64, fh: u64, n: Node, offset: u64, size: u64) -
         in_order
     }
     let windows = v.config.cache_mb * 1_048_576 >= (PREFETCH + 1) * WINDOW
+    let last_window = BlockKey { ino, gen: info.gen, index: (end - 1) / WINDOW, small: false }
+    // Single cached block: share it and send its slice directly.
+    if offset / WINDOW == last_window.index {
+        match (v.meta.with { mut m => m.blocks.share(last_window) }) {
+            .Some(data) => {
+                if in_order && windows { v.read_ahead(ino, last_window, info.size) }
+                return ReadSlice.shared(move data, offset - last_window.index * WINDOW, end - offset)
+            },
+            .None => {},
+        }
+    }
+    if offset / SMALL == (end - 1) / SMALL {
+        let small = BlockKey { ino, gen: info.gen, index: offset / SMALL, small: true }
+        match (v.meta.with { mut m => m.blocks.share(small) }) {
+            .Some(data) => {
+                if in_order && windows { v.read_ahead(ino, last_window, info.size) }
+                return ReadSlice.shared(move data, offset - small.index * SMALL, end - offset)
+            },
+            .None => {},
+        }
+    }
     let out: Vec<u8> = Vec.with_capacity(end - offset)
     let at = offset
+    let key = ""
+    let have_key = false
     while at < end {
         let index = at / WINDOW
-        let window = BlockKey { ino, gen: n.gen, index, small: false }
-        let small = BlockKey { ino, gen: n.gen, index: at / SMALL, small: true }
+        let window = BlockKey { ino, gen: info.gen, index, small: false }
+        let small = BlockKey { ino, gen: info.gen, index: at / SMALL, small: true }
         let (block, skip, coming) = v.meta.with { mut m =>
             if m.blocks.share(window) is .Some(b) {
                 (Option<std.sync.Shared<Vec<u8>>>.Some(b), at - index * WINDOW, false)
@@ -673,15 +751,20 @@ fn Vfs.read_remote(v: Vfs, ino: u64, fh: u64, n: Node, offset: u64, size: u64) -
             .None => {}
         }
         if coming { v.tick(); continue }
+        if !have_key {
+            let .Some(k) = v.read_key(ino) else { fail FsErr { errno: ENOENT } }
+            key = k
+            have_key = true
+        }
         let got = if in_order && windows {
-            v.read_ahead(key, window, n.size)
-            v.fetch_window(key, window, n.size, at, end, mut out)?
-        } else { v.fetch_small(key, small, n.size, at, end, mut out)? }
+            v.read_ahead(ino, window, info.size)
+            v.fetch_window(key, window, info.size, at, end, mut out)?
+        } else { v.fetch_small(key, small, info.size, at, end, mut out)? }
         if got == 0 { break }
         at += got
     }
-    if in_order && windows { v.read_ahead(key, BlockKey { ino, gen: n.gen, index: (end - 1) / WINDOW, small: false }, n.size) }
-    out
+    if in_order && windows { v.read_ahead(ino, last_window, info.size) }
+    ReadSlice.owned(move out)
 }
 
 /// Fetches the window that holds `at`, keeps it as it came, and appends what `out` wants of it.
@@ -750,20 +833,28 @@ fn Vfs.fetch_small(v: Vfs, key: str, block: BlockKey, size: u64, at: u64, end: u
 }
 
 /// Has the windows after `last` fetched, at most `PREFETCH` at a time for one file.
-fn Vfs.read_ahead(v: Vfs, key: str, last: BlockKey, size: u64) {
+fn Vfs.read_ahead(v: Vfs, ino: u64, last: BlockKey, size: u64) {
     for i in 1..=PREFETCH {
         let start = (last.index + i) * WINDOW
         if start >= size { return }
         let window = BlockKey { index: last.index + i, ..last }
-        let take = v.meta.with { mut m =>
+        let (take, key) = v.meta.with { mut m =>
             let mine: u64 = 0
             for k in m.loading.keys_view() { if m.loading.lookup(k) == .Some(last.ino) { mine += 1 } }
             let take = mine < PREFETCH && !m.blocks.contains(window) && !m.loading.contains(window)
-            if take { m.loading.insert(window, last.ino) }
-            take
+            if take {
+                match m.nodes.get_view(last.ino) {
+                    .Some(n) => {
+                        let key = v.full(n.key)
+                        m.loading.insert(window, last.ino)
+                        (true, key)
+                    },
+                    .None => (false, ""),
+                }
+            } else { (false, "") }
         }
         if !take { continue }
-        let job = Job { work: .Ahead, ticket: 0, key: key.clone(), id: "", number: 0, body: [], block: window, from: start, len: std.num.min(WINDOW, size - start) }
+        let job = Job { work: .Ahead, ticket: 0, key: key, id: "", number: 0, body: [], block: window, from: start, len: std.num.min(WINDOW, size - start) }
         if v.reads.try_send(move job) is .Err(_) { v.meta.with { mut m => let _ = m.loading.remove(window) } }
     }
 }

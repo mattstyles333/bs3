@@ -11,11 +11,11 @@ const ON_SIGNAL: u64 = 2
 const ON_DONE: u64 = 3
 
 /// What a request is answered with.
-priv enum Reply {
+priv linear enum Reply {
     /// The answer is in the worker's `out` buffer.
     Data,
     /// Read data, as the handler gave it.
-    Raw { data: Vec<u8> },
+    Raw { data: ReadData },
     Fail { errno: i32 },
     /// The kernel wants no answer.
     Silent,
@@ -95,8 +95,14 @@ priv fn answer(node: u64, req: Request, body: [u8], mut out: std.bytes.Bytes) ->
             .Data
         }
         .Read { fh, offset, size } => {
-            let data = Handler.read(node, fh, offset, size)?
-            if data.len() > size.to_u64() { .Fail { errno: EIO } } else { .Raw { data } }
+            let max = size.to_u64()
+            match Handler.read(node, fh, offset, size)? {
+                .Owned { data } => if data.len() > max { .Fail { errno: EIO } } else { .Raw { data: ReadData.owned(move data) } },
+                .Shared { data, off, len } => if len > max {
+                    ReadData.close(ReadData.shared(move data, off, len))
+                    .Fail { errno: EIO }
+                } else { .Raw { data: ReadData.shared(move data, off, len) } },
+            }
         }
         .Readdir { fh, offset, size, plus } => listing(node, fh, offset, size, plus, mut out)?,
         .Write { fh, offset, size } => {
@@ -170,9 +176,24 @@ priv fn handle(fd: i32, request: [u8], mut header: std.bytes.Bytes, mut out: std
         FuseErr { errno } => Reply.Fail { errno },
         Bad {} => Reply.Fail { errno: EINVAL },
     }
-    match reply {
+    match move reply {
         .Data => send(fd, h.unique, 0, out.view_of(), mut header),
-        .Raw { data } => send(fd, h.unique, 0, data.view_of(), mut header),
+        .Raw { data } => {
+            match move data {
+                .Owned { data } => send(fd, h.unique, 0, data.view_of(), mut header),
+                .Shared { data, off, len } => {
+                    defer std.sync.Shared.release(move data)
+                    std.sync.Shared.with(data) { bytes =>
+                        let n = bytes.len()
+                        if off > n || len > n - off {
+                            send(fd, h.unique, EIO, [], mut header)
+                        } else {
+                            send(fd, h.unique, 0, bytes.view_of()[off..off + len], mut header)
+                        }
+                    }
+                },
+            }
+        }
         .Fail { errno } => {
             // These never get a reply, whatever went wrong.
             if h.opcode != OP_FORGET && h.opcode != OP_BATCH_FORGET { send(fd, h.unique, errno, [], mut header) }
