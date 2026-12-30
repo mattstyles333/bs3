@@ -197,20 +197,32 @@ static void put_u64_le(uint8_t *dst, uint64_t v) {
 static void uring_destroy(struct bs3_uring *r) {
     if (r->sqes != NULL && r->sqes != MAP_FAILED) {
         munmap(r->sqes, r->sqes_sz);
-        r->sqes = NULL;
     }
     if (!r->single_mmap && r->cq_ring != NULL && r->cq_ring != MAP_FAILED) {
         munmap(r->cq_ring, r->cq_ring_sz);
-        r->cq_ring = NULL;
     }
     if (r->sq_ring != NULL && r->sq_ring != MAP_FAILED) {
         munmap(r->sq_ring, r->sq_ring_sz);
-        r->sq_ring = NULL;
     }
     if (r->ring_fd >= 0) {
         close(r->ring_fd);
-        r->ring_fd = -1;
     }
+    r->ring_fd = -1;
+    r->sq_ring = NULL;
+    r->sq_ring_sz = 0U;
+    r->cq_ring = NULL;
+    r->cq_ring_sz = 0U;
+    r->sqes = NULL;
+    r->sqes_sz = 0U;
+    r->single_mmap = 0;
+    r->sq_head = NULL;
+    r->sq_tail = NULL;
+    r->sq_mask = NULL;
+    r->sq_array = NULL;
+    r->cq_head = NULL;
+    r->cq_tail = NULL;
+    r->cq_mask = NULL;
+    r->cqes = NULL;
     r->poisoned = 1;
 }
 
@@ -819,7 +831,8 @@ static int queue_submit_io_cmd(struct bs3_ublk_queue *q, uint32_t cmd_op, uint16
 /* Strictly non-blocking drain of already-completed CQEs in the CQ ring.
  * Never calls io_uring_enter(), so it cannot hang on driver-owned ublk fetches. */
 static void queue_drain_ready_cqes(struct bs3_ublk_queue *q) {
-    if (q->ring.cq_head == NULL || q->ring.cq_tail == NULL || q->ring.cq_mask == NULL) {
+    if (q->ring.ring_fd < 0 || q->ring.cq_ring == NULL ||
+        q->ring.cq_head == NULL || q->ring.cq_tail == NULL || q->ring.cq_mask == NULL) {
         return;
     }
     for (;;) {
@@ -1117,8 +1130,16 @@ int bs3_ublk_queue_commit(void *q_ptr, uint16_t tag, int32_t result) {
     if (queue_submit_io_cmd(q, UBLK_U_IO_COMMIT_AND_FETCH_REQ, tag, result) < 0) {
         return -1;
     }
-    q->in_flight_fetches++;
-    if (ring_submit_all(&q->ring, 1U, 0U, 0U) < 0) {
+    uint32_t sq_head_before = __atomic_load_n(q->ring.sq_head, __ATOMIC_ACQUIRE);
+    int sub_rc = ring_submit_all(&q->ring, 1U, 0U, 0U);
+    int sub_err = (sub_rc < 0) ? errno : 0;
+    uint32_t submitted = __atomic_load_n(q->ring.sq_head, __ATOMIC_ACQUIRE) - sq_head_before;
+    if (submitted > 1U) {
+        submitted = 1U;
+    }
+    q->in_flight_fetches += submitted;
+    if (sub_rc < 0) {
+        errno = sub_err;
         return -1;
     }
     return 0;
