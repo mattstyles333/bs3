@@ -70,13 +70,14 @@ pub fn encode_root_map(root: RootMap) -> Vec<u8> fails { BlkErr } {
         fail codec_err("RootMap entry_count exceeds MAX_SHARDS")
     }
     let total = ROOT_HEADER_BYTES + count * ENTRY_BYTES + CRC_BYTES
-    let b = std.buf.filled<u8>(total, 0)
-    std.bytes.store_u64_le(mut b, 0, ROOT_MAGIC)
-    std.bytes.store_u64_le(mut b, 8, root.size_bytes)
-    std.bytes.store_u32_le(mut b, 16, root.chunk_bytes)
-    std.bytes.store_u32_le(mut b, 20, 0)
-    std.bytes.store_u64_le(mut b, 24, count)
+    let out = std.bytes.Bytes.with_capacity(total)
+    out.push_u64_le(ROOT_MAGIC)
+    out.push_u64_le(root.size_bytes)
+    out.push_u32_le(root.chunk_bytes)
+    out.push_u32_le(0)
+    out.push_u64_le(count)
     let prev_shard: u32 = 0
+    let row: [u8; 48] = [0; 48]
     let i: u64 = 0
     while i < count {
         let e = root.entries[i]
@@ -90,20 +91,19 @@ pub fn encode_root_map(root: RootMap) -> Vec<u8> fails { BlkErr } {
             fail codec_err("RootMap entry has zero owner or uid")
         }
         prev_shard = e.shard_idx
-        let at = ROOT_HEADER_BYTES + i * ENTRY_BYTES
-        std.bytes.store_u32_le(mut b, at, e.shard_idx)
-        std.bytes.store_u32_le(mut b, at + 4, 0)
-        std.bytes.store_u64_le(mut b, at + 8, e.owner.hi)
-        std.bytes.store_u64_le(mut b, at + 16, e.owner.lo)
-        std.bytes.store_u64_le(mut b, at + 24, e.epoch)
-        std.bytes.store_u64_le(mut b, at + 32, e.rev)
-        std.bytes.store_u64_le(mut b, at + 40, e.uid)
+        std.bytes.store_u32_le_slice(mut row, 0, e.shard_idx)
+        std.bytes.store_u32_le_slice(mut row, 4, 0)
+        std.bytes.store_u64_le_slice(mut row, 8, e.owner.hi)
+        std.bytes.store_u64_le_slice(mut row, 16, e.owner.lo)
+        std.bytes.store_u64_le_slice(mut row, 24, e.epoch)
+        std.bytes.store_u64_le_slice(mut row, 32, e.rev)
+        std.bytes.store_u64_le_slice(mut row, 40, e.uid)
+        out.push_bytes(row)
         i += 1
     }
-    let payload_end = total - CRC_BYTES
-    let crc = coding.crc32c(0, b.view_of()[0..payload_end])
-    std.bytes.store_u32_le(mut b, payload_end, crc)
-    bind.derive.vec_from_buf(move b)
+    let crc = coding.crc32c(0, out.view_of())
+    out.push_u32_le(crc)
+    std.bytes.Bytes.into_vec(move out)
 }
 
 /// Strictly decodes `RootMap` (`BS3BRUT1`). Fails closed with `EIO` on any violation.
@@ -143,7 +143,7 @@ pub fn decode_root_map(
     }
     let chunk_count = validate_volume_size_eio(size_bytes, chunk_bytes)?
     let max_shards = shard_count_for(chunk_count)
-    let entries: Vec<ShardRef> = []
+    let entries: Vec<ShardRef> = Vec.with_capacity(entry_count)
     let prev_shard: u32 = 0
     let i: u64 = 0
     while i < entry_count {
@@ -192,14 +192,15 @@ pub fn encode_shard_page(page: ShardPage) -> Vec<u8> fails { BlkErr } {
     let lo_idx = page.shard_idx.to_u64() * SHARD_CHUNKS
     let hi_idx = lo_idx + SHARD_CHUNKS
     let total = SHARD_HEADER_BYTES + count * ENTRY_BYTES + CRC_BYTES
-    let b = std.buf.filled<u8>(total, 0)
-    std.bytes.store_u64_le(mut b, 0, SHARD_MAGIC)
-    std.bytes.store_u32_le(mut b, 8, page.shard_idx)
-    std.bytes.store_u32_le(mut b, 12, 0)
-    std.bytes.store_u32_le(mut b, 16, page.chunk_bytes)
-    std.bytes.store_u32_le(mut b, 20, 0)
-    std.bytes.store_u64_le(mut b, 24, count)
+    let out = std.bytes.Bytes.with_capacity(total)
+    out.push_u64_le(SHARD_MAGIC)
+    out.push_u32_le(page.shard_idx)
+    out.push_u32_le(0)
+    out.push_u32_le(page.chunk_bytes)
+    out.push_u32_le(0)
+    out.push_u64_le(count)
     let prev_chunk: u64 = 0
+    let row: [u8; 48] = [0; 48]
     let i: u64 = 0
     while i < count {
         let e = page.entries[i]
@@ -213,19 +214,18 @@ pub fn encode_shard_page(page: ShardPage) -> Vec<u8> fails { BlkErr } {
             fail codec_err("ShardPage entry has zero owner or uid")
         }
         prev_chunk = e.chunk_idx
-        let at = SHARD_HEADER_BYTES + i * ENTRY_BYTES
-        std.bytes.store_u64_le(mut b, at, e.chunk_idx)
-        std.bytes.store_u64_le(mut b, at + 8, e.chunk_id.owner.hi)
-        std.bytes.store_u64_le(mut b, at + 16, e.chunk_id.owner.lo)
-        std.bytes.store_u64_le(mut b, at + 24, e.chunk_id.epoch)
-        std.bytes.store_u64_le(mut b, at + 32, e.chunk_id.seq)
-        std.bytes.store_u64_le(mut b, at + 40, e.chunk_id.uid)
+        std.bytes.store_u64_le_slice(mut row, 0, e.chunk_idx)
+        std.bytes.store_u64_le_slice(mut row, 8, e.chunk_id.owner.hi)
+        std.bytes.store_u64_le_slice(mut row, 16, e.chunk_id.owner.lo)
+        std.bytes.store_u64_le_slice(mut row, 24, e.chunk_id.epoch)
+        std.bytes.store_u64_le_slice(mut row, 32, e.chunk_id.seq)
+        std.bytes.store_u64_le_slice(mut row, 40, e.chunk_id.uid)
+        out.push_bytes(row)
         i += 1
     }
-    let payload_end = total - CRC_BYTES
-    let crc = coding.crc32c(0, b.view_of()[0..payload_end])
-    std.bytes.store_u32_le(mut b, payload_end, crc)
-    bind.derive.vec_from_buf(move b)
+    let crc = coding.crc32c(0, out.view_of())
+    out.push_u32_le(crc)
+    std.bytes.Bytes.into_vec(move out)
 }
 
 /// Strictly decodes `ShardPage` (`BS3BSHD1`). Fails closed with `EIO` on any violation.
@@ -264,7 +264,7 @@ pub fn decode_shard_page(buf: [u8], expected_shard_idx: u32, expected_chunk_byte
     }
     let lo_idx = shard_idx.to_u64() * SHARD_CHUNKS
     let hi_idx = lo_idx + SHARD_CHUNKS
-    let entries: Vec<ShardEntry> = []
+    let entries: Vec<ShardEntry> = Vec.with_capacity(entry_count)
     let prev_chunk: u64 = 0
     let i: u64 = 0
     while i < entry_count {
@@ -301,40 +301,47 @@ pub fn encode_wal_delta(wal: WalDelta, max_chunks: u64) -> Vec<u8> fails { BlkEr
         fail codec_err("WalDelta entry_count exceeds MAX_WAL_ENTRIES")
     }
     let total = WAL_HEADER_BYTES + count * ENTRY_BYTES + CRC_BYTES
-    let b = std.buf.filled<u8>(total, 0)
-    std.bytes.store_u64_le(mut b, 0, WAL_MAGIC)
-    std.bytes.store_u64_le(mut b, 8, wal.vol_uuid.hi)
-    std.bytes.store_u64_le(mut b, 16, wal.vol_uuid.lo)
-    std.bytes.store_u64_le(mut b, 24, wal.epoch)
-    std.bytes.store_u64_le(mut b, 32, wal.wal_seq)
-    std.bytes.store_u64_le(mut b, 40, count)
+    let out = std.bytes.Bytes.with_capacity(total)
+    out.push_u64_le(WAL_MAGIC)
+    out.push_u64_le(wal.vol_uuid.hi)
+    out.push_u64_le(wal.vol_uuid.lo)
+    out.push_u64_le(wal.epoch)
+    out.push_u64_le(wal.wal_seq)
+    out.push_u64_le(count)
     let prev_chunk: u64 = 0
+    // The unpacked row buffer is filled without zeroing and committed in batches.
+    let chunk: [u8; 3072] = [0; 3072]
     let i: u64 = 0
     while i < count {
-        let e = wal.entries[i]
-        if e.chunk_idx >= max_chunks {
-            fail encode_err("WalDelta chunk_idx exceeds max_chunks")
+        let n = std.num.min(64, count - i)
+        let j: u64 = 0
+        while j < n {
+            let e = wal.entries[i + j]
+            if e.chunk_idx >= max_chunks {
+                fail encode_err("WalDelta chunk_idx exceeds max_chunks")
+            }
+            if i + j > 0 && e.chunk_idx <= prev_chunk {
+                fail encode_err("WalDelta entries must be strictly sorted by chunk_idx")
+            }
+            prev_chunk = e.chunk_idx
+            if !e.chunk_id.is_zero() && (e.chunk_id.owner.is_zero() || e.chunk_id.uid == 0) {
+                fail encode_err("WalDelta entry is half-zero corrupt ChunkId")
+            }
+            let at = j * ENTRY_BYTES
+            std.bytes.store_u64_le_slice(mut chunk, at, e.chunk_idx)
+            std.bytes.store_u64_le_slice(mut chunk, at + 8, e.chunk_id.owner.hi)
+            std.bytes.store_u64_le_slice(mut chunk, at + 16, e.chunk_id.owner.lo)
+            std.bytes.store_u64_le_slice(mut chunk, at + 24, e.chunk_id.epoch)
+            std.bytes.store_u64_le_slice(mut chunk, at + 32, e.chunk_id.seq)
+            std.bytes.store_u64_le_slice(mut chunk, at + 40, e.chunk_id.uid)
+            j += 1
         }
-        if i > 0 && e.chunk_idx <= prev_chunk {
-            fail encode_err("WalDelta entries must be strictly sorted by chunk_idx")
-        }
-        prev_chunk = e.chunk_idx
-        if !e.chunk_id.is_zero() && (e.chunk_id.owner.is_zero() || e.chunk_id.uid == 0) {
-            fail encode_err("WalDelta entry is half-zero corrupt ChunkId")
-        }
-        let at = WAL_HEADER_BYTES + i * ENTRY_BYTES
-        std.bytes.store_u64_le(mut b, at, e.chunk_idx)
-        std.bytes.store_u64_le(mut b, at + 8, e.chunk_id.owner.hi)
-        std.bytes.store_u64_le(mut b, at + 16, e.chunk_id.owner.lo)
-        std.bytes.store_u64_le(mut b, at + 24, e.chunk_id.epoch)
-        std.bytes.store_u64_le(mut b, at + 32, e.chunk_id.seq)
-        std.bytes.store_u64_le(mut b, at + 40, e.chunk_id.uid)
-        i += 1
+        out.push_bytes(chunk[0..j * ENTRY_BYTES])
+        i += n
     }
-    let payload_end = total - CRC_BYTES
-    let crc = coding.crc32c(0, b.view_of()[0..payload_end])
-    std.bytes.store_u32_le(mut b, payload_end, crc)
-    bind.derive.vec_from_buf(move b)
+    let crc = coding.crc32c(0, out.view_of())
+    out.push_u32_le(crc)
+    std.bytes.Bytes.into_vec(move out)
 }
 
 /// Strictly decodes `WalDelta` (`BS3BWAL1`). Fails closed with `EIO` on any violation.
@@ -379,7 +386,7 @@ pub fn decode_wal_delta(
     if wal_seq != expected_wal_seq {
         fail codec_err("WalDelta wal_seq mismatch")
     }
-    let entries: Vec<WalEntry> = []
+    let entries: Vec<WalEntry> = Vec.with_capacity(entry_count)
     let prev_chunk: u64 = 0
     let i: u64 = 0
     while i < entry_count {
