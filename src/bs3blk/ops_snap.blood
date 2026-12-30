@@ -95,6 +95,169 @@ priv fn snap_unreg(
     fence_unregister(store, ticket, rem)?
 }
 
+/// Best-effort removal of a demonstrably pre-mutation ticket. `fence_unregister`
+/// requires exact field-for-field `PendingOp` equality, so a transition that
+/// committed uncertainly leaves the new entry safely in place (`EBUSY` ignored).
+priv fn snap_best_effort_unregister(
+    store: Store,
+    ticket: FenceTicket,
+    deadline_ms: u64,
+) -> () needs { base.Outbound, bs3blk.BootClock, std.sys.Clock, std.sys.Random } {
+    let _ = try {
+        let rem = manifest_remaining(deadline_ms)?
+        fence_unregister(store, ticket, rem)?
+    } catch {
+        // bandage-ignore-next-line empty-catch-swallow -- best-effort cleanup intentionally ignores fence errors
+        BlkErr { .. } => (),
+    }
+}
+
+/// Transitions a ticket to `committing`; on any pre-mutation failure (before a
+/// target PUT has been sent) best-effort removes the un-transitioned ticket.
+priv fn snap_set_committing(
+    store: Store,
+    ticket: FenceTicket,
+    target_key: str,
+    cond_mode: str,
+    if_match: str,
+    commit_id: str,
+    deadline_ms: u64,
+) -> FenceTicket needs { base.Outbound, bs3blk.BootClock, std.sys.Clock, std.sys.Random } fails { BlkErr } {
+    let prior = ticket.clone()
+    try {
+        let rem = manifest_remaining(deadline_ms)?
+        fence_set_committing(
+            store,
+            ticket,
+            target_key,
+            cond_mode,
+            if_match,
+            commit_id,
+            rem,
+        )?
+    } catch {
+        BlkErr { errno, msg } => {
+            snap_best_effort_unregister(store, prior, deadline_ms)
+            fail BlkErr { errno, msg }
+        },
+    }
+}
+
+/// Parses exact `snap_pins/<vol>/<snap>/<32hex>.json` and returns its pin id.
+priv fn snap_parse_snap_pin_key(
+    key: str,
+    expected_vol_hex: str,
+    expected_snap: str,
+) -> str fails { BlkErr } {
+    if !is_hex_lower(expected_vol_hex, 32) || !valid_name(expected_snap) {
+        fail BlkErr { errno: EIO, msg: "invalid expected snapshot pin identity" }
+    }
+    let prefix = "snap_pins/${expected_vol_hex}/${expected_snap}/"
+    if !key.starts_with(prefix) || !key.ends_with(".json") || key.len() != prefix.len() + 37 {
+        fail BlkErr { errno: EIO, msg: "non-canonical snapshot pin key" }
+    }
+    let rest = key[prefix.len()..].clone()
+    let pid = rest[..32].clone()
+    if !is_hex_lower(pid, 32) {
+        fail BlkErr { errno: EIO, msg: "invalid pin id in snapshot pin key" }
+    }
+    pid
+}
+
+/// Parses exact `ro_pins/<vol>/<32hex>.json` and returns its pin id.
+priv fn snap_parse_ro_pin_key(
+    key: str,
+    expected_vol_hex: str,
+) -> str fails { BlkErr } {
+    if !is_hex_lower(expected_vol_hex, 32) {
+        fail BlkErr { errno: EIO, msg: "invalid expected read-only pin identity" }
+    }
+    let prefix = "ro_pins/${expected_vol_hex}/"
+    if !key.starts_with(prefix) || !key.ends_with(".json") || key.len() != prefix.len() + 37 {
+        fail BlkErr { errno: EIO, msg: "non-canonical read-only pin key" }
+    }
+    let rest = key[prefix.len()..].clone()
+    let pid = rest[..32].clone()
+    if !is_hex_lower(pid, 32) {
+        fail BlkErr { errno: EIO, msg: "invalid pin id in read-only pin key" }
+    }
+    pid
+}
+
+/// Parses any canonical snapshot pin key under `snap_pins/<vol>/` into `(snap_name, pin_id)`.
+priv fn snap_parse_any_snap_pin_key(
+    key: str,
+    expected_vol_hex: str,
+) -> (str, str) fails { BlkErr } {
+    if !is_hex_lower(expected_vol_hex, 32) {
+        fail BlkErr { errno: EIO, msg: "invalid expected snapshot pin identity" }
+    }
+    let prefix = "snap_pins/${expected_vol_hex}/"
+    if !key.starts_with(prefix) {
+        fail BlkErr { errno: EIO, msg: "non-canonical snapshot pin key" }
+    }
+    let rest = key[prefix.len()..].clone()
+    let slash: u64 = rest.find("/") ?? (fail BlkErr { errno: EIO, msg: "non-canonical snapshot pin key" })
+    let snap = rest[..slash].clone()
+    if !valid_name(snap) {
+        fail BlkErr { errno: EIO, msg: "invalid snapshot name in pin key" }
+    }
+    let pid = snap_parse_snap_pin_key(key, expected_vol_hex, snap.clone())?
+    (snap, pid)
+}
+
+/// Parses any canonical pin key (`snap_pins/...` or `ro_pins/...`) into
+/// `(vol_uuid, snap_name_or_empty, pin_id)`; non-pin keys fail closed `EIO`.
+priv fn snap_parse_pin_key_identity(rel_key: str) -> (str, str, str) fails { BlkErr } {
+    try { validate_rel_key(rel_key)? } catch {
+        BlkErr { msg, .. } => fail BlkErr { errno: EIO, msg },
+    }
+    let parts = rel_key.split("/")
+    if parts.len() == 4 && parts[0] == "snap_pins" {
+        let pid = snap_parse_snap_pin_key(rel_key, parts[1].clone(), parts[2].clone())?
+        return (parts[1].clone(), parts[2].clone(), pid)
+    }
+    if parts.len() == 3 && parts[0] == "ro_pins" {
+        let pid = snap_parse_ro_pin_key(rel_key, parts[1].clone())?
+        return (parts[1].clone(), "", pid)
+    }
+    fail BlkErr { errno: EIO, msg: "not a canonical pin key" }
+}
+
+/// Binds a decoded `PinDoc` to its canonical key identity; only minimal
+/// reconciler-generated `"aborted"` tombstones are accepted without identity.
+priv fn snap_verify_pin_identity(
+    pin: PinDoc,
+    expected_pin_id: str,
+    expected_vol_hex: str,
+    expected_snap_name: str,
+) -> () fails { BlkErr } {
+    if pin.state == "aborted" {
+        if !pin.commit_id.starts_with("abort:")
+            || !pin.pin_id.is_empty()
+            || !pin.vol_uuid.is_empty()
+            || !pin.snap_name.is_empty()
+            || !pin.holder.is_empty()
+            || !pin.base_root.is_empty()
+            || pin.size_bytes != 0
+            || pin.chunk_bytes != 0
+            || pin.wal_epoch != 0
+            || !pin.wal_tail.is_empty()
+            || pin.created_ms != 0 {
+            fail BlkErr { errno: EIO, msg: "aborted pin tombstone shape invalid" }
+        }
+        return ()
+    }
+    if pin.state != "active" && pin.state != "released" {
+        fail BlkErr { errno: EIO, msg: "invalid pin state" }
+    }
+    if pin.pin_id != expected_pin_id
+        || pin.vol_uuid != expected_vol_hex
+        || pin.snap_name != expected_snap_name {
+        fail BlkErr { errno: EIO, msg: "pin identity does not match key" }
+    }
+}
+
 priv fn snap_finish_cas(
     store: Store,
     ticket: FenceTicket,
@@ -113,7 +276,8 @@ priv fn snap_finish_cas(
             fail BlkErr { errno: conflict_errno, msg: conflict_msg.clone() }
         },
         .Rejected { errno, msg, .. } => {
-            snap_unreg(store, ticket, deadline_ms)?
+            // A retry may observe `.Rejected` while an earlier timed-out PUT is
+            // still on the wire: keep the fence pending for ops_reconcile.
             let final_errno = if errno == 0 { EIO } else { errno }
             fail BlkErr { errno: final_errno, msg: msg.clone() }
         },
@@ -294,15 +458,14 @@ pub fn snapshot_create(
             fail BlkErr { errno, msg }
         },
     }
-    let rem1 = manifest_remaining(deadline_ms)?
-    let ticket2 = fence_set_committing(
+    let ticket2 = snap_set_committing(
         store,
         ticket,
         snap_key.clone(),
         cond_mode.clone(),
         if_match.clone(),
         commit_id.clone(),
-        rem1,
+        deadline_ms,
     )?
 
     let none: Option<std.sync.Shared<std.sync.Atomic<bool>>> = Option.None
@@ -457,6 +620,14 @@ pub fn snapshot_rm(
     let i: u64 = 0
     while i < pin_entries.len() {
         let key = pin_entries[i].rel_key.clone()
+        let expected_pin_id = try {
+            snap_parse_snap_pin_key(key, vol_uuid_hex, snap_name)?
+        } catch {
+            BlkErr { errno, msg } => {
+                snap_unreg(store, ticket, deadline_ms)?
+                fail BlkErr { errno, msg }
+            },
+        }
         let got = try { snap_get(store, key, deadline_ms)? } catch {
             BlkErr { errno, msg } => {
                 snap_unreg(store, ticket, deadline_ms)?
@@ -476,11 +647,20 @@ pub fn snapshot_rm(
                 fail BlkErr { errno, msg }
             },
         }
-        if pin.state == "active" {
-            if pin.vol_uuid != vol_uuid_hex || pin.snap_name != snap_name {
+        try {
+            snap_verify_pin_identity(
+                pin,
+                expected_pin_id,
+                vol_uuid_hex,
+                snap_name,
+            )?
+        } catch {
+            BlkErr { errno, msg } => {
                 snap_unreg(store, ticket, deadline_ms)?
-                fail BlkErr { errno: EIO, msg: "active pin identity mismatch" }
-            }
+                fail BlkErr { errno, msg }
+            },
+        }
+        if pin.state == "active" {
             active_pins += 1
         }
         i += 1
@@ -516,15 +696,14 @@ pub fn snapshot_rm(
             fail BlkErr { errno, msg }
         },
     }
-    let rem1 = manifest_remaining(deadline_ms)?
-    let ticket2 = fence_set_committing(
+    let ticket2 = snap_set_committing(
         store,
         ticket,
         snap_key.clone(),
         "if_match",
         snap_etag.clone(),
         commit_id.clone(),
-        rem1,
+        deadline_ms,
     )?
     let none: Option<std.sync.Shared<std.sync.Atomic<bool>>> = Option.None
     defer match move none {
@@ -548,13 +727,15 @@ pub fn snapshot_rm(
 // Clone (O(1) empty-tail, WAL fold non-empty-tail).
 // ---------------------------------------------------------------------------
 
-priv fn snap_tombstone_staging_eexist(
+priv fn snap_tombstone_staging_fail(
     store: Store,
     ticket: FenceTicket,
     head_key: str,
     staging: HeadDoc,
     staging_etag: str,
     deadline_ms: u64,
+    loss_errno: i32,
+    loss_msg: str,
 ) -> () needs { base.Outbound, bs3blk.BootClock, std.sys.Clock, std.sys.Random } fails { BlkErr } {
     let tomb_cid = rand_commit_id()
     let tomb = HeadDoc {
@@ -585,15 +766,14 @@ priv fn snap_tombstone_staging_eexist(
             fail BlkErr { errno, msg }
         },
     }
-    let rem1 = manifest_remaining(deadline_ms)?
-    let ticket2 = fence_set_committing(
+    let ticket2 = snap_set_committing(
         store,
         ticket,
         head_key.clone(),
         "if_match",
         staging_etag.clone(),
         tomb_cid.clone(),
-        rem1,
+        deadline_ms,
     )?
     let none: Option<std.sync.Shared<std.sync.Atomic<bool>>> = Option.None
     defer match move none {
@@ -613,14 +793,14 @@ priv fn snap_tombstone_staging_eexist(
     match outcome {
         .Committed { .. } => {
             snap_unreg(store, ticket2, deadline_ms)?
-            fail BlkErr { errno: EEXIST, msg: "destination volume name already exists" }
+            fail BlkErr { errno: loss_errno, msg: loss_msg.clone() }
         },
         .Conflict => {
             snap_unreg(store, ticket2, deadline_ms)?
-            fail BlkErr { errno: EEXIST, msg: "destination volume name already exists" }
+            fail BlkErr { errno: loss_errno, msg: loss_msg.clone() }
         },
         .Rejected { errno, msg, .. } => {
-            snap_unreg(store, ticket2, deadline_ms)?
+            // Retain the fence: an earlier timed-out PUT may still be in flight.
             let final_errno = if errno == 0 { EIO } else { errno }
             fail BlkErr { errno: final_errno, msg }
         },
@@ -761,15 +941,14 @@ pub fn clone_volume(
         .Some(f) => std.sync.Shared.release(move f),
     }
 
-    let rem1 = manifest_remaining(deadline_ms)?
-    let ticket1 = fence_set_committing(
+    let ticket1 = snap_set_committing(
         store,
         ticket,
         head_key.clone(),
         "if_none_match",
         "",
         staging_cid.clone(),
-        rem1,
+        deadline_ms,
     )?
     let staging_outcome = cas_put_if_none_match(
         store,
@@ -787,7 +966,7 @@ pub fn clone_volume(
             fail BlkErr { errno: EBUSY, msg: "staging head already exists" }
         },
         .Rejected { errno, msg, .. } => {
-            snap_unreg(store, ticket1, deadline_ms)?
+            // Retain the fence: an earlier timed-out PUT may still be in flight.
             let final_errno = if errno == 0 { EIO } else { errno }
             fail BlkErr { errno: final_errno, msg }
         },
@@ -812,13 +991,15 @@ pub fn clone_volume(
                 },
             }
             if old.state == "active" {
-                snap_tombstone_staging_eexist(
+                snap_tombstone_staging_fail(
                     store,
                     ticket1,
                     head_key.clone(),
                     staging_head.clone(),
                     staging_etag.clone(),
                     deadline_ms,
+                    EEXIST,
+                    "destination volume name already exists",
                 )?
                 fail BlkErr { errno: EEXIST, msg: "destination volume name already exists" }
             }
@@ -850,15 +1031,14 @@ pub fn clone_volume(
         commit_id: name_cid.clone(),
     }
     let name_body = encode_name_doc(active_name.clone())
-    let rem2 = manifest_remaining(deadline_ms)?
-    let ticket2 = fence_set_committing(
+    let ticket2 = snap_set_committing(
         store,
         ticket1,
         names_key.clone(),
         name_cond.clone(),
         name_if_match.clone(),
         name_cid.clone(),
-        rem2,
+        deadline_ms,
     )?
     let name_outcome = if name_cond == "if_none_match" {
         cas_put_if_none_match(
@@ -885,45 +1065,59 @@ pub fn clone_volume(
     match name_outcome {
         .Committed { .. } => (),
         .Conflict => {
-            // 412 self-win check: inspect the current name doc.
+            // 412 exact self-win check: inspect the current name doc.
             let cur_got = try { snap_get(store, names_key.clone(), deadline_ms)? } catch {
                 BlkErr { errno, msg } => {
                     snap_unreg(store, ticket2, deadline_ms)?
                     fail BlkErr { errno, msg }
                 },
             }
-            match cur_got {
+            let cur_body = match cur_got {
                 .NotFound => {
                     snap_unreg(store, ticket2, deadline_ms)?
                     fail BlkErr { errno: EIO, msg: "name doc vanished after conflict" }
                 },
-                .Found { body, etag: _ } => {
-                    let cur = try { snap_decode_name(body.view_of())? } catch {
-                        BlkErr { errno, msg } => {
-                            snap_unreg(store, ticket2, deadline_ms)?
-                            fail BlkErr { errno, msg }
-                        },
-                    }
-                    if cur.state == "active" && cur.vol_uuid == dst_hex {
-                        ()
-                    } else if cur.state == "active" {
-                        snap_tombstone_staging_eexist(
-                            store,
-                            ticket2,
-                            head_key.clone(),
-                            staging_head.clone(),
-                            staging_etag.clone(),
-                            deadline_ms,
-                        )?
-                    } else {
-                        snap_unreg(store, ticket2, deadline_ms)?
-                        fail BlkErr { errno: EBUSY, msg: "destination name changed concurrently" }
-                    }
+                .Found { body, etag: _ } => body,
+            }
+            let cur = try { snap_decode_name(cur_body.view_of())? } catch {
+                BlkErr { errno, msg } => {
+                    snap_unreg(store, ticket2, deadline_ms)?
+                    fail BlkErr { errno, msg }
                 },
+            }
+            if verify_name_commit(cur_body.view_of(), active_name.clone()) {
+                // Exact self-win: our name PUT committed; proceed to activation.
+            } else if cur.state == "active" {
+                snap_tombstone_staging_fail(
+                    store,
+                    ticket2,
+                    head_key.clone(),
+                    staging_head.clone(),
+                    staging_etag.clone(),
+                    deadline_ms,
+                    EEXIST,
+                    "destination volume name already exists",
+                )?
+                fail BlkErr { errno: EEXIST, msg: "destination volume name already exists" }
+            } else if cur.state == "deleted" || cur.state == "aborted" {
+                snap_tombstone_staging_fail(
+                    store,
+                    ticket2,
+                    head_key.clone(),
+                    staging_head.clone(),
+                    staging_etag.clone(),
+                    deadline_ms,
+                    EBUSY,
+                    "destination name changed concurrently",
+                )?
+                fail BlkErr { errno: EBUSY, msg: "destination name changed concurrently" }
+            } else {
+                snap_unreg(store, ticket2, deadline_ms)?
+                fail BlkErr { errno: EIO, msg: "invalid name state after conflict" }
             }
         },
         .Rejected { errno, msg, .. } => {
-            snap_unreg(store, ticket2, deadline_ms)?
+            // Retain the fence: an earlier timed-out PUT may still be in flight.
             let final_errno = if errno == 0 { EIO } else { errno }
             fail BlkErr { errno: final_errno, msg }
         },
@@ -961,15 +1155,14 @@ pub fn clone_volume(
             fail BlkErr { errno, msg }
         },
     }
-    let rem3 = manifest_remaining(deadline_ms)?
-    let ticket3 = fence_set_committing(
+    let ticket3 = snap_set_committing(
         store,
         ticket2,
         head_key.clone(),
         "if_match",
         staging_etag.clone(),
         activate_cid.clone(),
-        rem3,
+        deadline_ms,
     )?
     let activate_outcome = cas_put_if_match(
         store,
@@ -1001,11 +1194,7 @@ priv fn snap_unpin_key(
     rel_key: str,
     deadline_ms: u64,
 ) -> PinDoc needs { base.Outbound, bs3blk.BootClock, std.sys.Clock, std.sys.Random } fails { BlkErr } {
-    validate_rel_key(rel_key)?
-    if !(rel_key.starts_with("snap_pins/") || rel_key.starts_with("ro_pins/"))
-        || !rel_key.ends_with(".json") {
-        fail BlkErr { errno: EINVAL, msg: "not a pin document key" }
-    }
+    let (expected_vol_hex, expected_snap, expected_pin_id) = snap_parse_pin_key_identity(rel_key)?
     let none: Option<std.sync.Shared<std.sync.Atomic<bool>>> = Option.None
     defer match move none {
         .None => (),
@@ -1024,6 +1213,12 @@ priv fn snap_unpin_key(
                 (p, etag)
             },
         }
+        snap_verify_pin_identity(
+            pin,
+            expected_pin_id,
+            expected_vol_hex,
+            expected_snap,
+        )?
         if pin.state == "released" {
             return pin
         }
@@ -1169,34 +1364,55 @@ pub fn list_pins(
     }
     let deadline_ms = manifest_timeout_deadline(timeout_ms)?
     let (vol_uuid_hex, _u) = snap_resolve_active_name(store, vol_name, deadline_ms)?
-    let prefixes: Vec<str> = []
+    let pairs: Vec<(str, PinDoc)> = []
     if snap_name_opt is .Some(sn) {
         if !valid_name(sn) {
             fail BlkErr { errno: EINVAL, msg: "invalid snapshot name" }
         }
-        prefixes.push("snap_pins/${vol_uuid_hex}/${sn}/")
-    } else {
-        prefixes.push("snap_pins/${vol_uuid_hex}/")
-        prefixes.push("ro_pins/${vol_uuid_hex}/")
-    }
-    let pairs: Vec<(str, PinDoc)> = []
-    let pi: u64 = 0
-    while pi < prefixes.len() {
-        let prefix = prefixes[pi].clone()
+        let prefix = "snap_pins/${vol_uuid_hex}/${sn}/"
         let entries = snap_list_all(store, prefix, deadline_ms)?
         let ei: u64 = 0
         while ei < entries.len() {
             let key = entries[ei].rel_key.clone()
-            let got = snap_get(store, key.clone(), deadline_ms)?
+            let expected_pin_id = snap_parse_snap_pin_key(key, vol_uuid_hex, sn)?
+            let got = snap_get(store, key, deadline_ms)?
             let body = match got {
                 .NotFound => fail BlkErr { errno: EIO, msg: "listed pin disappeared" },
                 .Found { body, etag: _ } => body,
             }
             let pin = snap_decode_pin(body.view_of())?
+            snap_verify_pin_identity(pin, expected_pin_id, vol_uuid_hex, sn)?
             pairs.push((key, pin))
             ei += 1
         }
-        pi += 1
+    } else {
+        let prefixes: Vec<str> = []
+        prefixes.push("snap_pins/${vol_uuid_hex}/")
+        prefixes.push("ro_pins/${vol_uuid_hex}/")
+        let pi: u64 = 0
+        while pi < prefixes.len() {
+            let prefix = prefixes[pi].clone()
+            let entries = snap_list_all(store, prefix, deadline_ms)?
+            let ei: u64 = 0
+            while ei < entries.len() {
+                let key = entries[ei].rel_key.clone()
+                let (expected_pin_id, expected_snap) = if pi == 0 {
+                    snap_parse_any_snap_pin_key(key, vol_uuid_hex)?
+                } else {
+                    (snap_parse_ro_pin_key(key, vol_uuid_hex)?, "")
+                }
+                let got = snap_get(store, key, deadline_ms)?
+                let body = match got {
+                    .NotFound => fail BlkErr { errno: EIO, msg: "listed pin disappeared" },
+                    .Found { body, etag: _ } => body,
+                }
+                let pin = snap_decode_pin(body.view_of())?
+                snap_verify_pin_identity(pin, expected_pin_id, vol_uuid_hex, expected_snap)?
+                pairs.push((key, pin))
+                ei += 1
+            }
+            pi += 1
+        }
     }
     pairs.sort_by { a, b => a.0.cmp(b.0) }
     let out: Vec<PinDoc> = Vec.with_capacity(pairs.len())
