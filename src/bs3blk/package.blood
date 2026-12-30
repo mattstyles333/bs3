@@ -9,5 +9,8 @@ Package {
         Dep { name: "base" }
         Dep { name: "coding" }
         Dep { name: "auth" }
+        Dep { name: "bucket" }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Env, .Stdio, .Tty] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
     ]
 }

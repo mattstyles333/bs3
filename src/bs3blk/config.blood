@@ -1,0 +1,182 @@
+namespace bs3blk
+
+/// Default key prefix for `bs3 block` metadata and data objects.
+pub const DEFAULT_PREFIX: str = "_bs3blk/"
+
+/// Connection and credential settings for one `bs3blk` store.
+pub struct StoreConfig {
+    pub server: str
+    pub bucket: str
+    pub prefix: str
+    pub access: str
+    pub secret: str
+    pub session_token: str
+    pub r#region: str
+    pub plain_http: bool
+}
+
+priv fn strict_port(raw: str) -> Option<u16> {
+    if raw.is_empty() || raw.len() > 5 { return .None }
+    let n: u64 = 0
+    for i in 0..raw.len() {
+        let c = raw.byte(i)
+        if c < '0' || c > '9' { return .None }
+        n = n * 10 + (c - '0').to_u64()
+    }
+    if n == 0 || n > 65_535 { return .None }
+    .Some(n.to_u16())
+}
+
+/// Normalizes an `http://` or `https://` server URL.
+/// Plain `http://` is accepted only for loopback hosts (`localhost`, `[::1]`, `127.x.y.z`)
+/// unless `plain_http` is set. Strips a trailing `/` and default `:80`/`:443`, lowercases the host.
+pub fn normalize_server_url(url: str, plain_http: bool) -> str fails { BlkErr } {
+    let bad = BlkErr { errno: EINVAL, msg: "the server URL must look like http://127.0.0.1:9000 or https://bs3.example.com" }
+    let scheme = if url.starts_with("http://") { "http" } else if url.starts_with("https://") { "https" } else { fail bad.clone() }
+    let offset: u64 = if scheme == "http" { 7 } else { 8 }
+    let host = url[offset..].clone()
+    if host.ends_with("/") { host = host[..host.len() - 1].clone() }
+    if host.is_empty() { fail bad.clone() }
+    for i in 0..host.len() {
+        let c = host.byte(i)
+        if c == '/' || c == '?' || c == '#' || c == '@' || c == ' ' || c < 32 || c == 127 {
+            fail bad.clone()
+        }
+    }
+    let default_port: u64 = if scheme == "http" { 80 } else { 443 }
+    let name: str = ""
+    let port: u64 = default_port
+    if host.starts_with("[") {
+        let close: u64 = host.find("]") ?? (fail bad.clone())
+        if close <= 1 { fail bad.clone() }
+        name = host[..close + 1].clone()
+        if close + 1 < host.len() {
+            if host.byte(close + 1) != ':' { fail bad.clone() }
+            port = match strict_port(host[close + 2..].clone()) {
+                .Some(p) => p.to_u64(),
+                .None => fail bad.clone(),
+            }
+        } else {
+            port = default_port
+        }
+    } else {
+        let i: u64 = host.find(":") ?? host.len()
+        let hostname: str = ""
+        if i < host.len() {
+            hostname = host[..i].clone()
+            for j in 0..hostname.len() {
+                let c = hostname.byte(j)
+                if c == '[' || c == ']' || c == ':' { fail bad.clone() }
+            }
+            let ps = host[i + 1..].clone()
+            for j in 0..ps.len() {
+                if ps.byte(j) == ':' { fail bad.clone() }
+            }
+            port = match strict_port(ps) {
+                .Some(p) => p.to_u64(),
+                .None => fail bad.clone(),
+            }
+        } else {
+            hostname = host.clone()
+            for j in 0..hostname.len() {
+                let c = hostname.byte(j)
+                if c == '[' || c == ']' || c == ':' { fail bad.clone() }
+            }
+            port = default_port
+        }
+        name = hostname
+    }
+    if name.is_empty() || name == "[" || name == "[]" { fail bad.clone() }
+    let lowered = std.text.ascii_lower_str(name).clone()
+    let shown = if port == default_port { lowered.clone() } else { "$lowered:$port" }
+    let loopback = lowered == "localhost"
+        || lowered == "[::1]"
+        || (lowered.starts_with("127.") && lowered.split(".").len() == 4 && lowered.split(".").all({ p => (std.num.parse_u64(p) ?? 256) <= 255 }))
+    if scheme == "http" && !plain_http && !loopback {
+        fail BlkErr { errno: EINVAL, msg: "$shown is another machine. Use https, or add --plain-http on a private network" }
+    }
+    "$scheme://$shown"
+}
+
+/// Normalizes a key prefix: empty defaults to `_bs3blk/`; empty segments are skipped;
+/// `.`, `..`, and control characters are rejected; a non-empty result always ends with `/`.
+pub fn normalize_prefix(raw: str) -> str fails { BlkErr } {
+    if raw.is_empty() { return DEFAULT_PREFIX.clone() }
+    for i in 0..raw.len() {
+        let c = raw.byte(i)
+        if c < 32 || c == 127 {
+            fail BlkErr { errno: EINVAL, msg: "the prefix can't contain control characters" }
+        }
+    }
+    let out = ""
+    for part in raw.split("/") {
+        if part.is_empty() { continue }
+        if part == "." || part == ".." {
+            fail BlkErr { errno: EINVAL, msg: "the prefix can't contain . or .." }
+        }
+        out.push(part)
+        out.push("/")
+    }
+    out
+}
+
+priv fn valid_bucket(bucket: str) -> bool {
+    if bucket.is_empty() || bucket.len() > 255 { return false }
+    if bucket == "." || bucket == ".." { return false }
+    for i in 0..bucket.len() {
+        let c = bucket.byte(i)
+        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn env_pair(a: str, b: str) -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty(a) is .Some(v) { return .Some(v.clone()) }
+    std.sys.Env.var_non_empty(b)
+}
+
+/// Builds a store config from explicit overrides and the environment
+/// (`BS3_*`, then `S0_*`, then `MINIO_ROOT_*` fallbacks).
+pub fn StoreConfig.from_env(bucket: str, prefix: str, server_override: str, region_override: str, plain_http: bool) -> StoreConfig needs { std.sys.Env } fails { BlkErr } {
+    if !valid_bucket(bucket) {
+        fail BlkErr { errno: EINVAL, msg: "the bucket name must be 1-255 characters of ASCII letters, digits, '.', '_' or '-'" }
+    }
+    let server_raw = if !server_override.is_empty() {
+        server_override.clone()
+    } else {
+        env_pair("BS3_SERVER", "S0_SERVER") ?? "http://127.0.0.1:9000"
+    }
+    let creds: Option<(str, str)> = for (a, s) in [("BS3_ACCESS_KEY", "BS3_SECRET_KEY"), ("S0_ACCESS_KEY", "S0_SECRET_KEY"), ("MINIO_ROOT_USER", "MINIO_ROOT_PASSWORD")] {
+        let av = std.sys.Env.var_non_empty(a)
+        let sv = std.sys.Env.var_non_empty(s)
+        if av.is_none() && sv.is_none() { continue }
+        if av is .Some(x) && sv is .Some(y) { break .Some((x.clone(), y.clone())) }
+        fail BlkErr { errno: EINVAL, msg: "set both $a and $s" }
+    } else {
+        .None
+    }
+    let .Some(pair) = creds else {
+        fail BlkErr { errno: EINVAL, msg: "no S3 key. Set BS3_ACCESS_KEY and BS3_SECRET_KEY" }
+    }
+    let access = pair.0.clone()
+    let secret = pair.1.clone()
+    let session_token = env_pair("BS3_SESSION_TOKEN", "S0_SESSION_TOKEN") ?? ""
+    let region_value = if !region_override.is_empty() {
+        region_override.clone()
+    } else {
+        env_pair("BS3_REGION", "S0_REGION") ?? "us-east-1"
+    }
+    let server = normalize_server_url(server_raw, plain_http)?
+    let normalized_prefix = normalize_prefix(prefix)?
+    StoreConfig {
+        server,
+        bucket: bucket.clone(),
+        prefix: normalized_prefix,
+        access,
+        secret,
+        session_token,
+        r#region: region_value,
+        plain_http,
+    }
+}
