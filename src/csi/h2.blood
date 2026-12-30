@@ -1,0 +1,1322 @@
+namespace csi
+
+// Pure-Blood RFC 9113 / RFC 7541 / gRPC-over-HTTP2 (h2c) unary server over Unix domain sockets.
+// Built specifically for Kubernetes CSI sidecars and kubelet Go `google.golang.org/grpc` clients.
+
+// gRPC status codes (gRPC over HTTP/2 spec).
+pub const GRPC_OK: u32 = 0
+pub const GRPC_CANCELLED: u32 = 1
+pub const GRPC_UNKNOWN: u32 = 2
+pub const GRPC_INVALID_ARGUMENT: u32 = 3
+pub const GRPC_NOT_FOUND: u32 = 5
+pub const GRPC_ALREADY_EXISTS: u32 = 6
+pub const GRPC_PERMISSION_DENIED: u32 = 7
+pub const GRPC_RESOURCE_EXHAUSTED: u32 = 8
+pub const GRPC_FAILED_PRECONDITION: u32 = 9
+pub const GRPC_ABORTED: u32 = 10
+pub const GRPC_UNIMPLEMENTED: u32 = 12
+pub const GRPC_INTERNAL: u32 = 13
+pub const GRPC_UNAVAILABLE: u32 = 14
+
+// RFC 9113 HTTP/2 frame types.
+pub const FRAME_DATA: u8 = 0x0
+pub const FRAME_HEADERS: u8 = 0x1
+pub const FRAME_PRIORITY: u8 = 0x2
+pub const FRAME_RST_STREAM: u8 = 0x3
+pub const FRAME_SETTINGS: u8 = 0x4
+pub const FRAME_PUSH_PROMISE: u8 = 0x5
+pub const FRAME_PING: u8 = 0x6
+pub const FRAME_GOAWAY: u8 = 0x7
+pub const FRAME_WINDOW_UPDATE: u8 = 0x8
+pub const FRAME_CONTINUATION: u8 = 0x9
+
+// RFC 9113 HTTP/2 frame flags.
+pub const FLAG_END_STREAM: u8 = 0x1
+pub const FLAG_ACK: u8 = 0x1
+pub const FLAG_END_HEADERS: u8 = 0x4
+pub const FLAG_PADDED: u8 = 0x8
+pub const FLAG_PRIORITY: u8 = 0x20
+
+// RFC 9113 HTTP/2 SETTINGS identifiers.
+pub const SETTINGS_HEADER_TABLE_SIZE: u16 = 0x1
+pub const SETTINGS_MAX_CONCURRENT_STREAMS: u16 = 0x3
+pub const SETTINGS_INITIAL_WINDOW_SIZE: u16 = 0x4
+pub const SETTINGS_MAX_FRAME_SIZE: u16 = 0x5
+
+// RFC 9113 HTTP/2 error codes.
+pub const H2_NO_ERROR: u32 = 0x0
+pub const H2_PROTOCOL_ERROR: u32 = 0x1
+pub const H2_INTERNAL_ERROR: u32 = 0x2
+pub const H2_FLOW_CONTROL_ERROR: u32 = 0x3
+pub const H2_FRAME_SIZE_ERROR: u32 = 0x6
+pub const H2_COMPRESSION_ERROR: u32 = 0x9
+
+pub const H2_DEFAULT_MAX_FRAME_SIZE: u32 = 16384
+pub const H2_MAX_FRAME_SIZE_LIMIT: u32 = 16777215
+pub const H2_DEFAULT_HEADER_TABLE_SIZE: u32 = 4096
+pub const H2_DEFAULT_MAX_CONCURRENT_STREAMS: u32 = 128
+pub const H2_DEFAULT_MAX_REQ_BYTES: u64 = 4194304 // 4 MiB
+pub const H2_DEFAULT_WORKERS: u64 = 16
+pub const H2_MAX_HEADER_BLOCK_BYTES: u64 = 65536
+pub const H2_HEADER_LEN: u64 = 9
+
+// Exact 24-byte client connection preface: "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
+const H2_PREFACE: [u8; 24] = [
+    80, 82, 73, 32, 42, 32, 72, 84, 84, 80, 47, 50, 46, 48, 13, 10, 13, 10, 83, 77, 13, 10, 13, 10,
+]
+
+/// Reply returned by a unary gRPC handler.
+pub struct GrpcReply {
+    pub status: u32
+    pub message: str
+    pub body: Vec<u8>
+}
+
+pub fn GrpcReply.ok(move body: Vec<u8>) -> GrpcReply {
+    GrpcReply { status: GRPC_OK, message: "", body: body }
+}
+
+pub fn GrpcReply.err(status: u32, message: str) -> GrpcReply {
+    GrpcReply { status: status, message: message.clone(), body: [] }
+}
+
+/// Service implemented by CSI `Identity`, `Controller`, and `Node` dispatchers.
+pub shareable service GrpcHandler {
+    fn handle(path: str, req: [u8]) -> GrpcReply
+}
+
+/// Raw POSIX Unix-domain-socket bindings from `c/unix_sock.c`.
+pub shareable extern service UnixSock {
+    fn listen(@ptr path: [u8], path_len: u64, mode: i32) -> i32 fails { std.os.Errno } = "bs3_csi_unix_listen"
+    fn accept(listen_fd: i32) -> i32 fails { std.os.Errno } = "bs3_csi_unix_accept"
+    fn unlink(@ptr path: [u8], path_len: u64) -> i32 fails { std.os.Errno } = "bs3_csi_unix_unlink"
+    fn recv_some(fd: i32, @ptr mut buf: [u8], len: u64) -> i64 fails { std.os.Errno } = "bs3_csi_recv_some"
+    fn send_all(fd: i32, @ptr buf: [u8], len: u64) -> i32 fails { std.os.Errno } = "bs3_csi_send_all"
+    fn close(fd: i32) -> i32 fails { std.os.Errno } = "bs3_csi_close"
+}
+
+/// Server limits and socket settings.
+@derive(Copy)
+pub struct H2Config {
+    pub max_frame_size: u32
+    pub max_concurrent_streams: u32
+    pub header_table_size: u32
+    pub max_req_bytes: u64
+    pub sock_mode: i32
+    pub workers: u64
+}
+
+pub fn H2Config.default() -> H2Config {
+    H2Config {
+        max_frame_size: H2_DEFAULT_MAX_FRAME_SIZE,
+        max_concurrent_streams: H2_DEFAULT_MAX_CONCURRENT_STREAMS,
+        header_table_size: H2_DEFAULT_HEADER_TABLE_SIZE,
+        max_req_bytes: H2_DEFAULT_MAX_REQ_BYTES,
+        sock_mode: 384, // 0600
+        workers: H2_DEFAULT_WORKERS,
+    }
+}
+
+/// Decoded HTTP/2 header field.
+pub struct HeaderField {
+    pub name: str
+    pub value: str
+}
+
+@derive(Copy, std.Show)
+pub enum H2Err {
+    BadPreface,
+    BadFrame,
+    BadHpack,
+    BadHuffman,
+    BadUtf8,
+    CompressionError,
+    TooLarge,
+}
+
+// ============================================================================
+// RFC 7541 Appendix B canonical Huffman decoder tables (symbols 0..255 + EOS).
+// ============================================================================
+
+const HUFF_FIRST: [u32; 31] = [
+    0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x14, 0x5c,
+    0xf8, 0x0, 0x3f8, 0x7fa, 0xffa, 0x1ff8, 0x3ffc, 0x7ffc,
+    0x0, 0x0, 0x0, 0x7fff0, 0xfffe6, 0x1fffdc, 0x3fffd2, 0x7fffd8,
+    0xffffea, 0x1ffffec, 0x3ffffe0, 0x7ffffde, 0xfffffe2, 0x0, 0x3ffffffc,
+]
+const HUFF_COUNT: [u32; 31] = [
+    0, 0, 0, 0, 0, 10, 26, 32,
+    6, 0, 5, 3, 2, 6, 2, 3,
+    0, 0, 0, 3, 8, 13, 26, 29,
+    12, 4, 15, 19, 29, 0, 4,
+]
+const HUFF_OFFSET: [u32; 31] = [
+    0, 0, 0, 0, 0, 0, 10, 36,
+    68, 0, 74, 79, 82, 84, 90, 92,
+    0, 0, 0, 95, 98, 106, 119, 145,
+    174, 186, 190, 205, 224, 0, 253,
+]
+const HUFF_SYMS: [u16; 257] = [
+    48, 49, 50, 97, 99, 101, 105, 111, 115, 116, 32, 37, 45, 46, 47, 51,
+    52, 53, 54, 55, 56, 57, 61, 65, 95, 98, 100, 102, 103, 104, 108, 109,
+    110, 112, 114, 117, 58, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76,
+    77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 89, 106, 107, 113, 118,
+    119, 120, 121, 122, 38, 42, 44, 59, 88, 90, 33, 34, 40, 41, 63, 39,
+    43, 124, 35, 62, 0, 36, 64, 91, 93, 126, 94, 125, 60, 96, 123, 92,
+    195, 208, 128, 130, 131, 162, 184, 194, 224, 226, 153, 161, 167, 172, 176, 177,
+    179, 209, 216, 217, 227, 229, 230, 129, 132, 133, 134, 136, 146, 154, 156, 160,
+    163, 164, 169, 170, 173, 178, 181, 185, 186, 187, 189, 190, 196, 198, 228, 232,
+    233, 1, 135, 137, 138, 139, 140, 141, 143, 147, 149, 150, 151, 152, 155, 157,
+    158, 165, 166, 168, 174, 175, 180, 182, 183, 188, 191, 197, 231, 239, 9, 142,
+    144, 145, 148, 159, 171, 206, 215, 225, 236, 237, 199, 207, 234, 235, 192, 193,
+    200, 201, 202, 205, 210, 213, 218, 219, 238, 240, 242, 243, 255, 203, 204, 211,
+    212, 214, 221, 222, 223, 241, 244, 245, 246, 247, 248, 250, 251, 252, 253, 254,
+    2, 3, 4, 5, 6, 7, 8, 11, 12, 14, 15, 16, 17, 18, 19, 20,
+    21, 23, 24, 25, 26, 27, 28, 29, 30, 31, 127, 220, 249, 10, 13, 22,
+    256,
+]
+
+/// Decodes an RFC 7541 Appendix B Huffman-encoded byte slice.
+pub fn huffman_decode(src: [u8]) -> Vec<u8> fails { H2Err } {
+    let out = std.bytes.Bytes.with_capacity(src.len() * 2)
+    let acc: u64 = 0
+    let acc_bits: u32 = 0
+    let total_bytes = src.len()
+    let byte_idx: u64 = 0
+    let bit_in_byte: u32 = 0
+    let sym_bits: u32 = 0
+    let code: u32 = 0
+
+    // Walk bit-by-bit using exact canonical prefix intervals.
+    loop {
+        if byte_idx >= total_bytes {
+            break
+        }
+        let b = src[byte_idx].to_u32()
+        let shift = 7 - bit_in_byte
+        let bit = (b >> shift) & 1
+        bit_in_byte += 1
+        if bit_in_byte == 8 {
+            bit_in_byte = 0
+            byte_idx += 1
+        }
+        code = (code << 1) | bit
+        sym_bits += 1
+        if sym_bits > 30 {
+            fail .BadHuffman
+        }
+        let cnt = HUFF_COUNT[sym_bits.to_u64()]
+        if cnt > 0 {
+            let first = HUFF_FIRST[sym_bits.to_u64()]
+            if code >= first && (code - first) < cnt {
+                let sym = HUFF_SYMS[(HUFF_OFFSET[sym_bits.to_u64()] + (code - first)).to_u64()]
+                if sym >= 256 {
+                    // EOS symbol must never appear in a valid Huffman string.
+                    fail .BadHuffman
+                }
+                out.push_byte(sym.to_u8())
+                code = 0
+                sym_bits = 0
+            }
+        }
+    }
+    let _ = acc
+    let _ = acc_bits
+
+    // RFC 7541 §5.2: trailing padding must be <= 7 bits and all 1s.
+    if sym_bits > 7 {
+        fail .BadHuffman
+    }
+    if sym_bits > 0 {
+        let mask: u32 = (1 << sym_bits) - 1
+        if code != mask {
+            fail .BadHuffman
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// ============================================================================
+// RFC 7541 Appendix A Static Table (indices 1..61).
+// ============================================================================
+
+priv fn static_header(index: u64) -> Option<(str, str)> {
+    match index {
+        1 => .Some((":authority", "")),
+        2 => .Some((":method", "GET")),
+        3 => .Some((":method", "POST")),
+        4 => .Some((":path", "/")),
+        5 => .Some((":path", "/index.html")),
+        6 => .Some((":scheme", "http")),
+        7 => .Some((":scheme", "https")),
+        8 => .Some((":status", "200")),
+        9 => .Some((":status", "204")),
+        10 => .Some((":status", "206")),
+        11 => .Some((":status", "304")),
+        12 => .Some((":status", "400")),
+        13 => .Some((":status", "404")),
+        14 => .Some((":status", "500")),
+        15 => .Some(("accept-charset", "")),
+        16 => .Some(("accept-encoding", "gzip, deflate")),
+        17 => .Some(("accept-language", "")),
+        18 => .Some(("accept-ranges", "")),
+        19 => .Some(("accept", "")),
+        20 => .Some(("access-control-allow-origin", "")),
+        21 => .Some(("age", "")),
+        22 => .Some(("allow", "")),
+        23 => .Some(("authorization", "")),
+        24 => .Some(("cache-control", "")),
+        25 => .Some(("content-disposition", "")),
+        26 => .Some(("content-encoding", "")),
+        27 => .Some(("content-language", "")),
+        28 => .Some(("content-length", "")),
+        29 => .Some(("content-location", "")),
+        30 => .Some(("content-range", "")),
+        31 => .Some(("content-type", "")),
+        32 => .Some(("cookie", "")),
+        33 => .Some(("date", "")),
+        34 => .Some(("etag", "")),
+        35 => .Some(("expect", "")),
+        36 => .Some(("expires", "")),
+        37 => .Some(("from", "")),
+        38 => .Some(("host", "")),
+        39 => .Some(("if-match", "")),
+        40 => .Some(("if-modified-since", "")),
+        41 => .Some(("if-none-match", "")),
+        42 => .Some(("if-range", "")),
+        43 => .Some(("if-unmodified-since", "")),
+        44 => .Some(("last-modified", "")),
+        45 => .Some(("link", "")),
+        46 => .Some(("location", "")),
+        47 => .Some(("max-forwards", "")),
+        48 => .Some(("proxy-authenticate", "")),
+        49 => .Some(("proxy-authorization", "")),
+        50 => .Some(("range", "")),
+        51 => .Some(("referer", "")),
+        52 => .Some(("refresh", "")),
+        53 => .Some(("retry-after", "")),
+        54 => .Some(("server", "")),
+        55 => .Some(("set-cookie", "")),
+        56 => .Some(("strict-transport-security", "")),
+        57 => .Some(("transfer-encoding", "")),
+        58 => .Some(("user-agent", "")),
+        59 => .Some(("vary", "")),
+        60 => .Some(("via", "")),
+        61 => .Some(("www-authenticate", "")),
+        _ => .None,
+    }
+}
+
+/// Stateful RFC 7541 HPACK decoder with dynamic table.
+pub struct HpackDecoder {
+    priv entries: Vec<HeaderField>
+    priv size: u64
+    priv max_size: u64
+    priv allowed_max_size: u64
+}
+
+pub fn HpackDecoder.new(max_size: u64) -> HpackDecoder {
+    HpackDecoder {
+        entries: [],
+        size: 0,
+        max_size: max_size,
+        allowed_max_size: max_size,
+    }
+}
+
+priv fn HpackDecoder.evict(mut d: HpackDecoder) {
+    loop {
+        if d.size <= d.max_size || d.entries.is_empty() {
+            return
+        }
+        let last_idx = d.entries.len() - 1
+        let cost = d.entries[last_idx].name.len() + d.entries[last_idx].value.len() + 32
+        let popped = try d.entries.pop()
+        if popped is .Err(_) {
+            return
+        }
+        if d.size >= cost {
+            d.size -= cost
+        } else {
+            d.size = 0
+        }
+    }
+}
+
+priv fn HpackDecoder.insert(mut d: HpackDecoder, name: str, value: str) {
+    let cost = name.len() + value.len() + 32
+    if cost > d.max_size {
+        d.entries.clear()
+        d.size = 0
+        return
+    }
+    let next: Vec<HeaderField> = [HeaderField { name: name.clone(), value: value.clone() }]
+    for e in d.entries {
+        next.push(HeaderField { name: e.name.clone(), value: e.value.clone() })
+    }
+    d.entries = next
+    d.size += cost
+    d.evict()
+}
+
+priv fn HpackDecoder.lookup(d: HpackDecoder, index: u64) -> HeaderField fails { H2Err } {
+    if index == 0 {
+        fail .BadHpack
+    }
+    if index <= 61 {
+        match static_header(index) {
+            .Some((n, v)) => return HeaderField { name: n.clone(), value: v.clone() },
+            .None => fail .BadHpack,
+        }
+    }
+    let dyn_idx = index - 62
+    if dyn_idx >= d.entries.len() {
+        fail .BadHpack
+    }
+    HeaderField {
+        name: d.entries[dyn_idx].name.clone(),
+        value: d.entries[dyn_idx].value.clone(),
+    }
+}
+
+priv fn decode_hpack_int(buf: [u8], pos: u64, prefix_bits: u32) -> (u64, u64) fails { H2Err } {
+    if pos >= buf.len() {
+        fail .BadHpack
+    }
+    let max_prefix: u64 = (1u64 << prefix_bits) - 1
+    let value: u64 = buf[pos].to_u64() & max_prefix
+    let cur = pos + 1
+    if value < max_prefix {
+        return (value, cur)
+    }
+    let shift: u32 = 0
+    loop {
+        if cur >= buf.len() {
+            fail .BadHpack
+        }
+        let b = buf[cur].to_u64()
+        cur += 1
+        if shift >= 63 {
+            fail .BadHpack
+        }
+        let part = b & 0x7f
+        let shifted = part << shift
+        if (shifted >> shift) != part || value > (0xffff_ffff_ffff_ffff - shifted) {
+            fail .BadHpack
+        }
+        value += shifted
+        shift += 7
+        if (b & 0x80) == 0 {
+            return (value, cur)
+        }
+    }
+}
+
+priv fn decode_hpack_str(buf: [u8], pos: u64) -> (str, u64) fails { H2Err } {
+    if pos >= buf.len() {
+        fail .BadHpack
+    }
+    let huffman = (buf[pos] & 0x80) != 0
+    let (str_len, start) = decode_hpack_int(buf, pos, 7)?
+    if start > buf.len() || str_len > buf.len() - start {
+        fail .BadHpack
+    }
+    let raw = buf[start..(start + str_len)]
+    let next = start + str_len
+    if huffman {
+        let decoded = huffman_decode(raw)?
+        match try std.text.from_utf8_slice(decoded.view_of()) {
+            .Ok(s) => (s, next),
+            .Err(_) => fail .BadUtf8,
+        }
+    } else {
+        match try std.text.from_utf8_slice(raw) {
+            .Ok(s) => (s, next),
+            .Err(_) => fail .BadUtf8,
+        }
+    }
+}
+
+/// Decodes a complete RFC 7541 header block, updating the decoder's dynamic table.
+pub fn HpackDecoder.decode(mut d: HpackDecoder, block: [u8]) -> Vec<HeaderField> fails { H2Err } {
+    let out: Vec<HeaderField> = []
+    let pos: u64 = 0
+    let allow_size_update = true
+    loop {
+        if pos >= block.len() {
+            return out
+        }
+        let b = block[pos]
+        if (b & 0x80) != 0 {
+            // Indexed Header Field Representation (1xxxxxxx)
+            allow_size_update = false
+            let (idx, next) = decode_hpack_int(block, pos, 7)?
+            out.push(d.lookup(idx)?)
+            pos = next
+        } else if (b & 0xc0) == 0x40 {
+            // Literal Header Field with Incremental Indexing (01xxxxxx)
+            allow_size_update = false
+            let (idx, p1) = decode_hpack_int(block, pos, 6)?
+            let name = if idx == 0 {
+                let (n, p2) = decode_hpack_str(block, p1)?
+                p1 = p2
+                n
+            } else {
+                let entry = d.lookup(idx)?
+                entry.name
+            }
+            let (val, p3) = decode_hpack_str(block, p1)?
+            d.insert(name, val)
+            out.push(HeaderField { name: name, value: val })
+            pos = p3
+        } else if (b & 0xe0) == 0x20 {
+            // Dynamic Table Size Update (001xxxxx)
+            if !allow_size_update {
+                fail .BadHpack
+            }
+            let (new_max, next) = decode_hpack_int(block, pos, 5)?
+            if new_max > d.allowed_max_size {
+                fail .CompressionError
+            }
+            d.max_size = new_max
+            d.evict()
+            pos = next
+        } else {
+            // Literal Header Field without Indexing (0000xxxx) or Never Indexed (0001xxxx)
+            allow_size_update = false
+            let (idx, p1) = decode_hpack_int(block, pos, 4)?
+            let name = if idx == 0 {
+                let (n, p2) = decode_hpack_str(block, p1)?
+                p1 = p2
+                n
+            } else {
+                let entry = d.lookup(idx)?
+                entry.name
+            }
+            let (val, p3) = decode_hpack_str(block, p1)?
+            out.push(HeaderField { name: name, value: val })
+            pos = p3
+        }
+    }
+}
+
+// ============================================================================
+// RFC 7541 HPACK encoder (indexed static + literal without indexing).
+// ============================================================================
+
+priv fn encode_hpack_int(mut out: std.bytes.Bytes, prefix_bits: u32, prefix_mask: u8, value: u64) {
+    let max_prefix: u64 = (1u64 << prefix_bits) - 1
+    if value < max_prefix {
+        out.push_byte(prefix_mask | value.to_u8())
+        return
+    }
+    out.push_byte(prefix_mask | max_prefix.to_u8())
+    let rem = value - max_prefix
+    loop {
+        if rem < 128 {
+            out.push_byte(rem.to_u8())
+            return
+        }
+        out.push_byte(((rem & 0x7f) | 0x80).to_u8())
+        rem = rem >> 7
+    }
+}
+
+priv fn encode_hpack_str(mut out: std.bytes.Bytes, s: str) {
+    let bytes = std.bytes.of_str(s)
+    let view = bytes.view_of()
+    encode_hpack_int(mut out, 7, 0x00, view.len())
+    out.push_bytes(view)
+}
+
+priv fn encode_literal_no_index(mut out: std.bytes.Bytes, name: str, value: str) {
+    out.push_byte(0x00)
+    encode_hpack_str(mut out, name)
+    encode_hpack_str(mut out, value)
+}
+
+priv fn encode_literal_name_idx(mut out: std.bytes.Bytes, name_idx: u64, value: str) {
+    encode_hpack_int(mut out, 4, 0x00, name_idx)
+    encode_hpack_str(mut out, value)
+}
+
+priv fn encode_indexed(mut out: std.bytes.Bytes, index: u64) {
+    encode_hpack_int(mut out, 7, 0x80, index)
+}
+
+/// Encodes response headers: `:status: 200`, `content-type: application/grpc`.
+pub fn encode_grpc_ok_headers() -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(32)
+    encode_indexed(mut out, 8) // :status: 200
+    encode_literal_name_idx(mut out, 31, "application/grpc") // content-type
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Encodes gRPC trailing headers (`grpc-status`, optional percent-encoded `grpc-message`).
+pub fn encode_grpc_trailers(status: u32, message: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(48)
+    encode_literal_no_index(mut out, "grpc-status", "$status")
+    if status != GRPC_OK && message != "" {
+        encode_literal_no_index(mut out, "grpc-message", grpc_percent_encode(message))
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Encodes trailers-only gRPC error response headers.
+pub fn encode_grpc_trailers_only(status: u32, message: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(64)
+    encode_indexed(mut out, 8) // :status: 200
+    encode_literal_name_idx(mut out, 31, "application/grpc") // content-type
+    encode_literal_no_index(mut out, "grpc-status", "$status")
+    if status != GRPC_OK && message != "" {
+        encode_literal_no_index(mut out, "grpc-message", grpc_percent_encode(message))
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn hex_upper(n: u8) -> u8 {
+    if n < 10 { 48 + n } else { 55 + n }
+}
+
+/// Percent-encodes `grpc-message` per gRPC-over-HTTP2 specification.
+/// Escapes bytes `< 0x20`, `> 0x7e`, and `'%'` (`0x25`).
+pub fn grpc_percent_encode(s: str) -> str {
+    let src_vec = std.bytes.of_str(s)
+    let src = src_vec.view_of()
+    let out = std.bytes.Bytes.with_capacity(src.len())
+    for i in 0..src.len() {
+        let b = src[i]
+        if b < 0x20 || b > 0x7e || b == 0x25 {
+            out.push_byte(0x25)
+            out.push_byte(hex_upper((b >> 4) & 0x0f))
+            out.push_byte(hex_upper(b & 0x0f))
+        } else {
+            out.push_byte(b)
+        }
+    }
+    match try std.text.from_utf8_slice(out.view_of()) {
+        .Ok(res) => res,
+        .Err(_) => "",
+    }
+}
+
+// ============================================================================
+// Big-endian integer helpers and HTTP/2 frame I/O.
+// ============================================================================
+
+priv fn load_u24_be(buf: [u8], off: u64) -> u32 {
+    (buf[off].to_u32() << 16) | (buf[off + 1].to_u32() << 8) | buf[off + 2].to_u32()
+}
+
+priv fn load_u16_be(buf: [u8], off: u64) -> u16 {
+    ((buf[off].to_u32() << 8) | buf[off + 1].to_u32()).to_u16()
+}
+
+priv fn load_u32_be(buf: [u8], off: u64) -> u32 {
+    (buf[off].to_u32() << 24)
+        | (buf[off + 1].to_u32() << 16)
+        | (buf[off + 2].to_u32() << 8)
+        | buf[off + 3].to_u32()
+}
+
+priv fn push_u16_be(mut out: std.bytes.Bytes, v: u16) {
+    let u = v.to_u32()
+    out.push_byte(((u >> 8) & 0xff).to_u8())
+    out.push_byte((u & 0xff).to_u8())
+}
+
+priv fn push_u32_be(mut out: std.bytes.Bytes, v: u32) {
+    out.push_byte(((v >> 24) & 0xff).to_u8())
+    out.push_byte(((v >> 16) & 0xff).to_u8())
+    out.push_byte(((v >> 8) & 0xff).to_u8())
+    out.push_byte((v & 0xff).to_u8())
+}
+
+priv fn push_frame_header(mut out: std.bytes.Bytes, length: u32, frame_type: u8, flags: u8, stream_id: u32) {
+    out.push_byte(((length >> 16) & 0xff).to_u8())
+    out.push_byte(((length >> 8) & 0xff).to_u8())
+    out.push_byte((length & 0xff).to_u8())
+    out.push_byte(frame_type)
+    out.push_byte(flags)
+    push_u32_be(mut out, stream_id & 0x7fff_ffff)
+}
+
+priv fn send_frame(fd: i32, frame_type: u8, flags: u8, stream_id: u32, payload: [u8]) -> bool needs { UnixSock } {
+    let out = std.bytes.Bytes.with_capacity(H2_HEADER_LEN + payload.len())
+    push_frame_header(mut out, payload.len().to_u32(), frame_type, flags, stream_id)
+    out.push_bytes(payload)
+    let view = out.view_of()
+    match try UnixSock.send_all(fd, view, view.len()) {
+        .Ok(rc) => rc == 0,
+        .Err(_) => false,
+    }
+}
+
+priv fn send_server_settings(fd: i32, cfg: H2Config) -> bool needs { UnixSock } {
+    let p = std.bytes.Bytes.with_capacity(18)
+    push_u16_be(mut p, SETTINGS_HEADER_TABLE_SIZE)
+    push_u32_be(mut p, cfg.header_table_size)
+    push_u16_be(mut p, SETTINGS_MAX_CONCURRENT_STREAMS)
+    push_u32_be(mut p, cfg.max_concurrent_streams)
+    push_u16_be(mut p, SETTINGS_MAX_FRAME_SIZE)
+    push_u32_be(mut p, cfg.max_frame_size)
+    send_frame(fd, FRAME_SETTINGS, 0, 0, p.view_of())
+}
+
+priv fn send_settings_ack(fd: i32) -> bool needs { UnixSock } {
+    let empty: [u8; 0] = []
+    send_frame(fd, FRAME_SETTINGS, FLAG_ACK, 0, empty)
+}
+
+priv fn send_ping_ack(fd: i32, payload: [u8]) -> bool needs { UnixSock } {
+    send_frame(fd, FRAME_PING, FLAG_ACK, 0, payload)
+}
+
+priv fn send_window_update(fd: i32, stream_id: u32, inc: u32) -> bool needs { UnixSock } {
+    if inc == 0 {
+        return true
+    }
+    let p = std.bytes.Bytes.with_capacity(4)
+    push_u32_be(mut p, inc & 0x7fff_ffff)
+    send_frame(fd, FRAME_WINDOW_UPDATE, 0, stream_id, p.view_of())
+}
+
+priv fn send_rst_stream(fd: i32, stream_id: u32, err_code: u32) -> bool needs { UnixSock } {
+    let p = std.bytes.Bytes.with_capacity(4)
+    push_u32_be(mut p, err_code)
+    send_frame(fd, FRAME_RST_STREAM, 0, stream_id, p.view_of())
+}
+
+priv fn send_goaway(fd: i32, last_stream_id: u32, err_code: u32) -> bool needs { UnixSock } {
+    let p = std.bytes.Bytes.with_capacity(8)
+    push_u32_be(mut p, last_stream_id & 0x7fff_ffff)
+    push_u32_be(mut p, err_code)
+    send_frame(fd, FRAME_GOAWAY, 0, 0, p.view_of())
+}
+
+priv fn send_headers_block(fd: i32, stream_id: u32, block: [u8], end_stream: bool, max_frame_size: u32) -> bool needs { UnixSock } {
+    let chunk_max = std.num.max(max_frame_size.to_u64(), H2_DEFAULT_MAX_FRAME_SIZE.to_u64())
+    let base_flags: u8 = if end_stream { FLAG_END_STREAM } else { 0 }
+    if block.len() <= chunk_max {
+        return send_frame(fd, FRAME_HEADERS, base_flags | FLAG_END_HEADERS, stream_id, block)
+    }
+    // First frame is HEADERS, remaining frames are CONTINUATION.
+    if !send_frame(fd, FRAME_HEADERS, base_flags, stream_id, block[0..chunk_max]) {
+        return false
+    }
+    let pos = chunk_max
+    loop {
+        if pos >= block.len() {
+            return true
+        }
+        let end = std.num.min(pos + chunk_max, block.len())
+        let flags: u8 = if end == block.len() { FLAG_END_HEADERS } else { 0 }
+        if !send_frame(fd, FRAME_CONTINUATION, flags, stream_id, block[pos..end]) {
+            return false
+        }
+        pos = end
+    }
+}
+
+priv fn send_grpc_reply(fd: i32, stream_id: u32, reply: GrpcReply, peer_max_frame_size: u32) -> bool needs { UnixSock } {
+    let max_chunk = std.num.max(peer_max_frame_size.to_u64(), H2_DEFAULT_MAX_FRAME_SIZE.to_u64())
+    if reply.status != GRPC_OK {
+        let trailers = encode_grpc_trailers_only(reply.status, reply.message)
+        return send_headers_block(fd, stream_id, trailers.view_of(), true, max_chunk.to_u32())
+    }
+    let hdrs = encode_grpc_ok_headers()
+    if !send_headers_block(fd, stream_id, hdrs.view_of(), false, max_chunk.to_u32()) {
+        return false
+    }
+    // 5-byte gRPC length-prefixed message frame: compressed(0) + u32_be(len) + body.
+    let framed = std.bytes.Bytes.with_capacity(5 + reply.body.len())
+    framed.push_byte(0x00)
+    push_u32_be(mut framed, reply.body.len().to_u32())
+    framed.push_bytes(reply.body.view_of())
+    let data = framed.view_of()
+    let pos: u64 = 0
+    loop {
+        if pos >= data.len() {
+            break
+        }
+        let end = std.num.min(pos + max_chunk, data.len())
+        if !send_frame(fd, FRAME_DATA, 0, stream_id, data[pos..end]) {
+            return false
+        }
+        pos = end
+    }
+    let trailers = encode_grpc_trailers(GRPC_OK, "")
+    send_headers_block(fd, stream_id, trailers.view_of(), true, max_chunk.to_u32())
+}
+
+// ============================================================================
+// Buffered exact-length socket reader.
+// ============================================================================
+
+struct SockReader {
+    fd: i32
+    buf: std.bytes.Bytes
+    pos: u64
+    filled: u64
+}
+
+priv fn SockReader.new(fd: i32) -> SockReader {
+    SockReader {
+        fd: fd,
+        buf: std.bytes.Bytes.zeroed(16384),
+        pos: 0,
+        filled: 0,
+    }
+}
+
+priv fn SockReader.read_exact(mut r: SockReader, n: u64) -> Option<Vec<u8>> needs { UnixSock } {
+    let out = std.bytes.Bytes.with_capacity(n)
+    let rem = n
+    loop {
+        if rem == 0 {
+            return .Some(std.bytes.Bytes.into_vec(move out))
+        }
+        let avail = r.filled - r.pos
+        if avail > 0 {
+            let take = std.num.min(avail, rem)
+            let v = r.buf.view_of()
+            out.push_bytes(v[r.pos..(r.pos + take)])
+            r.pos += take
+            rem -= take
+            continue()
+        }
+        r.pos = 0
+        r.filled = 0
+        let cap = r.buf.len()
+        let dst = r.buf.slice_mut(0, cap)
+        let got = try UnixSock.recv_some(r.fd, mut dst, cap)
+        match got {
+            .Ok(c) => {
+                if c <= 0 {
+                    return .None
+                }
+                r.filled = c.to_u64()
+            }
+            .Err(_) => return .None,
+        }
+    }
+}
+
+// ============================================================================
+// Stream state and connection loop.
+// ============================================================================
+
+struct H2Stream {
+    id: u32
+    method: str
+    path: str
+    content_type: str
+    headers_done: bool
+    end_stream: bool
+    data: std.bytes.Bytes
+}
+
+priv fn H2Stream.new(id: u32) -> H2Stream {
+    H2Stream {
+        id: id,
+        method: "",
+        path: "",
+        content_type: "",
+        headers_done: false,
+        end_stream: false,
+        data: std.bytes.Bytes.new(),
+    }
+}
+
+priv fn find_stream(streams: [H2Stream], sid: u32) -> Option<u64> {
+    for i in 0..streams.len() {
+        if streams[i].id == sid {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn remove_stream(mut streams: Vec<H2Stream>, sid: u32) -> Option<H2Stream> {
+    let idx_opt = find_stream(streams.view_of(), sid)
+    if idx_opt is .Some(idx) {
+        let last = streams.len() - 1
+        if idx != last {
+            let tmp_id = streams[idx].id
+            let tmp_method = streams[idx].method.clone()
+            let tmp_path = streams[idx].path.clone()
+            let tmp_ct = streams[idx].content_type.clone()
+            let tmp_hd = streams[idx].headers_done
+            let tmp_es = streams[idx].end_stream
+            let tmp_data = std.bytes.Bytes.new()
+            tmp_data.push_bytes(streams[idx].data.view_of())
+
+            streams[idx].id = streams[last].id
+            streams[idx].method = streams[last].method.clone()
+            streams[idx].path = streams[last].path.clone()
+            streams[idx].content_type = streams[last].content_type.clone()
+            streams[idx].headers_done = streams[last].headers_done
+            streams[idx].end_stream = streams[last].end_stream
+            let last_data = std.bytes.Bytes.new()
+            last_data.push_bytes(streams[last].data.view_of())
+            streams[idx].data.clear()
+            streams[idx].data.push_bytes(last_data.view_of())
+
+            streams[last].id = tmp_id
+            streams[last].method = tmp_method
+            streams[last].path = tmp_path
+            streams[last].content_type = tmp_ct
+            streams[last].headers_done = tmp_hd
+            streams[last].end_stream = tmp_es
+            streams[last].data.clear()
+            streams[last].data.push_bytes(tmp_data.view_of())
+        }
+        return match try streams.pop() {
+            .Ok(s) => .Some(s),
+            .Err(_) => .None,
+        }
+    }
+    .None
+}
+
+priv fn apply_headers(mut st: H2Stream, headers: [HeaderField]) {
+    for h in headers {
+        if h.name == ":method" {
+            st.method = h.value.clone()
+        } else if h.name == ":path" {
+            st.path = h.value.clone()
+        } else if h.name == "content-type" {
+            st.content_type = h.value.clone()
+        }
+    }
+}
+
+priv fn dispatch_stream(fd: i32, st: H2Stream, peer_max_frame_size: u32) -> bool needs { GrpcHandler, UnixSock } {
+    if st.method != "" && st.method != "POST" {
+        return send_grpc_reply(fd, st.id, GrpcReply.err(GRPC_UNIMPLEMENTED, "only POST is supported"), peer_max_frame_size)
+    }
+    if st.path == "" {
+        return send_grpc_reply(fd, st.id, GrpcReply.err(GRPC_INVALID_ARGUMENT, "missing :path"), peer_max_frame_size)
+    }
+    if st.content_type != "" && !st.content_type.starts_with("application/grpc") {
+        return send_grpc_reply(fd, st.id, GrpcReply.err(GRPC_UNIMPLEMENTED, "unsupported content-type"), peer_max_frame_size)
+    }
+    let raw = st.data.view_of()
+    if raw.len() < 5 {
+        return send_grpc_reply(fd, st.id, GrpcReply.err(GRPC_INTERNAL, "truncated grpc message frame"), peer_max_frame_size)
+    }
+    let compressed = raw[0]
+    if compressed == 1 {
+        return send_grpc_reply(fd, st.id, GrpcReply.err(GRPC_UNIMPLEMENTED, "grpc compression not supported"), peer_max_frame_size)
+    }
+    if compressed != 0 {
+        return send_grpc_reply(fd, st.id, GrpcReply.err(GRPC_INTERNAL, "invalid grpc compression flag"), peer_max_frame_size)
+    }
+    let msg_len = load_u32_be(raw, 1).to_u64()
+    if 5 + msg_len != raw.len() {
+        return send_grpc_reply(fd, st.id, GrpcReply.err(GRPC_INTERNAL, "grpc message length mismatch"), peer_max_frame_size)
+    }
+    let req = raw[5..(5 + msg_len)]
+    let reply = GrpcHandler.handle(st.path, req)
+    send_grpc_reply(fd, st.id, reply, peer_max_frame_size)
+}
+
+priv fn check_preface(mut r: SockReader) -> bool needs { UnixSock } {
+    let got = r.read_exact(24)
+    if got is .Some(bytes) {
+        if bytes.len() != 24 {
+            return false
+        }
+        for i in 0..24 {
+            if bytes[i] != H2_PREFACE[i] {
+                return false
+            }
+        }
+        return true
+    }
+    false
+}
+
+/// Serves a single accepted HTTP/2 (h2c) gRPC connection using default config.
+pub fn serve_conn(fd: i32) needs { GrpcHandler, UnixSock } {
+    serve_conn_with(fd, H2Config.default())
+}
+
+/// Serves a single accepted HTTP/2 (h2c) gRPC connection until close or GOAWAY.
+pub fn serve_conn_with(fd: i32, cfg: H2Config) needs { GrpcHandler, UnixSock } {
+    let r = SockReader.new(fd)
+    if !check_preface(mut r) {
+        return
+    }
+    if !send_server_settings(fd, cfg) {
+        return
+    }
+
+    let hpack = HpackDecoder.new(cfg.header_table_size.to_u64())
+    let streams: Vec<H2Stream> = []
+    let last_stream_id: u32 = 0
+    let peer_max_frame_size: u32 = H2_DEFAULT_MAX_FRAME_SIZE
+    let cont_stream_id: u32 = 0
+    let cont_end_stream: bool = false
+    let cont_buf = std.bytes.Bytes.new()
+
+    loop {
+        let hdr_opt = r.read_exact(H2_HEADER_LEN)
+        if hdr_opt is .None {
+            return
+        }
+        let hdr_vec = hdr_opt ?? []
+        let hdr = hdr_vec.view_of()
+        let length = load_u24_be(hdr, 0)
+        let ftype = hdr[3]
+        let flags = hdr[4]
+        let sid = load_u32_be(hdr, 5) & 0x7fff_ffff
+
+        if length > cfg.max_frame_size {
+            let _ = send_goaway(fd, last_stream_id, H2_FRAME_SIZE_ERROR)
+            return
+        }
+
+        let payload_vec: Vec<u8> = if length > 0 {
+            match r.read_exact(length.to_u64()) {
+                .Some(p) => p,
+                .None => return,
+            }
+        } else {
+            []
+        }
+        let payload = payload_vec.view_of()
+
+        // While awaiting CONTINUATION, RFC 9113 forbids any other frame type or stream.
+        if cont_stream_id != 0 {
+            if ftype != FRAME_CONTINUATION || sid != cont_stream_id {
+                let _ = send_goaway(fd, last_stream_id, H2_PROTOCOL_ERROR)
+                return
+            }
+            if cont_buf.len() + payload.len() > H2_MAX_HEADER_BLOCK_BYTES {
+                let _ = send_goaway(fd, last_stream_id, H2_COMPRESSION_ERROR)
+                return
+            }
+            cont_buf.push_bytes(payload)
+            if (flags & FLAG_END_HEADERS) != 0 {
+                let finished_sid = cont_stream_id
+                let finished_end = cont_end_stream
+                cont_stream_id = 0
+                cont_end_stream = false
+                let decoded_res = try hpack.decode(cont_buf.view_of())
+                cont_buf.clear()
+                match decoded_res {
+                    .Ok(headers) => {
+                        let idx_opt = find_stream(streams.view_of(), finished_sid)
+                        if idx_opt is .Some(idx) {
+                            apply_headers(mut streams[idx], headers.view_of())
+                            streams[idx].headers_done = true
+                            if finished_end {
+                                streams[idx].end_stream = true
+                            }
+                            if streams[idx].headers_done && streams[idx].end_stream {
+                                let done_opt = remove_stream(mut streams, finished_sid)
+                                if done_opt is .Some(done) {
+                                    if !dispatch_stream(fd, done, peer_max_frame_size) {
+                                        return
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    .Err(_) => {
+                        let _ = send_goaway(fd, last_stream_id, H2_COMPRESSION_ERROR)
+                        return
+                    }
+                }
+            }
+            continue()
+        }
+
+        if ftype == FRAME_SETTINGS {
+            if sid != 0 {
+                let _ = send_goaway(fd, last_stream_id, H2_PROTOCOL_ERROR)
+                return
+            }
+            if (flags & FLAG_ACK) != 0 {
+                if length != 0 {
+                    let _ = send_goaway(fd, last_stream_id, H2_FRAME_SIZE_ERROR)
+                    return
+                }
+                continue()
+            }
+            if (length % 6) != 0 {
+                let _ = send_goaway(fd, last_stream_id, H2_FRAME_SIZE_ERROR)
+                return
+            }
+            let off: u64 = 0
+            loop {
+                if off >= payload.len() {
+                    break
+                }
+                let id = load_u16_be(payload, off)
+                let val = load_u32_be(payload, off + 2)
+                off += 6
+                if id == SETTINGS_MAX_FRAME_SIZE {
+                    if val < H2_DEFAULT_MAX_FRAME_SIZE || val > H2_MAX_FRAME_SIZE_LIMIT {
+                        let _ = send_goaway(fd, last_stream_id, H2_PROTOCOL_ERROR)
+                        return
+                    }
+                    peer_max_frame_size = val
+                } else if id == SETTINGS_INITIAL_WINDOW_SIZE {
+                    if val > 0x7fff_ffff {
+                        let _ = send_goaway(fd, last_stream_id, H2_FLOW_CONTROL_ERROR)
+                        return
+                    }
+                }
+            }
+            if !send_settings_ack(fd) {
+                return
+            }
+        } else if ftype == FRAME_PING {
+            if sid != 0 {
+                let _ = send_goaway(fd, last_stream_id, H2_PROTOCOL_ERROR)
+                return
+            }
+            if length != 8 {
+                let _ = send_goaway(fd, last_stream_id, H2_FRAME_SIZE_ERROR)
+                return
+            }
+            if (flags & FLAG_ACK) == 0 {
+                if !send_ping_ack(fd, payload) {
+                    return
+                }
+            }
+        } else if ftype == FRAME_WINDOW_UPDATE {
+            if length != 4 {
+                let _ = send_goaway(fd, last_stream_id, H2_FRAME_SIZE_ERROR)
+                return
+            }
+            let inc = load_u32_be(payload, 0) & 0x7fff_ffff
+            if inc == 0 {
+                let _ = send_goaway(fd, last_stream_id, H2_PROTOCOL_ERROR)
+                return
+            }
+        } else if ftype == FRAME_PRIORITY {
+            if sid == 0 {
+                let _ = send_goaway(fd, last_stream_id, H2_PROTOCOL_ERROR)
+                return
+            }
+            if length != 5 {
+                let _ = send_goaway(fd, last_stream_id, H2_FRAME_SIZE_ERROR)
+                return
+            }
+        } else if ftype == FRAME_RST_STREAM {
+            if sid == 0 {
+                let _ = send_goaway(fd, last_stream_id, H2_PROTOCOL_ERROR)
+                return
+            }
+            if length != 4 {
+                let _ = send_goaway(fd, last_stream_id, H2_FRAME_SIZE_ERROR)
+                return
+            }
+            let _ = remove_stream(mut streams, sid)
+        } else if ftype == FRAME_GOAWAY {
+            if sid != 0 {
+                let _ = send_goaway(fd, last_stream_id, H2_PROTOCOL_ERROR)
+                return
+            }
+            if length < 8 {
+                let _ = send_goaway(fd, last_stream_id, H2_FRAME_SIZE_ERROR)
+                return
+            }
+            return
+        } else if ftype == FRAME_HEADERS {
+            if sid == 0 {
+                let _ = send_goaway(fd, last_stream_id, H2_PROTOCOL_ERROR)
+                return
+            }
+            if (sid % 2) == 0 {
+                let _ = send_goaway(fd, last_stream_id, H2_PROTOCOL_ERROR)
+                return
+            }
+            let start: u64 = 0
+            let end: u64 = payload.len()
+            if (flags & FLAG_PADDED) != 0 {
+                if payload.is_empty() {
+                    let _ = send_goaway(fd, last_stream_id, H2_PROTOCOL_ERROR)
+                    return
+                }
+                let pad = payload[0].to_u64()
+                start = 1
+                if pad >= end - start {
+                    let _ = send_goaway(fd, last_stream_id, H2_PROTOCOL_ERROR)
+                    return
+                }
+                end -= pad
+            }
+            if (flags & FLAG_PRIORITY) != 0 {
+                if end - start < 5 {
+                    let _ = send_goaway(fd, last_stream_id, H2_PROTOCOL_ERROR)
+                    return
+                }
+                start += 5
+            }
+            if sid > last_stream_id {
+                last_stream_id = sid
+            }
+            if find_stream(streams.view_of(), sid) is .None {
+                streams.push(H2Stream.new(sid))
+            }
+            let end_stream = (flags & FLAG_END_STREAM) != 0
+            let frag = payload[start..end]
+            if (flags & FLAG_END_HEADERS) != 0 {
+                let decoded_res = try hpack.decode(frag)
+                match decoded_res {
+                    .Ok(headers) => {
+                        let idx_opt = find_stream(streams.view_of(), sid)
+                        if idx_opt is .Some(idx) {
+                            apply_headers(mut streams[idx], headers.view_of())
+                            streams[idx].headers_done = true
+                            if end_stream {
+                                streams[idx].end_stream = true
+                            }
+                            if streams[idx].headers_done && streams[idx].end_stream {
+                                let done_opt = remove_stream(mut streams, sid)
+                                if done_opt is .Some(done) {
+                                    if !dispatch_stream(fd, done, peer_max_frame_size) {
+                                        return
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    .Err(_) => {
+                        let _ = send_goaway(fd, last_stream_id, H2_COMPRESSION_ERROR)
+                        return
+                    }
+                }
+            } else {
+                cont_stream_id = sid
+                cont_end_stream = end_stream
+                cont_buf.clear()
+                cont_buf.push_bytes(frag)
+            }
+        } else if ftype == FRAME_DATA {
+            if sid == 0 {
+                let _ = send_goaway(fd, last_stream_id, H2_PROTOCOL_ERROR)
+                return
+            }
+            let start: u64 = 0
+            let end: u64 = payload.len()
+            if (flags & FLAG_PADDED) != 0 {
+                if payload.is_empty() {
+                    let _ = send_goaway(fd, last_stream_id, H2_PROTOCOL_ERROR)
+                    return
+                }
+                let pad = payload[0].to_u64()
+                start = 1
+                if pad >= end - start {
+                    let _ = send_goaway(fd, last_stream_id, H2_PROTOCOL_ERROR)
+                    return
+                }
+                end -= pad
+            }
+            // Replenish connection (and open stream) flow-control window immediately.
+            if length > 0 {
+                if !send_window_update(fd, 0, length) {
+                    return
+                }
+                if (flags & FLAG_END_STREAM) == 0 {
+                    if !send_window_update(fd, sid, length) {
+                        return
+                    }
+                }
+            }
+            let idx_opt = find_stream(streams.view_of(), sid)
+            if idx_opt is .Some(idx) {
+                let chunk = payload[start..end]
+                if streams[idx].data.len() + chunk.len() > cfg.max_req_bytes {
+                    let _ = remove_stream(mut streams, sid)
+                    let _ = send_rst_stream(fd, sid, H2_INTERNAL_ERROR)
+                    continue()
+                }
+                streams[idx].data.push_bytes(chunk)
+                if (flags & FLAG_END_STREAM) != 0 {
+                    streams[idx].end_stream = true
+                }
+                if streams[idx].headers_done && streams[idx].end_stream {
+                    let done_opt = remove_stream(mut streams, sid)
+                    if done_opt is .Some(done) {
+                        if !dispatch_stream(fd, done, peer_max_frame_size) {
+                            return
+                        }
+                    }
+                }
+            }
+        } else if ftype == FRAME_CONTINUATION {
+            let _ = send_goaway(fd, last_stream_id, H2_PROTOCOL_ERROR)
+            return
+        } else if ftype == FRAME_PUSH_PROMISE {
+            let _ = send_goaway(fd, last_stream_id, H2_PROTOCOL_ERROR)
+            return
+        }
+        // Unknown extension frame types are ignored per RFC 9113 §4.1.
+    }
+}
+
+priv fn close_quiet(fd: i32) needs { UnixSock, std.sys.Stdio } {
+    try { let _ = UnixSock.close(fd)? } catch { std.os.Errno { code } => std.sys.Stdio.eprintln("csi: close: errno $code") }
+}
+
+/// Binds a Unix domain socket and serves HTTP/2 (h2c) unary gRPC requests using default config.
+pub fn serve_unix(sock_path: str) -> u8 needs { GrpcHandler, UnixSock, std.tasks.Tasks, std.sys.Stdio } {
+    serve_unix_with(sock_path, H2Config.default())
+}
+
+/// Binds a Unix domain socket and serves concurrent HTTP/2 (h2c) unary gRPC connections.
+pub fn serve_unix_with(sock_path: str, cfg: H2Config) -> u8 needs { GrpcHandler, UnixSock, std.tasks.Tasks, std.sys.Stdio } {
+    let path_bytes = std.bytes.of_str(sock_path)
+    let path_view = path_bytes.view_of()
+    let listen_fd = match try UnixSock.listen(path_view, path_view.len(), cfg.sock_mode) {
+        .Ok(fd) => fd,
+        .Err(std.os.Errno { code }) => {
+            std.sys.Stdio.eprintln("csi: cannot listen on $sock_path: errno $code")
+            return 1
+        }
+    }
+    let worker_count = std.num.min(std.num.max(cfg.workers, 1), 64)
+    let conns = std.sync.Channel.new<i32>(worker_count * 2)
+    scope {
+        let pool = fork {
+            std.tasks.parallel_for(worker_count) { _w =>
+                loop {
+                    match try std.sync.Channel.recv(conns) {
+                        .Ok(cfd) => {
+                            if cfd < 0 {
+                                break
+                            }
+                            serve_conn_with(cfd, cfg)
+                            close_quiet(cfd)
+                        }
+                        .Err(_) => break,
+                    }
+                }
+            }
+        }
+        loop {
+            match try UnixSock.accept(listen_fd) {
+                .Ok(cfd) => {
+                    if cfd < 0 {
+                        break
+                    }
+                    let _ = std.sync.Channel.send(conns, cfd)
+                }
+                .Err(_) => break,
+            }
+        }
+        for _ in 0..worker_count {
+            let _ = std.sync.Channel.send(conns, -1)
+        }
+        std.tasks.Task.join_ok(move pool)
+    }
+    std.sync.Channel.release(move conns)
+    close_quiet(listen_fd)
+    try { let _ = UnixSock.unlink(path_view, path_view.len())? } catch { std.os.Errno { code } => std.sys.Stdio.eprintln("csi: unlink $sock_path: errno $code") }
+    0
+}
