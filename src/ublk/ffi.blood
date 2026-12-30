@@ -73,6 +73,7 @@ pub shareable extern service UblkSys {
     fn queue_write_buf(q: u64, tag: u16, @ptr src: [u8], len: u64) -> i32 fails { std.os.Errno } = "bs3_ublk_queue_write_buf"
     fn queue_commit(q: u64, tag: u16, result: i32) -> i32 fails { std.os.Errno } = "bs3_ublk_queue_commit"
     fn queue_close(q: u64) -> i32 fails { std.os.Errno } = "bs3_ublk_queue_close"
+    fn queue_abandon(q: u64) -> i32 fails { std.os.Errno } = "bs3_ublk_queue_abandon"
 }
 
 /// Runs the pure-C ABI layout and constant check. Returns `0` when all Linux 6.8+ UAPI invariants hold.
@@ -184,15 +185,16 @@ pub fn Dev.max_io_buf_bytes(dev: Dev) -> u32 needs { UblkSys } {
     UblkSys.dev_max_io_buf_bytes(dev.handle)
 }
 
-/// Closes the shared `/dev/ublkc<dev_id>` descriptor. Fails with `EBUSY` if any queue is still open.
-pub fn Dev.close(move dev: Dev) needs { UblkSys } fails { UblkErr } {
-    let Dev { handle } = move dev
-    if handle != 0 {
-        let r = try UblkSys.dev_close(handle)
-        match r {
-            .Ok(_) => {}
-            .Err(std.os.Errno { code }) => fail UblkErr { errno: code },
+/// Closes the shared `/dev/ublkc<dev_id>` descriptor.
+/// On failure (e.g. `EBUSY` while queues are still open), returns the unclosed `Dev` handle for retry.
+pub fn Dev.close(move d: Dev) -> Result<(), (Dev, UblkErr)> needs { UblkSys } {
+    let r = try UblkSys.dev_close(d.handle)
+    match r {
+        .Ok(_) => {
+            let Dev { handle: _ } = move d
+            .Ok(())
         }
+        .Err(std.os.Errno { code }) => .Err((move d, UblkErr { errno: code })),
     }
 }
 
@@ -260,15 +262,29 @@ pub fn Queue.commit(q: Queue, tag: u16, result: i32) needs { UblkSys } fails { U
     }
 }
 
-/// Cancels/drains in-flight fetches and closes the queue. Fails with `EBUSY` if fetches cannot be drained
-/// (intentionally withholding `free(io_bufs)`/`munmap(cmd_buf)` to avoid kernel UAF).
-pub fn Queue.close(move q: Queue) needs { UblkSys } fails { UblkErr } {
-    let Queue { handle } = move q
-    if handle != 0 {
-        let r = try UblkSys.queue_close(handle)
-        match r {
-            .Ok(_) => {}
-            .Err(std.os.Errno { code }) => fail UblkErr { errno: code },
+/// Strict zero-leak close: drains ready CQEs without blocking and returns the `Queue` intact
+/// on `EPERM` (wrong OS thread) or `EBUSY` (fetches still in flight).
+pub fn Queue.close(move q: Queue) -> Result<(), (Queue, UblkErr)> needs { UblkSys } {
+    let r = try UblkSys.queue_close(q.handle)
+    match r {
+        .Ok(_) => {
+            let Queue { handle: _ } = move q
+            .Ok(())
         }
+        .Err(std.os.Errno { code }) => .Err((move q, UblkErr { errno: code })),
+    }
+}
+
+/// Emergency/unwind close (pre-`START_DEV` or poisoned ring): destroys `io_uring`, releases the
+/// device queue slot, and frees `io_bufs`/`cmd_buf` only when `in_flight_fetches == 0`.
+/// Returns the `Queue` intact on `EPERM` (wrong OS thread).
+pub fn Queue.abandon(move q: Queue) -> Result<(), (Queue, UblkErr)> needs { UblkSys } {
+    let r = try UblkSys.queue_abandon(q.handle)
+    match r {
+        .Ok(_) => {
+            let Queue { handle: _ } = move q
+            .Ok(())
+        }
+        .Err(std.os.Errno { code }) => .Err((move q, UblkErr { errno: code })),
     }
 }

@@ -68,9 +68,6 @@ _Static_assert(sizeof(struct ublk_params) == 112, "ublk_params must be 112 bytes
 #define BS3_UBLK_UNSUPPORTED_KERNEL_FLAGS \
     ((uint64_t)UBLK_F_USER_COPY | (uint64_t)UBLK_F_NEED_GET_DATA | (uint64_t)UBLK_F_SUPPORT_ZERO_COPY)
 
-/* Sentinel user_data for IORING_OP_ASYNC_CANCEL CQEs during queue teardown. */
-#define BS3_UBLK_CANCEL_USER_DATA UINT64_MAX
-
 /* Per-thread saved errno for pointer-returning open/add functions. */
 static _Thread_local int g_bs3_ublk_saved_errno = 0;
 
@@ -819,48 +816,23 @@ static int queue_submit_io_cmd(struct bs3_ublk_queue *q, uint32_t cmd_op, uint16
     return 0;
 }
 
-/* Attempts to cancel and drain all in-flight FETCH_REQ commands before freeing
- * io_bufs / unmapping cmd_buf. Returns 0 when in_flight_fetches reaches 0, else -1. */
-static int queue_cancel_and_drain(struct bs3_ublk_queue *q) {
-    if (q->in_flight_fetches == 0U) {
-        return 0;
+/* Strictly non-blocking drain of already-completed CQEs in the CQ ring.
+ * Never calls io_uring_enter(), so it cannot hang on driver-owned ublk fetches. */
+static void queue_drain_ready_cqes(struct bs3_ublk_queue *q) {
+    if (q->ring.cq_head == NULL || q->ring.cq_tail == NULL || q->ring.cq_mask == NULL) {
+        return;
     }
-    if (q->ring.poisoned || q->ring.ring_fd < 0) {
-        errno = EBUSY;
-        return -1;
-    }
-
-    struct io_uring_sqe *sqe = uring_get_sqe(&q->ring);
-    if (sqe == NULL) {
-        errno = EBUSY;
-        return -1;
-    }
-    sqe->opcode = IORING_OP_ASYNC_CANCEL;
-    sqe->cancel_flags = IORING_ASYNC_CANCEL_ALL | IORING_ASYNC_CANCEL_ANY;
-    sqe->user_data = BS3_UBLK_CANCEL_USER_DATA;
-    uring_push_sqe(&q->ring, sqe);
-
-    if (ring_submit_all(&q->ring, 1U, 0U, 0U) < 0) {
-        errno = EBUSY;
-        return -1;
-    }
-
-    int saw_cancel_cqe = 0;
-    while (q->in_flight_fetches > 0U || !saw_cancel_cqe) {
-        struct io_uring_cqe cqe;
-        if (uring_wait_cqe(&q->ring, &cqe) < 0) {
-            errno = EBUSY;
-            return -1;
+    for (;;) {
+        uint32_t head = *q->ring.cq_head;
+        uint32_t tail = __atomic_load_n(q->ring.cq_tail, __ATOMIC_ACQUIRE);
+        if (head == tail) {
+            break;
         }
-        if (cqe.user_data == BS3_UBLK_CANCEL_USER_DATA) {
-            saw_cancel_cqe = 1;
-            continue;
-        }
+        __atomic_store_n(q->ring.cq_head, head + 1U, __ATOMIC_RELEASE);
         if (q->in_flight_fetches > 0U) {
             q->in_flight_fetches--;
         }
     }
-    return 0;
 }
 
 static void dev_release_queue_slot(struct bs3_ublk_dev *dev, uint16_t q_id) {
@@ -869,6 +841,10 @@ static void dev_release_queue_slot(struct bs3_ublk_dev *dev, uint16_t q_id) {
     __atomic_fetch_sub(&dev->active_queues, 1U, __ATOMIC_RELEASE);
 }
 
+/* Strict zero-leak queue close.
+ * Returns -1 with errno=EPERM on wrong thread (leaving q untouched).
+ * Returns -1 with errno=EBUSY if in_flight_fetches > 0 after non-blocking drain
+ * (leaving q intact so caller can run STOP_DEV + drain wait() and retry, or call abandon). */
 int bs3_ublk_queue_close(void *q_ptr) {
     struct bs3_ublk_queue *q = (struct bs3_ublk_queue *)q_ptr;
     if (q == NULL) {
@@ -879,21 +855,48 @@ int bs3_ublk_queue_close(void *q_ptr) {
         return -1;
     }
 
-    /* Fail-closed UAF guard: never free io_bufs / unmap cmd_buf while kernel
-     * FETCH_REQ commands may still reference them. */
-    if (queue_cancel_and_drain(q) < 0) {
-        uring_destroy(&q->ring);
+    queue_drain_ready_cqes(q);
+    if (q->in_flight_fetches > 0U) {
         errno = EBUSY;
         return -1;
     }
 
+    uring_destroy(&q->ring);
     if (q->cmd_buf != NULL && q->cmd_buf != MAP_FAILED) {
         munmap(q->cmd_buf, q->cmd_buf_sz);
         q->cmd_buf = NULL;
     }
     free(q->io_bufs);
     q->io_bufs = NULL;
+    dev_release_queue_slot(q->dev, q->q_id);
+    free(q);
+    return 0;
+}
+
+/* Emergency/unwind queue teardown (pre-START_DEV or poisoned ring).
+ * Always tears down io_uring, releases dev->opened_mask/active_queues, and frees q.
+ * Frees io_bufs / unmaps cmd_buf ONLY when in_flight_fetches == 0 to avoid kernel UAF. */
+int bs3_ublk_queue_abandon(void *q_ptr) {
+    struct bs3_ublk_queue *q = (struct bs3_ublk_queue *)q_ptr;
+    if (q == NULL) {
+        return 0;
+    }
+    if (q->owner_tid != current_tid()) {
+        errno = EPERM;
+        return -1;
+    }
+
+    queue_drain_ready_cqes(q);
     uring_destroy(&q->ring);
+
+    if (q->in_flight_fetches == 0U) {
+        if (q->cmd_buf != NULL && q->cmd_buf != MAP_FAILED) {
+            munmap(q->cmd_buf, q->cmd_buf_sz);
+            q->cmd_buf = NULL;
+        }
+        free(q->io_bufs);
+        q->io_bufs = NULL;
+    }
     dev_release_queue_slot(q->dev, q->q_id);
     free(q);
     return 0;
@@ -936,7 +939,7 @@ void *bs3_ublk_queue_open(void *dev_ptr, uint16_t q_id) {
     uint32_t ring_entries = next_pow2_u32((uint32_t)q->queue_depth);
     if (uring_init(&q->ring, ring_entries, IORING_SETUP_COOP_TASKRUN, dev->ch_fd) < 0) {
         int e = errno;
-        (void)bs3_ublk_queue_close(q);
+        (void)bs3_ublk_queue_abandon(q);
         g_bs3_ublk_saved_errno = e;
         errno = e;
         return NULL;
@@ -948,7 +951,7 @@ void *bs3_ublk_queue_open(void *dev_ptr, uint16_t q_id) {
     void *cmd_map = mmap(NULL, q->cmd_buf_sz, PROT_READ, MAP_SHARED | MAP_POPULATE, dev->ch_fd, cmd_off);
     if (cmd_map == MAP_FAILED) {
         int e = errno;
-        (void)bs3_ublk_queue_close(q);
+        (void)bs3_ublk_queue_abandon(q);
         g_bs3_ublk_saved_errno = e;
         errno = e;
         return NULL;
@@ -956,7 +959,7 @@ void *bs3_ublk_queue_open(void *dev_ptr, uint16_t q_id) {
     q->cmd_buf = (struct ublksrv_io_desc *)cmd_map;
 
     if ((size_t)q->queue_depth > SIZE_MAX / q->tag_stride) {
-        (void)bs3_ublk_queue_close(q);
+        (void)bs3_ublk_queue_abandon(q);
         g_bs3_ublk_saved_errno = ENOMEM;
         errno = ENOMEM;
         return NULL;
@@ -966,7 +969,7 @@ void *bs3_ublk_queue_open(void *dev_ptr, uint16_t q_id) {
     int aerr = posix_memalign(&bufs, dev->page_sz, q->io_bufs_sz);
     if (aerr != 0 || bufs == NULL) {
         int e = (aerr != 0) ? aerr : ENOMEM;
-        (void)bs3_ublk_queue_close(q);
+        (void)bs3_ublk_queue_abandon(q);
         g_bs3_ublk_saved_errno = e;
         errno = e;
         return NULL;
@@ -978,18 +981,27 @@ void *bs3_ublk_queue_open(void *dev_ptr, uint16_t q_id) {
         if (queue_submit_io_cmd(q, UBLK_U_IO_FETCH_REQ, tag, 0) < 0) {
             int e = errno;
             q->ring.poisoned = 1;
-            (void)bs3_ublk_queue_close(q);
+            q->in_flight_fetches = 0U;
+            (void)bs3_ublk_queue_abandon(q);
             g_bs3_ublk_saved_errno = e;
             errno = e;
             return NULL;
         }
     }
-    q->in_flight_fetches = (uint32_t)q->queue_depth;
-    if (ring_submit_all(&q->ring, (uint32_t)q->queue_depth, 0U, 0U) < 0) {
-        int e = errno;
-        (void)bs3_ublk_queue_close(q);
-        g_bs3_ublk_saved_errno = e;
-        errno = e;
+
+    uint32_t sq_head_before = __atomic_load_n(q->ring.sq_head, __ATOMIC_ACQUIRE);
+    int sub_rc = ring_submit_all(&q->ring, (uint32_t)q->queue_depth, 0U, 0U);
+    int sub_err = errno;
+    uint32_t actually_submitted = __atomic_load_n(q->ring.sq_head, __ATOMIC_ACQUIRE) - sq_head_before;
+    if (actually_submitted > (uint32_t)q->queue_depth) {
+        actually_submitted = (uint32_t)q->queue_depth;
+    }
+    q->in_flight_fetches = actually_submitted;
+
+    if (sub_rc < 0) {
+        (void)bs3_ublk_queue_abandon(q);
+        g_bs3_ublk_saved_errno = sub_err;
+        errno = sub_err;
         return NULL;
     }
 

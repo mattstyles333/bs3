@@ -25,6 +25,7 @@ Package {
             "bs3_ublk_queue_write_buf",
             "bs3_ublk_queue_commit",
             "bs3_ublk_queue_close",
+            "bs3_ublk_queue_abandon",
         ]
         linux: Link { c_sources: ["c/ublk_uring.c"] }
     }
