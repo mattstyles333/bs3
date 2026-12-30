@@ -21,6 +21,7 @@ Package {
             "bs3_ublk_del_dev",
             "bs3_ublk_queue_open",
             "bs3_ublk_queue_wait",
+            "bs3_ublk_queue_try_wait",
             "bs3_ublk_queue_read_buf",
             "bs3_ublk_queue_write_buf",
             "bs3_ublk_queue_commit",
