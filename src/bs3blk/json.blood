@@ -163,8 +163,8 @@ priv fn validate_head_wal_bounds(
         if tail[tail.len() - 1].seq != wal_seq {
             fail BlkErr { errno, msg: "wal_tail[last].seq must equal wal_seq" }
         }
-    } else if wal_seq < base_wal_seq {
-        fail BlkErr { errno, msg: "wal_seq must be >= base_wal_seq" }
+    } else if wal_seq != base_wal_seq {
+        fail BlkErr { errno, msg: "wal_seq must equal base_wal_seq when wal_tail is empty" }
     }
 }
 
@@ -359,6 +359,15 @@ pub fn decode_root_doc(body: [u8]) -> RootDoc fails { BlkErr } {
 /// Encodes `NameDoc` as JSON bytes.
 pub fn encode_name_doc(doc: NameDoc) -> Vec<u8> {
     let out = std.bytes.Bytes.with_capacity(256)
+    if doc.state == "aborted" {
+        out.push_str("{")
+        push_kv_u64(mut out, false, "format", FORMAT_VERSION.to_u64())
+        push_kv_u64(mut out, true, "gen", doc.gen)
+        push_kv_str(mut out, true, "state", "aborted")
+        push_kv_str(mut out, true, "commit_id", doc.commit_id)
+        out.push_str("}")
+        return std.bytes.Bytes.into_vec(move out)
+    }
     out.push_str("{")
     push_kv_u64(mut out, false, "format", doc.format.to_u64())
     push_kv_u64(mut out, true, "gen", doc.gen)
@@ -437,6 +446,15 @@ pub fn decode_name_doc(body: [u8]) -> NameDoc fails { BlkErr } {
 
 /// Encodes `HeadDoc` as JSON bytes.
 pub fn encode_head_doc(doc: HeadDoc) -> Vec<u8> fails { BlkErr } {
+    if doc.state == "aborted" {
+        let out = std.bytes.Bytes.with_capacity(128)
+        out.push_str("{")
+        push_kv_u64(mut out, false, "format", FORMAT_VERSION.to_u64())
+        push_kv_str(mut out, true, "state", "aborted")
+        push_kv_str(mut out, true, "commit_id", doc.commit_id)
+        out.push_str("}")
+        return std.bytes.Bytes.into_vec(move out)
+    }
     validate_wal_tail(doc.wal_tail.view_of(), EINVAL)?
     validate_head_wal_bounds(doc.state, doc.base_wal_seq, doc.wal_seq, doc.wal_tail.view_of(), EINVAL)?
     let out = std.bytes.Bytes.with_capacity(512)
@@ -490,6 +508,7 @@ pub fn decode_head_doc(body: [u8]) -> HeadDoc fails { BlkErr } {
         let has_name = false
         let has_size_bytes = false
         let has_chunk_bytes = false
+        let chunk_bytes_raw: u64 = 0
         let has_epoch = false
         let has_rev = false
         let has_data_rev = false
@@ -523,7 +542,7 @@ pub fn decode_head_doc(body: [u8]) -> HeadDoc fails { BlkErr } {
                 doc.size_bytes = req_u64(f.value, "head.size_bytes must be integer")?
                 has_size_bytes = true
             } else if f.key_eq("chunk_bytes") {
-                doc.chunk_bytes = checked_chunk_bytes_u64(req_u64(f.value, "head.chunk_bytes must be integer")?)?
+                chunk_bytes_raw = req_u64(f.value, "head.chunk_bytes must be integer")?
                 has_chunk_bytes = true
             } else if f.key_eq("epoch") {
                 doc.epoch = req_u64(f.value, "head.epoch must be integer")?
@@ -588,6 +607,7 @@ pub fn decode_head_doc(body: [u8]) -> HeadDoc fails { BlkErr } {
             || !has_next_chunk_seq || !has_created_ms || !has_parent_snapshot {
             fail bad_json("missing required HeadDoc field")
         }
+        doc.chunk_bytes = checked_chunk_bytes_u64(chunk_bytes_raw)?
         if !is_hex_lower(doc.uuid, 32) {
             fail bad_json("head.uuid must be 32 lowercase hex chars")
         }
@@ -611,6 +631,16 @@ pub fn decode_head_doc(body: [u8]) -> HeadDoc fails { BlkErr } {
 
 /// Encodes `SnapDoc` as JSON bytes.
 pub fn encode_snap_doc(doc: SnapDoc) -> Vec<u8> fails { BlkErr } {
+    if doc.state == "aborted" {
+        let out = std.bytes.Bytes.with_capacity(128)
+        out.push_str("{")
+        push_kv_u64(mut out, false, "format", FORMAT_VERSION.to_u64())
+        push_kv_u64(mut out, true, "gen", doc.gen)
+        push_kv_str(mut out, true, "state", "aborted")
+        push_kv_str(mut out, true, "commit_id", doc.commit_id)
+        out.push_str("}")
+        return std.bytes.Bytes.into_vec(move out)
+    }
     validate_wal_tail(doc.wal_tail.view_of(), EINVAL)?
     let out = std.bytes.Bytes.with_capacity(512)
     out.push_str("{")
@@ -649,6 +679,7 @@ pub fn decode_snap_doc(body: [u8]) -> SnapDoc fails { BlkErr } {
         let has_vol_name = false
         let has_size_bytes = false
         let has_chunk_bytes = false
+        let chunk_bytes_raw: u64 = 0
         let has_base_root = false
         let has_wal_epoch = false
         let has_wal_tail = false
@@ -679,7 +710,7 @@ pub fn decode_snap_doc(body: [u8]) -> SnapDoc fails { BlkErr } {
                 doc.size_bytes = req_u64(f.value, "snap.size_bytes must be integer")?
                 has_size_bytes = true
             } else if f.key_eq("chunk_bytes") {
-                doc.chunk_bytes = checked_chunk_bytes_u64(req_u64(f.value, "snap.chunk_bytes must be integer")?)?
+                chunk_bytes_raw = req_u64(f.value, "snap.chunk_bytes must be integer")?
                 has_chunk_bytes = true
             } else if f.key_eq("base_root") {
                 doc.base_root = req_str(f.value, "snap.base_root must be string")?
@@ -715,6 +746,7 @@ pub fn decode_snap_doc(body: [u8]) -> SnapDoc fails { BlkErr } {
             || !has_wal_tail || !has_created_ms {
             fail bad_json("missing required SnapDoc field")
         }
+        doc.chunk_bytes = checked_chunk_bytes_u64(chunk_bytes_raw)?
         if !valid_name(doc.snap_name) {
             fail bad_json("invalid snap.snap_name")
         }
@@ -734,6 +766,15 @@ pub fn decode_snap_doc(body: [u8]) -> SnapDoc fails { BlkErr } {
 
 /// Encodes `PinDoc` as JSON bytes.
 pub fn encode_pin_doc(doc: PinDoc) -> Vec<u8> fails { BlkErr } {
+    if doc.state == "aborted" {
+        let out = std.bytes.Bytes.with_capacity(128)
+        out.push_str("{")
+        push_kv_u64(mut out, false, "format", FORMAT_VERSION.to_u64())
+        push_kv_str(mut out, true, "state", "aborted")
+        push_kv_str(mut out, true, "commit_id", doc.commit_id)
+        out.push_str("}")
+        return std.bytes.Bytes.into_vec(move out)
+    }
     validate_wal_tail(doc.wal_tail.view_of(), EINVAL)?
     let out = std.bytes.Bytes.with_capacity(512)
     out.push_str("{")
@@ -773,6 +814,7 @@ pub fn decode_pin_doc(body: [u8]) -> PinDoc fails { BlkErr } {
         let has_snap_name = false
         let has_size_bytes = false
         let has_chunk_bytes = false
+        let chunk_bytes_raw: u64 = 0
         let has_base_root = false
         let has_wal_epoch = false
         let has_wal_tail = false
@@ -805,7 +847,7 @@ pub fn decode_pin_doc(body: [u8]) -> PinDoc fails { BlkErr } {
                 doc.size_bytes = req_u64(f.value, "pin.size_bytes must be integer")?
                 has_size_bytes = true
             } else if f.key_eq("chunk_bytes") {
-                doc.chunk_bytes = checked_chunk_bytes_u64(req_u64(f.value, "pin.chunk_bytes must be integer")?)?
+                chunk_bytes_raw = req_u64(f.value, "pin.chunk_bytes must be integer")?
                 has_chunk_bytes = true
             } else if f.key_eq("base_root") {
                 doc.base_root = req_str(f.value, "pin.base_root must be string")?
@@ -838,6 +880,7 @@ pub fn decode_pin_doc(body: [u8]) -> PinDoc fails { BlkErr } {
             || !has_wal_epoch || !has_wal_tail || !has_created_ms {
             fail bad_json("missing required PinDoc field")
         }
+        doc.chunk_bytes = checked_chunk_bytes_u64(chunk_bytes_raw)?
         if !is_hex_lower(doc.pin_id, 32) {
             fail bad_json("pin.pin_id must be 32 lowercase hex chars")
         }

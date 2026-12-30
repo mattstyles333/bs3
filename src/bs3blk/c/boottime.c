@@ -6,7 +6,7 @@
    Returns 0 only on error or overflow; valid boot time is clamped to >= 1. */
 uint64_t bs3_boottime_ms(void) {
 #ifndef CLOCK_BOOTTIME
-#error "CLOCK_BOOTTIME is required"
+    return 0ULL;
 #else
     struct timespec ts;
     if (clock_gettime(CLOCK_BOOTTIME, &ts) != 0) {
