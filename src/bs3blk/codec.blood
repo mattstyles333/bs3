@@ -56,6 +56,10 @@ priv fn codec_err(msg: str) -> BlkErr {
     BlkErr { errno: EIO, msg: msg.clone() }
 }
 
+priv fn encode_err(msg: str) -> BlkErr {
+    BlkErr { errno: EINVAL, msg: msg.clone() }
+}
+
 /// Encodes `RootMap` (`BS3BRUT1`): 32B header + N*48B entries + 4B CRC32C.
 /// Max serialized size: `196_644` bytes (`N <= 4_096`).
 pub fn encode_root_map(root: RootMap) -> Vec<u8> fails { BlkErr } {
@@ -103,7 +107,12 @@ pub fn encode_root_map(root: RootMap) -> Vec<u8> fails { BlkErr } {
 }
 
 /// Strictly decodes `RootMap` (`BS3BRUT1`). Fails closed with `EIO` on any violation.
-pub fn decode_root_map(buf: [u8]) -> RootMap fails { BlkErr } {
+pub fn decode_root_map(
+    buf: [u8],
+    expected_size_bytes: u64,
+    expected_chunk_bytes: u32,
+) -> RootMap fails { BlkErr } {
+    let _ = validate_volume_size(expected_size_bytes, expected_chunk_bytes)?
     if buf.len() < ROOT_HEADER_BYTES + CRC_BYTES {
         fail codec_err("RootMap truncated header")
     }
@@ -129,7 +138,10 @@ pub fn decode_root_map(buf: [u8]) -> RootMap fails { BlkErr } {
     if coding.crc32c(0, buf[0..payload_end]) != want_crc {
         fail codec_err("RootMap CRC32C mismatch")
     }
-    let chunk_count = validate_volume_size(size_bytes, chunk_bytes)?
+    if size_bytes != expected_size_bytes || chunk_bytes != expected_chunk_bytes {
+        fail codec_err("RootMap geometry mismatch")
+    }
+    let chunk_count = validate_volume_size_eio(size_bytes, chunk_bytes)?
     let max_shards = shard_count_for(chunk_count)
     let entries: Vec<ShardRef> = []
     let prev_shard: u32 = 0
@@ -167,8 +179,11 @@ pub fn decode_root_map(buf: [u8]) -> RootMap fails { BlkErr } {
 /// Encodes `ShardPage` (`BS3BSHD1`): 32B header + N*48B entries + 4B CRC32C.
 /// Max serialized size: `786_468` bytes (`N <= 16_384`).
 pub fn encode_shard_page(page: ShardPage) -> Vec<u8> fails { BlkErr } {
+    if page.shard_idx.to_u64() >= MAX_SHARDS {
+        fail encode_err("ShardPage shard_idx exceeds MAX_SHARDS")
+    }
     if !valid_chunk_bytes(page.chunk_bytes) {
-        fail codec_err("ShardPage invalid chunk_bytes")
+        fail encode_err("ShardPage invalid chunk_bytes")
     }
     let count = page.entries.len()
     if count > SHARD_CHUNKS {
@@ -241,10 +256,10 @@ pub fn decode_shard_page(buf: [u8], expected_shard_idx: u32, expected_chunk_byte
     if coding.crc32c(0, buf[0..payload_end]) != want_crc {
         fail codec_err("ShardPage CRC32C mismatch")
     }
-    if shard_idx != expected_shard_idx {
-        fail codec_err("ShardPage shard_idx mismatch")
+    if shard_idx.to_u64() >= MAX_SHARDS || shard_idx != expected_shard_idx {
+        fail codec_err("ShardPage shard_idx invalid or mismatch")
     }
-    if chunk_bytes != expected_chunk_bytes || !valid_chunk_bytes(chunk_bytes) {
+    if !valid_chunk_bytes(expected_chunk_bytes) || chunk_bytes != expected_chunk_bytes || !valid_chunk_bytes(chunk_bytes) {
         fail codec_err("ShardPage chunk_bytes mismatch")
     }
     let lo_idx = shard_idx.to_u64() * SHARD_CHUNKS
@@ -293,14 +308,19 @@ pub fn encode_wal_delta(wal: WalDelta, max_chunks: u64) -> Vec<u8> fails { BlkEr
     std.bytes.store_u64_le(mut b, 24, wal.epoch)
     std.bytes.store_u64_le(mut b, 32, wal.wal_seq)
     std.bytes.store_u64_le(mut b, 40, count)
+    let prev_chunk: u64 = 0
     let i: u64 = 0
     while i < count {
         let e = wal.entries[i]
         if e.chunk_idx >= max_chunks {
-            fail codec_err("WalDelta chunk_idx exceeds max_chunks")
+            fail encode_err("WalDelta chunk_idx exceeds max_chunks")
         }
+        if i > 0 && e.chunk_idx <= prev_chunk {
+            fail encode_err("WalDelta entries must be strictly sorted by chunk_idx")
+        }
+        prev_chunk = e.chunk_idx
         if !e.chunk_id.is_zero() && (e.chunk_id.owner.is_zero() || e.chunk_id.uid == 0) {
-            fail codec_err("WalDelta entry is half-zero corrupt ChunkId")
+            fail encode_err("WalDelta entry is half-zero corrupt ChunkId")
         }
         let at = WAL_HEADER_BYTES + i * ENTRY_BYTES
         std.bytes.store_u64_le(mut b, at, e.chunk_idx)
@@ -360,6 +380,7 @@ pub fn decode_wal_delta(
         fail codec_err("WalDelta wal_seq mismatch")
     }
     let entries: Vec<WalEntry> = []
+    let prev_chunk: u64 = 0
     let i: u64 = 0
     while i < entry_count {
         let at = WAL_HEADER_BYTES + i * ENTRY_BYTES
@@ -367,6 +388,10 @@ pub fn decode_wal_delta(
         if chunk_idx >= max_chunks {
             fail codec_err("WalDelta entry chunk_idx out of bounds")
         }
+        if i > 0 && chunk_idx <= prev_chunk {
+            fail codec_err("WalDelta entries not strictly increasing")
+        }
+        prev_chunk = chunk_idx
         let cid = ChunkId {
             owner: Uuid128 {
                 hi: std.bytes.load_u64_le(buf, at + 8),

@@ -22,6 +22,7 @@ pub const MAX_SHARDS: u64 = 4_096
 pub const MAX_CHUNKS: u64 = 67_108_864
 
 pub const MAX_WAL_TAIL: u64 = 64
+pub const HEAD_MAX_BYTES: u64 = 4_096
 pub const MAX_DIRTY_ENTRIES: u64 = 32_768
 pub const MAX_WAL_ENTRIES: u64 = 32_768
 pub const MAX_RECOVERY_DIRTY_ENTRIES: u64 = 65_536
@@ -102,6 +103,15 @@ pub fn validate_volume_size(size_bytes: u64, chunk_bytes: u32) -> u64 fails { Bl
         fail BlkErr { errno: EINVAL, msg: "volume exceeds MAX_CHUNKS" }
     }
     chunks
+}
+
+/// Validates decoded volume geometry, mapping any failure to `EIO`.
+pub fn validate_volume_size_eio(size_bytes: u64, chunk_bytes: u32) -> u64 fails { BlkErr } {
+    try {
+        validate_volume_size(size_bytes, chunk_bytes)?
+    } catch {
+        BlkErr { msg, .. } => fail BlkErr { errno: EIO, msg },
+    }
 }
 
 /// Validates a block I/O range against volume size and 512-byte sector alignment.
