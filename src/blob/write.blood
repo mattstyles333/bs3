@@ -204,7 +204,7 @@ priv fn go_on(mut a: Blob, mut w: Write, t: u64, now: base.Now, mut out: base.Ou
                 let end: u64 = w.cut
                 if what is .Append { off } { for s in w.stripes { if s.off == off { end = off + s.size } } }
                 // Only once the first piece is confirmed, and so dropped, may a later one go without a copy.
-                let r0 = if (what is .Append { off }) && w.lanes.len() == 1 && off > 0 && l.upto > 0 && l.node == a.me.node { Option.Some(last_use(mut w, off)) } else { request(w, i.to_u8(), what) }
+                let r0 = if (what is .Append { off }) && w.lanes.len() == 1 && off > 0 && l.upto > 0 && l.node == a.me.node { Option.Some(last_use(mut w, off)) } else { request(mut w, i.to_u8(), what) }
                 let .Some(r) = move r0 else { break }
                 let id = new_ask(mut a, t, i.to_u8(), disk, what, class, now)
                 w.lanes[i].asks[l.n.to_u64()] = id
@@ -252,7 +252,25 @@ priv fn move_on(mut a: Blob, mut w: Write, now: base.Now, mut out: base.Out) -> 
     clean(mut a, mut w, mut out)
     if w.feed.keep { rewind(mut w.feed) } else {
         let front: Vec<Vec<u8>> = []
-        for s in mut w.stripes { let part = std.mem.take(mut s.flat); part.truncate(s.real); front.push(move part) }
+        let k = w.code.data()
+        for s in mut w.stripes {
+            let left = s.real
+            if k == 1 {
+                let part = std.mem.take(mut s.flat)
+                part.truncate(left)
+                front.push(move part)
+            } else {
+                let shards = std.mem.take(mut s.data)
+                let rest = left
+                for sh in move shards {
+                    if rest == 0 { break }
+                    let n = std.num.min(rest, sh.len())
+                    sh.truncate(n)
+                    front.push(move sh)
+                    rest -= n
+                }
+            }
+        }
         put_back(mut w.feed, move front)
     }
     w.tries += 1
@@ -296,9 +314,16 @@ priv fn code_more(mut w: Write, share: u64) -> bool {
         let n = next_cut(w, share)
         if n == 0 { break }
         let equal = equal(w)
-        let flat = take(mut w.feed, n, w.code.data() * part_size(w.code, if equal { 0 } else { w.unit }, n))
-        let Came { data, sums } = move flat
-        let .Some(s) = Stripe.make(w.code, if equal { 0 } else { w.unit }, w.cut, move data, n, sums, mut w.sums) else { return false }
+        let unit = if equal { 0 } else { w.unit }
+        let k = w.code.data()
+        let s0 = if k == 1 {
+            let Came { data, sums } = take(mut w.feed, n, part_size(w.code, unit, n))
+            Stripe.make(w.code, unit, w.cut, move data, n, sums, mut w.sums)
+        } else {
+            let (shards, sums) = take_shards(mut w.feed, n, part_size(w.code, unit, n), k)
+            from_shards(w.code, w.cut, move shards, n, sums, mut w.sums)
+        }
+        let .Some(s) = s0 else { return false }
         w.cut += s.size
         w.stripes.push(move s)
     }
@@ -345,7 +370,7 @@ priv fn next_step(w: Write, i: u64) -> Option<What> {
     }
 }
 
-priv fn request(w: Write, shard: u8, what: What) -> Option<base.DiskReq> {
+priv fn request(mut w: Write, shard: u8, what: What) -> Option<base.DiskReq> {
     let i = shard.to_u64()
     match what {
         .Open => {
@@ -353,11 +378,33 @@ priv fn request(w: Write, shard: u8, what: What) -> Option<base.DiskReq> {
             .Some(.Open { id: w.id, shard, size: coding.shard_size(base.BlobRef { len, ..ref_of(w) }), map_ver: w.ver })
         }
         .Append { off } => {
-            for s in w.stripes { if s.off == off { return .Some(.Append { id: w.id, shard, off, data: s.shard(w.code, i) }) } }
+            let (code, id) = (w.code, w.id)
+            for s in mut w.stripes { if s.off == off { return .Some(.Append { id, shard, off, data: take_shard(mut s, code, i) }) } }
             .None
         }
         .Seal => .Some(.Seal { head: head_of(w, shard) }),
-        .Put => .Some(.Put { head: head_of(w, shard), data: if w.stripes.is_empty() { [] } else { w.stripes[0].shard(w.code, i) } }),
+        .Put => {
+            let head = head_of(w, shard)
+            let data = if w.stripes.is_empty() { [] } else { let code = w.code; take_shard(mut w.stripes[0], code, i) }
+            .Some(.Put { head, data })
+        }
+        _ => .None,
+    }
+}
+
+/// A retried ask hands the shard again without moving it out of the stripe.
+priv fn request_again(w: Write, shard: u8, what: What) -> Option<base.DiskReq> {
+    let i = shard.to_u64()
+    match what {
+        .Append { off } => {
+            for s in w.stripes { if s.off == off { return .Some(.Append { id: w.id, shard, off, data: s.shard(w.code, i) }) } }
+            .None
+        }
+        .Put => {
+            let head = head_of(w, shard)
+            let data = if w.stripes.is_empty() { [] } else { w.stripes[0].shard(w.code, i) }
+            .Some(.Put { head, data })
+        }
         _ => .None,
     }
 }
@@ -386,7 +433,7 @@ priv fn on_answer(mut a: Blob, mut w: Write, id: u64, shard: u8, what: What, r: 
         (.Append { off }, .Got { upto }) => {
             let end = off
             let gone = false
-            for s in w.stripes { if s.off == off { end = off + s.size; gone = s.flat.is_empty() } }
+            for s in w.stripes { if s.off == off { end = off + s.size; gone = w.code.data() == 1 && s.flat.is_empty() } }
             if upto >= end {
                 // The disk takes a piece only after all before it, so those are there too.
                 w.lanes[i].upto = end

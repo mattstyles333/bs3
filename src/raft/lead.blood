@@ -128,9 +128,9 @@ priv fn advance(mut r: Raft, mut out: base.Out) {
     if !r.led && r.commit >= r.own {
         r.led = true
         tell(mut out, .Led { term: r.hard.term })
-        if r.log.voters(r.log.last().index).is_none() && r.first_voters is .Some(v) { write_voters(mut r, v.clone(), mut out) }
+        if voters_index(r.log, r.log.last().index).is_none() && r.first_voters is .Some(v) { write_voters(mut r, v.clone(), mut out) }
     }
-    if r.log.voters(r.commit) is .Some((_, v)) && !has(v, r.me.id) && may_change(r) && r.led {
+    if voters_missing(r.log, r.commit, r.me.id) && may_change(r) && r.led {
         next_round(mut r, mut out)
         hand_over(mut r, mut out)
         step_down(mut r, mut out)

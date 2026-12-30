@@ -25,6 +25,17 @@ priv fn add(mut f: Feed, move data: Vec<u8>, move sums: Vec<u32>) {
 
 priv fn next_whole(f: Feed) -> u64 { if f.at == 0 && f.part < f.parts.len() { f.parts[f.part].data.len() } else { 0 } }
 
+/// Block sums of the next `n` bytes when they are whole blocks of one incoming part.
+priv fn aligned_sums(f: Feed, n: u64) -> Vec<u32> {
+    if n == 0 || n % base.BLOCK != 0 || f.at % base.BLOCK != 0 || f.part >= f.parts.len() { return [] }
+    let part = f.parts[f.part]
+    if part.sums.is_empty() || f.at + n > part.data.len() { return [] }
+    let b0 = f.at / base.BLOCK
+    let b1 = b0 + n / base.BLOCK
+    if b1 > part.sums.len() { return [] }
+    part.sums.slice(b0, b1)
+}
+
 /// With the sums, if this is a part just as it came.
 priv fn take(mut f: Feed, n: u64, size: u64) -> Came
     requires n <= f.left && n <= size
@@ -37,6 +48,7 @@ priv fn take(mut f: Feed, n: u64, size: u64) -> Came
         forget_taken(mut f)
         return move whole
     }
+    let sums = aligned_sums(f, n)
     let out = Vec.with_capacity<u8>(size)
     while out.len() < n {
         let here = f.parts[f.part].data.len()
@@ -46,8 +58,37 @@ priv fn take(mut f: Feed, n: u64, size: u64) -> Came
         if f.at == here { f.part += 1; f.at = 0 }
     }
     forget_taken(mut f)
-    if size > n { out.append_move(Vec.zeroed_u8(size - n)) }
-    Came { data: move out, sums: [] }
+    if size > n { out.resize_u8(size, 0) }
+    Came { data: move out, sums }
+}
+
+/// Takes `n` bytes straight into `k` equally sized data-shard buffers, zero padding the rest.
+priv fn take_shards(mut f: Feed, n: u64, size: u64, k: u64) -> (Vec<Vec<u8>>, Vec<u32>)
+    requires n <= f.left && n <= size * k
+    ensures { r => r.0.len() == k }
+{
+    f.left -= n
+    let sums = aligned_sums(f, n)
+    let shards: Vec<Vec<u8>> = []
+    let need = n
+    for _ in 0..k {
+        let here = std.num.min(need, size)
+        let out = Vec.with_capacity<u8>(size)
+        let got: u64 = 0
+        while got < here {
+            let plen = f.parts[f.part].data.len()
+            let m = std.num.min(here - got, plen - f.at)
+            out.push_bytes(f.parts[f.part].data.view_of()[f.at..f.at + m])
+            f.at += m
+            got += m
+            if f.at == plen { f.part += 1; f.at = 0 }
+        }
+        if here < size { out.resize_u8(size, 0) }
+        shards.push(move out)
+        need -= here
+    }
+    forget_taken(mut f)
+    (move shards, sums)
 }
 priv fn forget_taken(mut f: Feed) { if !f.keep && f.part > 0 { f.parts.drop_front(f.part); f.part = 0 } }
 

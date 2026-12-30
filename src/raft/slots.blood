@@ -116,12 +116,29 @@ pub fn Slots.changes(s: Slots, from: u64) -> Vec<base.Entry> {
 priv fn for_control(op: base.Op) -> bool { op is .Cluster { .. } | .Voters { .. } }
 
 pub fn Slots.voters(s: Slots, index: u64) -> Option<(u64, Vec<base.Voter>)> {
+    let .Some(i) = voters_index(s, index) else { return .None }
+    if s.items[i - s.start.index - 1].op is .Voters { voters } { return .Some((i, voters.clone())) }
+    .None
+}
+
+/// Only the entry index of the newest voter set at or before `index`, without copying it.
+priv fn voters_index(s: Slots, index: u64) -> Option<u64> {
     for k in 0..s.sets.len() {
         let i = s.sets[s.sets.len() - 1 - k]
         if i > index { continue }
-        if s.items[i - s.start.index - 1].op is .Voters { voters } { return .Some((i, voters.clone())) }
+        if s.items[i - s.start.index - 1].op is .Voters { .. } { return .Some(i) }
     }
     .None
+}
+
+/// True when the newest voter set at or before `index` exists and does not name `id`.
+priv fn voters_missing(s: Slots, index: u64, id: u32) -> bool {
+    let .Some(i) = voters_index(s, index) else { return false }
+    if s.items[i - s.start.index - 1].op is .Voters { voters } {
+        for v in voters { if v.id == id { return false } }
+        return true
+    }
+    false
 }
 
 pub fn Slots.first_groups(s: Slots) -> Option<u64> { if s.groups.is_empty() { .None } else { .Some(s.groups[0]) } }

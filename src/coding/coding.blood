@@ -22,6 +22,25 @@ pub fn parity(code: base.Code, data: [u8], size: u64) -> Vec<u8>
     out
 }
 
+/// The four parity shards as separate buffers, written from capacity with no zero-fill.
+pub fn parity_parts(code: base.Code, data: [Vec<u8>], size: u64) -> Vec<Vec<u8>>
+    requires data.len() == code.data()
+{
+    let out: Vec<Vec<u8>> = []
+    if code is .Copies { .. } { return out }
+    for _ in 0..4 { out.push(Vec.with_capacity<u8>(size)) }
+    encode4_parts(code.data(), data, mut out, size)
+    out
+}
+
+/// One parity shard of a stripe, rebuilt from its data shards.
+pub fn parity_one(code: base.Code, data: [Vec<u8>], p: u64, size: u64) -> Vec<u8>
+    requires data.len() == code.data() && p < 4
+{
+    if code is .Copies { .. } { return data[0].clone() }
+    encode_one(p, code.data(), data, size)
+}
+
 pub fn rebuild(code: base.Code, have: Vec<(u8, Vec<u8>)>, want: u8) -> Vec<u8> fails { TooFew }
     requires want.to_u64() < code.total()
 {
@@ -49,11 +68,10 @@ pub fn rebuild(code: base.Code, have: Vec<(u8, Vec<u8>)>, want: u8) -> Vec<u8> f
     out
 }
 
-/// Rebuilds data shard 0 from the four parity shards and data shards 4 to 7, straight from the stripe, and compares.
-pub fn first_comes_back(code: base.Code, flat: [u8], par: [u8], size: u64) -> bool
-    requires code.data() >= 4 && flat.len() == code.data() * size && par.len() == 4 * size
+priv fn comes_back(code: base.Code, first: [u8], p0: [u8], p1: [u8], p2: [u8], p3: [u8],
+    d4: [u8], d5: [u8], d6: [u8], d7: [u8], size: u64, mut out: [u8]) -> bool
+    requires code.data() >= 4 && out.len() == size
 {
-    if code is .Copies { .. } { return true }
     let k = code.data()
     let rows: Vec<u64> = [k, k + 1, k + 2, k + 3]
     for d in 4..k { rows.push(d) }
@@ -61,19 +79,53 @@ pub fn first_comes_back(code: base.Code, flat: [u8], par: [u8], size: u64) -> bo
     if mix.is_empty() { return false }
     let t = Vec.with_capacity<u8>(8 * 128)
     for c in mix { gf_table_into(c, mut t) }
-    let out = Vec.zeroed_u8(size)
-    let (a, b) = if k == 8 { (4u64, 8u64) } else { (0u64, 4u64) }
-    let hi = if k == 8 { flat } else { par }
-    mix8(t, par[0..size], par[size..2 * size], par[2 * size..3 * size], par[3 * size..4 * size],
-        hi[a * size..(a + 1) * size], hi[(a + 1) * size..(a + 2) * size], hi[(a + 2) * size..(a + 3) * size], hi[(b - 1) * size..b * size], k, mut out, size)
+    mix8(t, p0, p1, p2, p3, d4, d5, d6, d7, k, mut out, size)
     let i = size & ~63u64
     while i < size {
         let x: u64 = 0
-        for r in 0..k { x = x ^ gf_mul(mix[r], if r < 4 { par[r * size + i] } else { flat[r * size + i] }.to_u64()) }
+        for r in 0..k {
+            let b: u8 = if r == 0 { p0[i] } else if r == 1 { p1[i] } else if r == 2 { p2[i] } else if r == 3 { p3[i] }
+                else if r == 4 { d4[i] } else if r == 5 { d5[i] } else if r == 6 { d6[i] } else { d7[i] }
+            x = x ^ gf_mul(mix[r], b.to_u64())
+        }
         out[i] = x.to_u8()
         i += 1
     }
-    out.view_of() == flat[0..size]
+    out[0..size] == first
+}
+
+/// Rebuilds data shard 0 from the four parity shards and data shards 4 to 7, straight from the stripe, and compares.
+pub fn first_comes_back(code: base.Code, flat: [u8], par: [u8], size: u64) -> bool
+    requires code.data() >= 4 && flat.len() == code.data() * size && par.len() == 4 * size
+{
+    if code is .Copies { .. } { return true }
+    let out = Vec.zeroed_u8(size)
+    let empty: [u8] = []
+    if code.data() == 8 {
+        comes_back(code, flat[0..size], par[0..size], par[size..2 * size], par[2 * size..3 * size], par[3 * size..4 * size],
+            flat[4 * size..5 * size], flat[5 * size..6 * size], flat[6 * size..7 * size], flat[7 * size..8 * size], size, mut out)
+    } else {
+        comes_back(code, flat[0..size], par[0..size], par[size..2 * size], par[2 * size..3 * size], par[3 * size..4 * size],
+            empty, empty, empty, empty, size, mut out)
+    }
+}
+
+/// The same check when the data and parity shards are each their own buffer, writing into reusable scratch.
+pub fn first_comes_back_parts(code: base.Code, data: [Vec<u8>], par: [Vec<u8>], size: u64, mut out: [u8]) -> bool
+    requires code.data() >= 4 && data.len() == code.data() && par.len() == 4 && out.len() == size
+{
+    if code is .Copies { .. } { return true }
+    let empty: [u8] = []
+    let p0 = par[0].view_of()
+    let p1 = par[1].view_of()
+    let p2 = par[2].view_of()
+    let p3 = par[3].view_of()
+    if code.data() == 8 {
+        comes_back(code, data[0].view_of(), p0, p1, p2, p3,
+            data[4].view_of(), data[5].view_of(), data[6].view_of(), data[7].view_of(), size, mut out)
+    } else {
+        comes_back(code, data[0].view_of(), p0, p1, p2, p3, empty, empty, empty, empty, size, mut out)
+    }
 }
 
 priv fn up(n: u64, to: u64) -> u64 { (n + to - 1) / to * to }

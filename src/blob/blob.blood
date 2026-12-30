@@ -411,7 +411,7 @@ priv fn ask_again(mut a: Blob, id: u64, now: base.Now, mut out: base.Out) {
     a.asks.insert(id, k.clone())
     if k.what is .Free { tell_disk(a, k.disk, id, k.class, .Free { ids: k.ids.clone() }, mut out); return }
     if a.writes.get_view(k.job) is .Some(w) {
-        if request(w, k.shard, k.what) is .Some(r) { tell_disk(a, k.disk, id, k.class, move r, mut out) }
+        if request_again(w, k.shard, k.what) is .Some(req) { tell_disk(a, k.disk, id, k.class, move req, mut out) }
     }
     if a.reads.get_view(k.job) is .Some(r) { ask_shard(a, r.blob, k, id, mut out) }
 }
