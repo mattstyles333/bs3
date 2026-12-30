@@ -69,10 +69,16 @@ fn Vfs.send_part(v: Vfs, mut s: Stage, n: u64) needs { base.Outbound, std.sys.Cl
     if s.id.is_empty() { s.id = v.backend.start_upload(s.key)? }
     while s.pending.len() >= IN_FLIGHT { v.join_part(mut s)? }
     let whole = n == s.tail.len()
-    let rest: Vec<u8> = Vec.with_capacity(if whole { if s.streaming { part_size(s.parts.len() + 1) } else { 0 } } else { s.tail.len() - n })
+    let cap = if whole {
+        if s.streaming { part_size(s.parts.len() + 1) } else { 0 }
+    } else {
+        let left = s.tail.len() - n
+        if s.streaming { std.num.max(left, part_size(s.parts.len() + 1)) } else { left }
+    }
+    let rest: Vec<u8> = Vec.with_capacity(cap)
     if !whole { rest.push_bytes(s.tail[n..s.tail.len()]) }
     let body = std.mem.replace(mut s.tail, move rest)
-    if !whole { body = base.copy_of(body[0..n]) }
+    if !whole { body.resize_u8(n, 0) }
     // The part's bytes stay counted until its worker has sent them.
     let moved = std.num.min(s.charged, n)
     s.charged -= moved
@@ -98,14 +104,31 @@ fn Vfs.commit(v: Vfs, mut s: Stage, last: bool) -> (str, bool) needs { base.Outb
     }
     if s.id.is_empty() { s.id = v.backend.start_upload(s.key)? }
     s.streaming = false
-    // Each part is copied out of the buffer once, however many there are.
     let all: Vec<u8> = std.mem.replace(mut s.tail, [])
-    let from: u64 = 0
-    while from < all.len() {
-        let n = std.num.min(part_size(s.parts.len()), all.len() - from)
-        s.tail = if n == all.len() { std.mem.replace(mut all, []) } else { base.copy_of(all[from..from + n]) }
-        if (try v.send_part(mut s, n)) is .Err(e) { s.failed = e.errno; fail e }
-        from += n
+    if !all.is_empty() {
+        let first = part_size(s.parts.len())
+        if all.len() <= 2 * first {
+            // One or two parts: hand the first part off in place and copy only the shorter tail.
+            if all.len() > first {
+                s.tail = move all
+                if (try v.send_part(mut s, first)) is .Err(e) { s.failed = e.errno; fail e }
+                let left = s.tail.len()
+                if (try v.send_part(mut s, left)) is .Err(e) { s.failed = e.errno; fail e }
+            } else {
+                let left = all.len()
+                s.tail = move all
+                if (try v.send_part(mut s, left)) is .Err(e) { s.failed = e.errno; fail e }
+            }
+        } else {
+            // Each part is copied out of the buffer once, however many there are.
+            let from: u64 = 0
+            while from < all.len() {
+                let n = std.num.min(part_size(s.parts.len()), all.len() - from)
+                s.tail = if n == all.len() { std.mem.replace(mut all, []) } else { base.copy_of(all[from..from + n]) }
+                if (try v.send_part(mut s, n)) is .Err(e) { s.failed = e.errno; fail e }
+                from += n
+            }
+        }
     }
     v.join_parts(mut s)?
     let etag = v.backend.complete_upload(s.key, s.id, s.parts)?

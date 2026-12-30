@@ -79,7 +79,9 @@ pub fn Vfs.close(move v: Vfs) {
     let _ = std.sync.Mutex.into_inner(move done)
     let _ = std.sync.Mutex.into_inner(move async_state)
     let _ = std.sync.Mutex.into_inner(move del_state)
-    let _ = std.sync.Mutex.into_inner(move meta)
+    let meta = std.sync.Mutex.into_inner(move meta)
+    let Meta { blocks, .. } = meta
+    Blocks.close(move blocks)
     let _ = std.sync.Mutex.into_inner(move writes)
 }
 
@@ -367,22 +369,23 @@ fn Vfs.list(v: Vfs, ino: u64, key: str) -> Vec<Item> needs { base.Outbound, std.
         let c = if m.listings.get_view(ino) is .Some(l) && now < l.at_ms + ttl { Option<Vec<Item>>.Some(l.items.clone()) } else { Option<Vec<Item>>.None }
         (c, m.list_epoch, m.delete_epoch, m.delete_reset_epoch)
     }
-    if cached is .Some(items) { return items.clone() }
+    if move cached is .Some(items) { return items }
     let prefix = v.dir_prefix(key)
     let out: Vec<Item> = []
     let after = ""
     loop {
         let page = if v.backend.native { v.backend.readdir_native(prefix, after)? } else { v.backend.list_page(prefix, "/", after, 1000)? }
-        for x in page.items { if x.key != prefix { out.push(x.clone()) } }
+        let Page { items, next } = page
+        for x in move items { if x.key != prefix { out.push(x) } }
         if out.len() > LIST_MAX { fail FsErr { errno: EFBIG } }
-        if page.next.is_empty() || page.next == after { break }
-        after = page.next.clone()
+        if next.is_empty() || next == after { break }
+        after = move next
     }
     v.meta.with { mut m =>
         if v.config.async_writes && (!m.tombstones.is_empty() || !m.deleted_at.is_empty()) {
             let clean: Vec<Item> = Vec.with_capacity(out.len())
-            for x in out {
-                if !m.tombstones.contains(x.key) && (m.deleted_at.lookup(x.key) ?? 0) <= del_epoch { clean.push(x.clone()) }
+            for x in move out {
+                if !m.tombstones.contains(x.key) && (m.deleted_at.lookup(x.key) ?? 0) <= del_epoch { clean.push(x) }
             }
             out = move clean
         }
@@ -394,6 +397,16 @@ fn Vfs.list(v: Vfs, ino: u64, key: str) -> Vec<Item> needs { base.Outbound, std.
     out
 }
 
+/// True when `key` sits directly in `dir` (`dir == ""` for the root).
+fn parent_is(key: str, dir: str) -> bool {
+    let i = key.len()
+    while i > 0 {
+        i -= 1
+        if key.byte(i) == '/' { return i == dir.len() && key[..i] == dir }
+    }
+    dir.is_empty()
+}
+
 /// What a directory shows: the server's names, and new files that are still only here. A file wins over a directory.
 fn Vfs.names_in(v: Vfs, ino: u64) -> Vec<Item> needs { base.Outbound, std.sys.Clock } fails { FsErr } {
     let n = v.node(ino)?
@@ -401,32 +414,36 @@ fn Vfs.names_in(v: Vfs, ino: u64) -> Vec<Item> needs { base.Outbound, std.sys.Cl
     let listed = v.list(ino, n.key)?
     let prefix = v.dir_prefix(n.key)
     let by_name: Map<str, Item> = Map.new()
-    for x in listed {
+    for x in move listed {
         if !x.key.starts_with(prefix) { continue }
         let name = x.key[prefix.len()..].clone()
         if name.ends_with("/") { name = name[..name.len() - 1].clone() }
         if name.is_empty() || name == "." || name == ".." || name.contains("/") { continue }
         if x.dir && by_name.contains(name) { continue }
-        by_name.insert(move name, Item { ..x.clone() })
+        by_name.insert(move name, x)
     }
     v.meta.with { mut m =>
         if v.config.async_writes && !m.tombstones.is_empty() {
             let dead: Vec<str> = []
             for name in by_name.keys_view() {
-                if by_name.lookup(name) is .Some(x) && m.tombstones.contains(x.key) { dead.push(name.clone()) }
+                if by_name.get_view(name) is .Some(x) && m.tombstones.contains(x.key) { dead.push(name.clone()) }
             }
             for name in dead { let _ = by_name.remove(name) }
         }
         for id in m.nodes.keys_view() {
-            let .Some(c) = m.nodes.lookup(id) else { continue }
-            if !c.local || !m.named(id, c.key) || parent_of(c.key) != n.key { continue }
+            let .Some(c) = m.nodes.get_view(id) else { continue }
+            if !c.local || !m.named(id, c.key) || !parent_is(c.key, n.key) { continue }
             let full = v.full(c.key)
-            by_name.insert(full[prefix.len()..].clone(), Item { key: full.clone(), dir: false, size: c.size, mtime_ms: c.mtime_ms, etag: c.etag.clone() })
+            let name = full[prefix.len()..].clone()
+            by_name.insert(move name, Item { key: full, dir: false, size: c.size, mtime_ms: c.mtime_ms, etag: c.etag.clone() })
         }
     }
-    let out: Vec<Item> = []
-    for name in by_name.keys_view() {
-        if by_name.lookup(name) is .Some(x) { out.push(Item { key: name.clone(), dir: x.dir, size: x.size, mtime_ms: x.mtime_ms, etag: x.etag.clone() }) }
+    let out: Vec<Item> = Vec.with_capacity(by_name.len())
+    let entries = by_name.into_entries()
+    for entry in move entries {
+        let (name, x) = entry
+        let Item { key: _, dir, size, mtime_ms, etag } = x
+        out.push(Item { key: name, dir, size, mtime_ms, etag })
     }
     out
 }
@@ -460,22 +477,26 @@ pub fn Vfs.readdir(v: Vfs, ino: u64, fh: u64, offset: u64, plus: bool, max_entri
         let (count, snap_del_epoch, snap_reset_epoch) = if m.dirs.get_view(fh) is .Some(d) { (d.items.len(), d.del_epoch, d.reset_epoch) } else { (0u64, 0u64, 0u64) }
         let reset_changed = v.config.async_writes && m.delete_reset_epoch != snap_reset_epoch
         while at >= 2 && at - 2 < count && out.len() < max_entries {
-            let .Some(d) = m.dirs.get_view(fh) else { break }
-            let .Some(x) = d.items.get_cloned(at - 2) else { break }
-            let key = if n.key.is_empty() { x.key.clone() } else { "${n.key}/${x.key}" }
-            let full = v.full(key)
-            if v.config.async_writes && (m.tombstones.contains(full) || (m.deleted_at.lookup(full) ?? 0) > snap_del_epoch) {
-                at += 1
-                continue
+            let (name, key, dir, size, mtime_ms, etag) = if m.dirs.get_view(fh) is .Some(d) && d.items.get_view(at - 2) is .Some(x) {
+                let name = x.key.clone()
+                let key = if n.key.is_empty() { name.clone() } else { "${n.key}/$name" }
+                (name, key, x.dir, x.size, x.mtime_ms, if plus && !reset_changed { x.etag.clone() } else { "" })
+            } else { break }
+            if v.config.async_writes {
+                let full = v.full(key)
+                if m.tombstones.contains(full) || (m.deleted_at.lookup(full) ?? 0) > snap_del_epoch {
+                    at += 1
+                    continue
+                }
             }
             let child = m.names.lookup(key) ?? UNKNOWN_INO
             let attr: Option<FsAttr> = .None
             if plus && !reset_changed {
-                child = m.intern(key, x, now)
+                child = m.intern(key, Item { key: "", dir, size, mtime_ms, etag }, now)
                 m.counted(child)
-                if m.nodes.lookup(child) is .Some(c) { attr = .Some(v.attr(child, c)) }
+                if m.nodes.get_view(child) is .Some(c) { attr = .Some(v.attr(child, c)) }
             }
-            out.push(FsDirEntry { ino: child, offset: at + 1, kind: if x.dir { 4 } else { 8 }, name: x.key.clone(), attr })
+            out.push(FsDirEntry { ino: child, offset: at + 1, kind: if dir { 4 } else { 8 }, name, attr })
             at += 1
         }
         out
@@ -628,15 +649,23 @@ fn Vfs.read_remote(v: Vfs, ino: u64, fh: u64, n: Node, offset: u64, size: u64) -
         let index = at / WINDOW
         let window = BlockKey { ino, gen: n.gen, index, small: false }
         let small = BlockKey { ino, gen: n.gen, index: at / SMALL, small: true }
-        let (took, coming) = v.meta.with { mut m =>
-            let took = m.blocks.read_into(window, at - index * WINDOW, end - at, mut out)
-            let took = if took.is_some() { took } else { m.blocks.read_into(small, at % SMALL, end - at, mut out) }
-            (took, m.loading.contains(window))
+        let (block, skip, coming) = v.meta.with { mut m =>
+            if m.blocks.share(window) is .Some(b) {
+                (Option<std.sync.Shared<Vec<u8>>>.Some(b), at - index * WINDOW, false)
+            } else if m.blocks.share(small) is .Some(b) {
+                (Option<std.sync.Shared<Vec<u8>>>.Some(b), at % SMALL, false)
+            } else {
+                (Option<std.sync.Shared<Vec<u8>>>.None, 0u64, m.loading.contains(window))
+            }
         }
-        if took is .Some(got) {
-            if got == 0 { break }
-            at += got
-            continue
+        match move block {
+            .Some(data) => {
+                let got = copy_block(move data, skip, end - at, mut out)
+                if got == 0 { break }
+                at += got
+                continue
+            }
+            .None => {}
         }
         if coming { v.tick(); continue }
         let got = if in_order && windows {
@@ -657,13 +686,19 @@ fn Vfs.fetch_window(v: Vfs, key: str, window: BlockKey, size: u64, at: u64, end:
     let start = index * WINDOW
     let skip = at - start
     loop {
-        let (took, ours) = v.meta.with { mut m =>
-            let took = m.blocks.read_into(window, skip, end - at, mut out)
-            let ours = took.is_none() && !m.loading.contains(window)
-            if ours { m.loading.insert(window, window.ino) }
-            (took, ours)
+        let (block, ours) = v.meta.with { mut m =>
+            if m.blocks.share(window) is .Some(b) {
+                (Option<std.sync.Shared<Vec<u8>>>.Some(b), false)
+            } else {
+                let ours = !m.loading.contains(window)
+                if ours { m.loading.insert(window, window.ino) }
+                (Option<std.sync.Shared<Vec<u8>>>.None, ours)
+            }
         }
-        if took is .Some(k) { return k }
+        match move block {
+            .Some(data) => return copy_block(move data, skip, end - at, mut out),
+            .None => {}
+        }
         if ours { break }
         v.tick()
     }
@@ -694,6 +729,12 @@ fn Vfs.fetch_small(v: Vfs, key: str, block: BlockKey, size: u64, at: u64, end: u
     let skip = at - start
     let take = if skip >= got.len() { 0 } else { std.num.min(got.len() - skip, end - at) }
     if take > 0 { out.push_bytes(got[skip..skip + take]) }
+    if got.len() <= SMALL {
+        if !got.is_empty() {
+            v.meta.with { mut m => m.blocks.put(BlockKey { index: start / SMALL, ..block }, move got) }
+        }
+        return take
+    }
     let from: u64 = 0
     while from < got.len() {
         let data = base.copy_of(got[from..std.num.min(from + SMALL, got.len())])
