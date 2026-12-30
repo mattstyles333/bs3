@@ -638,6 +638,8 @@ const HEAD_READ: u64 = 8_192
 const RECV: u64 = 262_144
 const BODY_READ: u64 = 1_048_576
 const ADDR_TTL_MS: u64 = 30_000
+const DNS_MAX_INFLIGHT: u64 = 8
+const DNS_POLL_MS: u64 = 10
 
 /// A non-blocking HTTP/1.1 connection owned by the bounded pool.
 struct Conn { fd: i32, poll: std.sys.Poller, used_ms: u64 }
@@ -645,9 +647,18 @@ struct Conn { fd: i32, poll: std.sys.Poller, used_ms: u64 }
 @derive(Copy)
 struct CachedAddr { addr: std.sys.SocketAddr, at_ms: u64 }
 
+struct DnsReply { ok: bool, addrs: Vec<str> }
+
+struct DnsJob {
+    host: str,
+    sink: std.sync.Sink<DnsReply>,
+    counter: std.sync.Shared<std.sync.Atomic<u64>>,
+}
+
 struct Pool {
     idle: Map<str, Vec<Conn>>,
     addrs: Map<str, CachedAddr>,
+    dns_threads: Vec<std.sys.Thread<()>>,
 }
 
 /// Why an exchange failed. `early` when no byte of an answer had come.
@@ -1232,8 +1243,78 @@ priv fn take_idle_pool(pool: std.sync.Mutex<Pool>, key: str, now: u64) -> Option
     }
 }
 
-/// Resolves `host` within `deadline_ms`; IP literals skip DNS and cached addresses live for `ADDR_TTL_MS`.
-priv fn resolve_bounded(host: str, port: u16, deadline_ms: u64) -> std.sys.SocketAddr needs { bs3blk.BootClock, std.sys.Dns, PoolState } fails { Broken } {
+/// Reaps finished DNS helper threads so their handles do not accumulate.
+priv fn reap_dns_threads(pool: std.sync.Mutex<Pool>) {
+    pool.with { mut p =>
+        let old = std.mem.replace(mut p.dns_threads, Vec.new_linear<std.sys.Thread<()>>())
+        let keep: Vec<std.sys.Thread<()>> = Vec.new_linear<std.sys.Thread<()>>()
+        while old.len_linear() > 0 {
+            let .Ok(t) = try old.pop_linear() else { break }
+            if std.sys.Thread.is_finished(t) {
+                let _ = std.sys.Thread.join(move t)
+            } else {
+                keep.push_linear(move t)
+            }
+        }
+        let previous = std.mem.replace(mut p.dns_threads, move keep)
+        previous.drain_with { move t => { let _ = std.sys.Thread.join(move t) } }
+        old.drain_with { move t => { let _ = std.sys.Thread.join(move t) } }
+    }
+}
+
+priv fn dns_worker(move job: DnsJob) needs { std.sys.Dns } {
+    let DnsJob { host, sink, counter } = move job
+    let reply = match try std.sys.Dns.resolve(host) {
+        .Ok(addrs) => DnsReply { ok: true, addrs },
+        .Err(_) => DnsReply { ok: false, addrs: [] },
+    }
+    let _ = std.sync.Sink.send(sink, move reply)
+    std.sync.Sink.release(move sink)
+    std.sync.Shared.with(counter) { a => { let _ = a.fetch_sub(1u64, .AcqRel) } }
+    std.sync.Shared.release_atomic(move counter)
+}
+
+pub shareable service BoundedDns {
+    fn attempt(host: str, deadline_ms: u64, move inflight: std.sync.Shared<std.sync.Atomic<u64>>) -> (std.sys.Thread<()>, Option<DnsReply>) fails { Broken }
+}
+
+/// Stateless shareable layer: spawns one bounded DNS helper thread and polls for its answer.
+pub layer BoundedDns.Live: BoundedDns needs { bs3blk.BootClock, std.sys.Dns, std.sys.Threads } {
+    fn attempt(host: str, deadline_ms: u64, move inflight: std.sync.Shared<std.sync.Atomic<u64>>) -> (std.sys.Thread<()>, Option<DnsReply>) fails { Broken } {
+        let ch: std.sync.Channel<DnsReply> = std.sync.Channel.new<DnsReply>(1)
+        defer std.sync.Channel.release(move ch)
+        let sink = std.sync.Channel.sink(ch)
+        let job = DnsJob { host: host.clone(), sink: move sink, counter: move inflight }
+        let spawned = std.sys.Thread.spawn(job, .{ stack_bytes: .Some(262_144) }, { move j => dns_worker(move j) })
+        let thread = match spawned {
+            .Ok(t) => t,
+            .Err(e) => {
+                let DnsJob { host: _, sink, counter } = move e.arg
+                std.sync.Sink.release(move sink)
+                std.sync.Shared.with(counter) { a => { let _ = a.fetch_sub(1u64, .AcqRel) } }
+                std.sync.Shared.release_atomic(move counter)
+                fail gone("can't start a DNS lookup")
+            }
+        }
+        let reply: Option<DnsReply> = .None
+        loop {
+            let current = try { now_boot_ms()? } catch { Broken { .. } => 0 }
+            if current == 0 || current >= deadline_ms { break }
+            let rem = deadline_ms - current
+            let slice = std.num.min(rem, DNS_POLL_MS)
+            match std.sync.Channel.recv_timeout(ch, slice * 1_000_000) {
+                .Ok(r) => { reply = .Some(r.clone()); break }
+                .Err(.Timeout) => continue,
+                .Err(.Closed) => break,
+            }
+        }
+        (move thread, reply)
+    }
+}
+
+/// Resolves `host` within `deadline_ms` using at most `DNS_MAX_INFLIGHT` helper threads.
+/// IP literals skip DNS entirely; cached addresses live for `ADDR_TTL_MS`.
+priv fn resolve_bounded(host: str, port: u16, deadline_ms: u64) -> std.sys.SocketAddr needs { bs3blk.BootClock, BoundedDns, PoolState } fails { Broken } {
     let parsed = try std.sys.SocketAddr.parse_ip(host, port)
     if parsed is .Ok(a) { return a }
     let lowered = std.text.ascii_lower_str(host)
@@ -1244,29 +1325,35 @@ priv fn resolve_bounded(host: str, port: u16, deadline_ms: u64) -> std.sys.Socke
     let key = "${host}:$port"
     let now = now_boot_ms()?
     if now >= deadline_ms { fail gone("the deadline passed") }
+    PoolState.reap()
     let cached = PoolState.cached_addr(key, now)
     if cached is .Some(a) { return a }
-    let addrs = std.sys.Dns.resolve(host) catch {
-        _ => fail gone("can't resolve the server's name"),
+    if !PoolState.acquire_slot() { fail gone("too many DNS lookups are in flight") }
+    let inflight = PoolState.share_inflight()
+    let (thread, maybe_reply) = BoundedDns.attempt(host, deadline_ms, move inflight)?
+    PoolState.add_thread(move thread)
+    let .Some(r) = maybe_reply else {
+        fail gone("the server's name didn't resolve in time")
     }
     let finished = now_boot_ms()?
     if finished >= deadline_ms {
         fail gone("the server's name didn't resolve in time")
     }
-    let found = try std.sys.SocketAddr.from_dns(addrs, port)
-    let .Ok(list) = found else {
+    if !r.ok { fail gone("can't resolve the server's name") }
+    let found = try std.sys.SocketAddr.from_dns(r.addrs, port)
+    let .Ok(addrs) = found else {
         fail gone("the server's name resolved to a bad address")
     }
-    let .Some(addr) = list.get_cloned(0) else {
+    let .Some(addr) = addrs.get_cloned(0) else {
         fail gone("the server's name has no address")
     }
     PoolState.cache_addr(key, addr, finished)
     addr
 }
 
-/// Drops idle raw connections and cached addresses.
-priv fn Pool.close_idle(move p: Pool) -> () needs { std.sys.Net, std.sys.Poll } {
-    let Pool { idle, addrs } = move p
+/// Drops idle raw connections, cached addresses, and returns any DNS helper thread handles.
+priv fn Pool.close_idle(move p: Pool) -> Vec<std.sys.Thread<()>> needs { std.sys.Net, std.sys.Poll } {
+    let Pool { idle, addrs, dns_threads } = move p
     let keys = idle.keys()
     for k in keys {
         match idle.shift_remove(k) {
@@ -1275,11 +1362,14 @@ priv fn Pool.close_idle(move p: Pool) -> () needs { std.sys.Net, std.sys.Poll } 
         }
     }
     addrs.clear()
+    dns_threads
 }
 
-priv fn close_bounded(move pool: std.sync.Mutex<Pool>) needs { std.sys.Net, std.sys.Poll } {
+priv fn close_bounded(move pool: std.sync.Mutex<Pool>, move inflight: std.sync.Shared<std.sync.Atomic<u64>>) needs { std.sys.Net, std.sys.Poll } {
     let p = std.sync.Mutex.into_inner(move pool)
-    p.close_idle()
+    let helpers = p.close_idle()
+    helpers.drain_with { move t => { let _ = std.sys.Thread.join(move t) } }
+    std.sync.Shared.release_atomic(move inflight)
 }
 
 pub shareable service PoolState {
@@ -1288,11 +1378,16 @@ pub shareable service PoolState {
     fn cached_addr(key: str, now: u64) -> Option<std.sys.SocketAddr>
     fn cache_addr(key: str, addr: std.sys.SocketAddr, at_ms: u64)
     fn clear_addrs()
+    fn add_thread(move t: std.sys.Thread<()>)
+    fn reap()
+    fn acquire_slot() -> bool
+    fn share_inflight() -> std.sync.Shared<std.sync.Atomic<u64>>
 }
 
 pub layer PoolState.Live: PoolState needs { std.sys.Net, std.sys.Poll } {
-    let pool: std.sync.Mutex<Pool> = std.sync.Mutex.new(Pool { idle: Map.new(), addrs: Map.new() })
-    defer close_bounded(move pool)
+    let pool: std.sync.Mutex<Pool> = std.sync.Mutex.new(Pool { idle: Map.new(), addrs: Map.new(), dns_threads: Vec.new_linear<std.sys.Thread<()>>() })
+    let inflight: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(0)
+    defer close_bounded(move pool, move inflight)
 
     fn take_idle(key: str, now: u64) -> Option<Conn> { take_idle_pool(pool, key, now) }
     fn return_idle(key: str, move conn: Conn) -> Option<Conn> { return_idle(pool, key, move conn) }
@@ -1315,6 +1410,19 @@ pub layer PoolState.Live: PoolState needs { std.sys.Net, std.sys.Poll } {
     fn clear_addrs() {
         pool.with { mut p => p.addrs.clear() }
     }
+    fn add_thread(move t: std.sys.Thread<()>) {
+        pool.with { mut p => p.dns_threads.push_linear(move t) }
+    }
+    fn reap() { reap_dns_threads(pool) }
+    fn acquire_slot() -> bool {
+        let prev = std.sync.Shared.with(inflight) { a => a.fetch_add(1u64, .AcqRel) }
+        if prev >= DNS_MAX_INFLIGHT {
+            std.sync.Shared.with(inflight) { a => { let _ = a.fetch_sub(1u64, .AcqRel) } }
+            return false
+        }
+        true
+    }
+    fn share_inflight() -> std.sync.Shared<std.sync.Atomic<u64>> { std.sync.Shared.share(inflight) }
 }
 
 priv fn budget_left(deadline_ms: u64) -> bool needs { bs3blk.BootClock } {
@@ -1324,7 +1432,7 @@ priv fn budget_left(deadline_ms: u64) -> bool needs { bs3blk.BootClock } {
     now > 0 && now < deadline_ms
 }
 
-priv fn pooled(c: base.HttpCall, deadline_ms: u64) -> base.HttpReply needs { bs3blk.BootClock, std.sys.Dns, std.sys.Net, std.sys.Poll, PoolState } fails { base.Unreachable } {
+priv fn pooled(c: base.HttpCall, deadline_ms: u64) -> base.HttpReply needs { bs3blk.BootClock, BoundedDns, std.sys.Net, std.sys.Poll, PoolState } fails { base.Unreachable } {
     try {
         let t = target(c.url)?
         let request = request_head(c, t.path)?
@@ -1399,7 +1507,7 @@ priv layer PinnedLookup(ip: str): http.HostLookup {
     }
 }
 
-priv fn call_https(c: base.HttpCall, deadline_ms: u64) -> base.HttpReply needs { bs3blk.BootClock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, tls.Tls, PoolState } fails { base.Unreachable } {
+priv fn call_https(c: base.HttpCall, deadline_ms: u64) -> base.HttpReply needs { bs3blk.BootClock, BoundedDns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, tls.Tls, PoolState } fails { base.Unreachable } {
     let t = try { target(c.url)? } catch {
         Broken { why, .. } => fail base.Unreachable { why },
     }
@@ -1478,7 +1586,7 @@ priv fn call_https(c: base.HttpCall, deadline_ms: u64) -> base.HttpReply needs {
 /// What `bs3blk` talks through: a bounded-deadline keep-alive pool for `http://`,
 /// and `http.Client.Reactor` (no idle pooling) with the same total `CLOCK_BOOTTIME` budget for `https://`.
 /// Exiting the provider scope closes every idle connection and joins DNS helper threads.
-priv layer OutboundClient: base.Outbound needs { bs3blk.BootClock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, tls.Tls, PoolState } {
+priv layer OutboundClient: base.Outbound needs { bs3blk.BootClock, BoundedDns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, tls.Tls, PoolState } {
     fn call(c: base.HttpCall) -> base.HttpReply fails { base.Unreachable } {
         if c.timeout_ms == 0 { fail base.Unreachable { why: "timeout_ms must be positive" } }
         let now = try { boottime_ms()? } catch {
@@ -1502,4 +1610,4 @@ priv layer OutboundClient: base.Outbound needs { bs3blk.BootClock, std.sys.Dns, 
 
 
 /// Bundle: connection pool state, bounded DNS helper service, and the HTTP client layer.
-pub layer Outbound.Bounded = { PoolState.Live, OutboundClient }
+pub layer Outbound.Bounded = { PoolState.Live, BoundedDns.Live, OutboundClient }
