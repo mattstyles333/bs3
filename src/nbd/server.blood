@@ -55,10 +55,14 @@ priv fn set_stopping(stop: std.sync.Shared<std.sync.Atomic<bool>>, value: bool) 
     std.sync.Shared.with(stop) { s => s.store(value, .Release) }
 }
 
-priv fn recv_exact_len(sock: NbdSock, mut buf: std.bytes.Bytes, want: u64, stop: std.sync.Shared<std.sync.Atomic<bool>>) -> bool needs { NbdSys } {
+priv fn is_dead(dead: std.sync.Shared<std.sync.Atomic<bool>>) -> bool {
+    std.sync.Shared.with(dead) { d => d.load(.Acquire) }
+}
+
+priv fn recv_exact_len(sock: NbdSock, mut buf: std.bytes.Bytes, want: u64, stop: std.sync.Shared<std.sync.Atomic<bool>>, dead: std.sync.Shared<std.sync.Atomic<bool>>) -> bool needs { NbdSys } {
     let off: u64 = 0
     while off < want {
-        if stopping(stop) { return false }
+        if stopping(stop) || is_dead(dead) || std.tasks.scope_cancelled() { return false }
         let dst = buf.slice_mut(off, want)
         match try sock.recv_some(mut dst) {
             .Ok(got) => {
@@ -74,8 +78,8 @@ priv fn recv_exact_len(sock: NbdSock, mut buf: std.bytes.Bytes, want: u64, stop:
     true
 }
 
-priv fn recv_exact(sock: NbdSock, mut buf: std.bytes.Bytes, stop: std.sync.Shared<std.sync.Atomic<bool>>) -> bool needs { NbdSys } {
-    recv_exact_len(sock, mut buf, buf.len(), stop)
+priv fn recv_exact(sock: NbdSock, mut buf: std.bytes.Bytes, stop: std.sync.Shared<std.sync.Atomic<bool>>, dead: std.sync.Shared<std.sync.Atomic<bool>>) -> bool needs { NbdSys } {
+    recv_exact_len(sock, mut buf, buf.len(), stop, dead)
 }
 
 priv fn send_bytes(sock: NbdSock, data: [u8]) -> bool needs { NbdSys } {
@@ -98,12 +102,14 @@ priv fn send_rep_err(sock: NbdSock, opt: u32, code: u32, msg: str) -> bool needs
 }
 
 priv fn negotiate(sock: NbdSock, export_name: str, stop: std.sync.Shared<std.sync.Atomic<bool>>) -> bool needs { BlockBackend, NbdSys } {
+    let dead = std.sync.Shared.new_atomic<bool>(false)
+    defer std.sync.Shared.release_atomic(move dead)
     let greeting: Vec<u8> = []
     encode_server_greeting(mut greeting)
     if !send_bytes(sock, greeting.view_of()) { return false }
 
     let flags_buf = std.bytes.Bytes.zeroed(CLIENT_FLAGS_LEN)
-    if !recv_exact(sock, mut flags_buf, stop) { return false }
+    if !recv_exact(sock, mut flags_buf, stop, dead) { return false }
     let client_flags = match try decode_client_flags(flags_buf.view_of()) {
         .Ok(v) => v,
         .Err(_) => return false,
@@ -118,13 +124,13 @@ priv fn negotiate(sock: NbdSock, export_name: str, stop: std.sync.Shared<std.syn
         }
         count += 1
         let hdr = std.bytes.Bytes.zeroed(OPT_HEADER_LEN)
-        if !recv_exact(sock, mut hdr, stop) { return false }
+        if !recv_exact(sock, mut hdr, stop, dead) { return false }
         let (opt, len): (u32, u32) = match try decode_option_header(hdr.view_of()) {
             .Ok(v) => v,
             .Err(_) => return false,
         }
         let body = std.bytes.Bytes.zeroed(len.to_u64())
-        if !recv_exact(sock, mut body, stop) { return false }
+        if !recv_exact(sock, mut body, stop, dead) { return false }
 
         if opt == OPT_ABORT {
             let out: Vec<u8> = []
@@ -188,13 +194,13 @@ priv fn negotiate(sock: NbdSock, export_name: str, stop: std.sync.Shared<std.syn
 }
 
 /// Serves one fixed-newstyle NBD connection: greeting, option negotiation, then transmission.
-pub fn serve_socket(move sock: NbdSock, export_name: str, stop: std.sync.Shared<std.sync.Atomic<bool>>) needs { BlockBackend, NbdSys } {
+pub fn serve_socket(move sock: NbdSock, export_name: str, stop: std.sync.Shared<std.sync.Atomic<bool>>) needs { BlockBackend, NbdSys, std.tasks.Tasks } {
     let size_atomic = std.sync.Shared.new_atomic<u64>(BlockBackend.size_bytes())
     serve_socket_with_size(move sock, export_name, stop, size_atomic)
     std.sync.Shared.release_atomic(move size_atomic)
 }
 
-priv fn serve_socket_with_size(move sock: NbdSock, export_name: str, stop: std.sync.Shared<std.sync.Atomic<bool>>, size_atomic: std.sync.Shared<std.sync.Atomic<u64>>) needs { BlockBackend, NbdSys } {
+priv fn serve_socket_with_size(move sock: NbdSock, export_name: str, stop: std.sync.Shared<std.sync.Atomic<bool>>, size_atomic: std.sync.Shared<std.sync.Atomic<u64>>) needs { BlockBackend, NbdSys, std.tasks.Tasks } {
     let _ = sock.set_timeout_ms(IO_TIMEOUT_MS)
     if stopping(stop) {
         NbdSock.close(move sock)
@@ -208,109 +214,378 @@ priv fn serve_socket_with_size(move sock: NbdSock, export_name: str, stop: std.s
 }
 
 /// Serves raw NBD transmission requests until disconnect, EOF, stop, or fatal framing error.
-/// Recoverable request errors drain any write payload first and reply on the same connection.
-pub fn serve_transmission(move sock: NbdSock, stop: std.sync.Shared<std.sync.Atomic<bool>>) needs { BlockBackend, NbdSys } {
+/// Requests are pipelined per connection up to `MAX_CONN_INFLIGHT` in flight, while replies
+/// stay serialized on the wire and matched by request handle.
+pub fn serve_transmission(move sock: NbdSock, stop: std.sync.Shared<std.sync.Atomic<bool>>) needs { BlockBackend, NbdSys, std.tasks.Tasks } {
     let size_atomic = std.sync.Shared.new_atomic<u64>(BlockBackend.size_bytes())
     serve_transmission_with_size(move sock, stop, size_atomic)
     std.sync.Shared.release_atomic(move size_atomic)
 }
 
-priv fn serve_transmission_with_size(move sock: NbdSock, stop: std.sync.Shared<std.sync.Atomic<bool>>, size_atomic: std.sync.Shared<std.sync.Atomic<u64>>) needs { BlockBackend, NbdSys } {
-    let _ = sock.set_timeout_ms(IO_TIMEOUT_MS)
-    let hdr = std.bytes.Bytes.zeroed(REQUEST_HEADER_LEN)
-    let payload_buf = std.bytes.Bytes.new()
-    let read_only = BlockBackend.is_read_only()
-    while !stopping(stop) {
-        if !recv_exact(sock, mut hdr, stop) { break }
-        let req = match try decode_request_header(hdr.view_of()) {
-            .Ok(r) => r,
-            .Err(_) => break,
-        }
-        let payload_len = if req.cmd == CMD_WRITE { req.length.to_u64() } else { 0 }
-        if req.cmd == CMD_WRITE {
-            if payload_len > payload_buf.len() {
-                payload_buf.resize(payload_len, 0)
-            }
-            if payload_len > 0 && !recv_exact_len(sock, mut payload_buf, payload_len, stop) { break }
-        }
-        if req.cmd == CMD_DISC { break }
+priv const MAX_CONN_INFLIGHT: u64 = 32
+priv const MAX_CONN_INFLIGHT_BYTES: u64 = 32 * 1024 * 1024
+priv const FAST_PATH_NS: u64 = 800_000
 
-        let err: u32 = 0
-        let read_data: Vec<u8> = []
-        let is_read = req.cmd == CMD_READ
+/// One parsed request handed to a finite forked task through the connection work channel.
+/// `payload` is owned by the task for writes so multiple writes can execute concurrently.
+priv struct ConnWork {
+    req: NbdRequest,
+    payload: std.bytes.Bytes,
+    err: u32,
+    payload_bytes: u64,
+}
 
-        if !is_known_command(req.cmd) || !validate_request_flags(req.cmd, req.flags) {
-            err = NBD_EINVAL
-        }
-        if err == 0 && read_only && (req.cmd == CMD_WRITE || req.cmd == CMD_TRIM || req.cmd == CMD_WRITE_ZEROES || req.cmd == CMD_FLUSH) {
-            err = errno_to_nbd(EROFS)
-        }
-        if err == 0 {
-            let off = req.offset
-            let len = req.length.to_u64()
-            if req.cmd == CMD_READ && req.length > MAX_IO_BYTES {
-                err = NBD_EINVAL
-            } else if req.cmd == CMD_FLUSH && (off != 0 || req.length != 0) {
-                err = NBD_EINVAL
-            } else if req.cmd == CMD_TRIM && req.length == 0 {
-                err = NBD_EINVAL
-            } else {
-                let size = std.sync.Shared.with(size_atomic) { a => a.load(.Acquire) }
-                let aligned = (off % SECTOR_BYTES == 0) && (len % SECTOR_BYTES == 0)
-                let overflow = off > std.u64.MAX - len
-                let in_bounds = false
-                if !overflow && off <= size {
-                    in_bounds = len <= size - off
-                }
-                if !aligned || !in_bounds { err = NBD_EINVAL }
-            }
-        }
-        if err == 0 {
-            let fua = (req.flags & CMD_FLAG_FUA) != 0
-            let no_hole = (req.flags & CMD_FLAG_NO_HOLE) != 0
-            if req.cmd == CMD_READ {
-                match try BlockBackend.read(req.offset, req.length.to_u64()) {
-                    .Ok(data) => {
-                        if data.len() != req.length.to_u64() {
-                            err = NBD_EIO
-                        } else {
-                            read_data = move data
-                        }
-                    },
-                    .Err(e) => { err = errno_to_nbd(e.errno) },
-                }
-            } else if req.cmd == CMD_WRITE {
-                match try BlockBackend.write(req.offset, payload_buf.view_range(0, payload_len), fua) {
-                    .Ok(_) => {},
-                    .Err(e) => { err = errno_to_nbd(e.errno) },
-                }
-            } else if req.cmd == CMD_TRIM {
-                match try BlockBackend.trim(req.offset, req.length.to_u64(), fua) {
-                    .Ok(_) => {},
-                    .Err(e) => { err = errno_to_nbd(e.errno) },
-                }
-            } else if req.cmd == CMD_WRITE_ZEROES {
-                match try BlockBackend.write_zeroes(req.offset, req.length.to_u64(), fua, no_hole) {
-                    .Ok(_) => {},
-                    .Err(e) => { err = errno_to_nbd(e.errno) },
-                }
-            } else if req.cmd == CMD_FLUSH {
-                // FLUSH already flushes and waits for durability; FUA adds no extra work.
-                match try BlockBackend.flush() {
-                    .Ok(_) => {},
-                    .Err(e) => { err = errno_to_nbd(e.errno) },
-                }
-            } else {
-                err = NBD_EINVAL
-            }
-        }
+/// Shared writer state: the socket fd and whether any reply send failed.
+@derive(Copy)
+priv struct ConnOut {
+    fd: i32,
+    dead: bool,
+}
 
-        if is_read && err == 0 {
-            if !sock.send_reply(err, req.handle, read_data.view_of()) { break }
+/// One in-flight pipelined request: its finite task handle so the reader can bound request count.
+priv linear struct InflightReq {
+    task: std.tasks.Task<(), std.tasks.NoError>,
+}
+
+priv fn conn_inflight_load(inflight_bytes: std.sync.Shared<std.sync.Atomic<u64>>) -> u64 {
+    std.sync.Shared.with(inflight_bytes) { a => a.load(.Acquire) }
+}
+
+priv fn conn_req_done(r: InflightReq) -> bool {
+    std.tasks.Task.is_finished(r.task)
+}
+
+priv fn conn_join_req(move r: InflightReq) needs { std.tasks.Tasks } {
+    let InflightReq { task } = move r
+    let _ = std.tasks.Task.join_ok(move task)
+}
+
+/// Joins and removes every already-finished task, returning the kept tasks.
+priv fn conn_sweep_done(move active: Vec<InflightReq>) -> Vec<InflightReq> needs { std.tasks.Tasks } {
+    let kept: Vec<InflightReq> = Vec.new_linear<InflightReq>()
+    for r in move active {
+        if conn_req_done(r) {
+            conn_join_req(move r)
         } else {
-            if !sock.send_reply(err, req.handle, []) { break }
+            kept.push_linear(move r)
         }
     }
+    move kept
+}
+
+/// Joins the oldest task in `active` to make room for another request.
+priv fn conn_join_oldest(move active: Vec<InflightReq>) -> Vec<InflightReq> needs { std.tasks.Tasks } {
+    let oldest: Option<InflightReq> = active.try_remove(0)
+    match move oldest {
+        .Some(r) => { conn_join_req(move r) },
+        .None => (),
+    }
+    move active
+}
+
+/// Reaps finished tasks, then joins the oldest active tasks until `need_bytes` fit in the
+/// budget shared with the workers that release payload bytes after processing.
+priv fn conn_wait_budget(
+    move active: Vec<InflightReq>,
+    need_bytes: u64,
+    inflight_bytes: std.sync.Shared<std.sync.Atomic<u64>>,
+) -> Vec<InflightReq> needs { std.tasks.Tasks } {
+    while active.len_linear() >= MAX_CONN_INFLIGHT || (need_bytes > 0 && conn_inflight_load(inflight_bytes) + need_bytes > MAX_CONN_INFLIGHT_BYTES) {
+        active = conn_sweep_done(move active)
+        if active.len_linear() < MAX_CONN_INFLIGHT && (need_bytes == 0 || conn_inflight_load(inflight_bytes) + need_bytes <= MAX_CONN_INFLIGHT_BYTES) {
+            break
+        }
+        if active.len_linear() == 0 { break }
+        active = conn_join_oldest(move active)
+    }
+    move active
+}
+
+/// Joins every in-flight request (FLUSH barrier and connection teardown).
+priv fn conn_join_all(move active: Vec<InflightReq>) needs { std.tasks.Tasks } {
+    for r in move active {
+        let _ = conn_join_req(move r)
+    }
+}
+
+/// Runs one validated request against the backend. Shared by the inline fast path and workers.
+priv fn conn_exec(req: NbdRequest, payload: [u8]) -> (u32, Vec<u8>) needs { BlockBackend } {
+    let fua = (req.flags & CMD_FLAG_FUA) != 0
+    let no_hole = (req.flags & CMD_FLAG_NO_HOLE) != 0
+    let code: u32 = 0
+    let read_data: Vec<u8> = []
+    if req.cmd == CMD_READ {
+        match try BlockBackend.read(req.offset, req.length.to_u64()) {
+            .Ok(data) => {
+                if data.len() != req.length.to_u64() {
+                    code = NBD_EIO
+                } else {
+                    read_data = move data
+                }
+            },
+            .Err(e) => { code = errno_to_nbd(e.errno) },
+        }
+    } else if req.cmd == CMD_WRITE {
+        match try BlockBackend.write(req.offset, payload, fua) {
+            .Ok(_) => {},
+            .Err(e) => { code = errno_to_nbd(e.errno) },
+        }
+    } else if req.cmd == CMD_TRIM {
+        match try BlockBackend.trim(req.offset, req.length.to_u64(), fua) {
+            .Ok(_) => {},
+            .Err(e) => { code = errno_to_nbd(e.errno) },
+        }
+    } else if req.cmd == CMD_WRITE_ZEROES {
+        match try BlockBackend.write_zeroes(req.offset, req.length.to_u64(), fua, no_hole) {
+            .Ok(_) => {},
+            .Err(e) => { code = errno_to_nbd(e.errno) },
+        }
+    } else if req.cmd == CMD_FLUSH {
+        // FLUSH already flushes and waits for durability; FUA adds no extra work.
+        match try BlockBackend.flush() {
+            .Ok(_) => {},
+            .Err(e) => { code = errno_to_nbd(e.errno) },
+        }
+    } else {
+        code = NBD_EINVAL
+    }
+    (code, move read_data)
+}
+
+/// Sends one serialized simple reply under the connection writer lock.
+priv fn conn_send_reply(
+    write_mu: std.sync.Shared<std.sync.Mutex<ConnOut>>,
+    dead: std.sync.Shared<std.sync.Atomic<bool>>,
+    code: u32,
+    handle: u64,
+    data: [u8],
+) -> bool needs { NbdSys } {
+    let ok = std.sync.Shared.with_mutex(write_mu) { mut out =>
+        if out.dead {
+            false
+        } else {
+            let rc = NbdSys.sock_send_reply(out.fd, code, handle, data, data.len())
+            if rc != 0 {
+                out.dead = true
+                false
+            } else {
+                true
+            }
+        }
+    }
+    if !ok {
+        std.sync.Shared.with(dead) { d => d.store(true, .Release) }
+    }
+    ok
+}
+
+priv fn validate_conn_request(req: NbdRequest, read_only: bool, size_atomic: std.sync.Shared<std.sync.Atomic<u64>>) -> u32 {
+    let err: u32 = 0
+    if !is_known_command(req.cmd) || !validate_request_flags(req.cmd, req.flags) {
+        err = NBD_EINVAL
+    }
+    if err == 0 && read_only && (req.cmd == CMD_WRITE || req.cmd == CMD_TRIM || req.cmd == CMD_WRITE_ZEROES || req.cmd == CMD_FLUSH) {
+        err = errno_to_nbd(EROFS)
+    }
+    if err == 0 {
+        let off = req.offset
+        let len = req.length.to_u64()
+        if req.cmd == CMD_READ && req.length > MAX_IO_BYTES {
+            err = NBD_EINVAL
+        } else if req.cmd == CMD_FLUSH && (off != 0 || req.length != 0) {
+            err = NBD_EINVAL
+        } else if req.cmd == CMD_TRIM && req.length == 0 {
+            err = NBD_EINVAL
+        } else {
+            let size = std.sync.Shared.with(size_atomic) { a => a.load(.Acquire) }
+            let aligned = (off % SECTOR_BYTES == 0) && (len % SECTOR_BYTES == 0)
+            let overflow = off > std.u64.MAX - len
+            let in_bounds = false
+            if !overflow && off <= size {
+                in_bounds = len <= size - off
+            }
+            if !aligned || !in_bounds { err = NBD_EINVAL }
+        }
+    }
+    err
+}
+
+/// Runs one work item and releases its payload before returning.
+priv fn conn_work_once(
+    move work: ConnWork,
+    write_mu: std.sync.Shared<std.sync.Mutex<ConnOut>>,
+    dead: std.sync.Shared<std.sync.Atomic<bool>>,
+) needs { BlockBackend, NbdSys } {
+    if is_dead(dead) { return }
+    let req = work.req
+    let code: u32 = work.err
+    let read_data: Vec<u8> = []
+    if code == 0 {
+        let (ec, data) = conn_exec(req, work.payload.view_range(0, work.payload.len()))
+        code = ec
+        read_data = move data
+    }
+    let is_read = req.cmd == CMD_READ
+    let send_data: [u8] = if is_read && code == 0 { read_data.view_of() } else { [] }
+    let _ = conn_send_reply(write_mu, dead, code, req.handle, send_data)
+}
+
+/// Runs one work item, then releases its reservation after the payload has been dropped.
+priv fn conn_run_work(
+    move work: ConnWork,
+    write_mu: std.sync.Shared<std.sync.Mutex<ConnOut>>,
+    dead: std.sync.Shared<std.sync.Atomic<bool>>,
+    inflight_bytes: std.sync.Shared<std.sync.Atomic<u64>>,
+) needs { BlockBackend, NbdSys } {
+    let payload_bytes = work.payload_bytes
+    conn_work_once(move work, write_mu, dead)
+    std.sync.Shared.with(inflight_bytes) { a => { let _ = a.fetch_sub(payload_bytes, .AcqRel) } }
+}
+
+/// One finite forked request task: takes the work paired with this fork from the connection
+/// queue, runs it, sends its reply, and exits so the carrier thread returns to the pool.
+priv fn conn_run_forked(
+    work_ch: std.sync.Channel<ConnWork>,
+    write_mu: std.sync.Shared<std.sync.Mutex<ConnOut>>,
+    dead: std.sync.Shared<std.sync.Atomic<bool>>,
+    inflight_bytes: std.sync.Shared<std.sync.Atomic<u64>>,
+) needs { BlockBackend, NbdSys } {
+    match try std.sync.Channel.recv(work_ch) {
+        .Ok(work) => conn_run_work(move work, write_mu, dead, inflight_bytes),
+        .Err(_) => (),
+    }
+}
+
+priv fn conn_reader(
+    sock: NbdSock,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+    size_atomic: std.sync.Shared<std.sync.Atomic<u64>>,
+    read_only: bool,
+    work_ch: std.sync.Channel<ConnWork>,
+    write_mu: std.sync.Shared<std.sync.Mutex<ConnOut>>,
+    dead: std.sync.Shared<std.sync.Atomic<bool>>,
+    inflight_bytes: std.sync.Shared<std.sync.Atomic<u64>>,
+) needs { BlockBackend, NbdSys, std.tasks.Tasks } {
+    let hdr = std.bytes.Bytes.zeroed(REQUEST_HEADER_LEN)
+    let fast_payload = std.bytes.Bytes.new()
+    let fast_mode = true
+    let slow_streak: u64 = 0
+    scope {
+        let active: Vec<InflightReq> = Vec.new_linear<InflightReq>()
+        while !stopping(stop) && !std.tasks.scope_cancelled() {
+            if is_dead(dead) { break }
+            if !recv_exact(sock, mut hdr, stop, dead) { break }
+            let req = match try decode_request_header(hdr.view_of()) {
+                .Ok(r) => r,
+                .Err(_) => break,
+            }
+            if req.cmd == CMD_DISC { break }
+
+            let is_write = req.cmd == CMD_WRITE
+            let payload_len = if is_write { req.length.to_u64() } else { 0 }
+
+            // Low-latency fast path: while no requests are in flight and the backend stays fast,
+            // execute inline on the reader thread with no fork hop.
+            if fast_mode {
+                if is_write && payload_len > 0 {
+                    if payload_len > fast_payload.len() {
+                        fast_payload.resize(payload_len, 0)
+                    }
+                    if !recv_exact_len(sock, mut fast_payload, payload_len, stop, dead) { break }
+                }
+                let err = validate_conn_request(req, read_only, size_atomic)
+                let code: u32 = err
+                let read_data: Vec<u8> = []
+                if err == 0 {
+                    let t0 = std.perf.now_ns()
+                    let (ec, data) = conn_exec(req, fast_payload.view_range(0, payload_len))
+                    code = ec
+                    read_data = move data
+                    let dt = std.perf.now_ns() - t0
+                    if dt > FAST_PATH_NS {
+                        slow_streak += 1
+                        if slow_streak >= 4 {
+                            fast_mode = false
+                            // Release the reusable inline write buffer once pipelining takes over.
+                            fast_payload = std.bytes.Bytes.new()
+                        }
+                    } else {
+                        slow_streak = 0
+                    }
+                }
+                let is_read = req.cmd == CMD_READ
+                let send_data: [u8] = if is_read && code == 0 { read_data.view_of() } else { [] }
+                let rc = NbdSys.sock_send_reply(sock.raw_fd(), code, req.handle, send_data, send_data.len())
+                if rc != 0 {
+                    std.sync.Shared.with(dead) { d => d.store(true, .Release) }
+                    break
+                }
+                continue
+            }
+
+            // Backpressure: reserve a request slot and byte budget before buffering a write.
+            active = conn_wait_budget(move active, payload_len, inflight_bytes)
+
+            let payload = std.bytes.Bytes.new()
+            if is_write && payload_len > 0 {
+                payload = std.bytes.Bytes.zeroed(payload_len)
+                if !recv_exact_len(sock, mut payload, payload_len, stop, dead) { break }
+            }
+
+            let err = validate_conn_request(req, read_only, size_atomic)
+            if err != 0 && is_write && payload_len > 0 {
+                payload = std.bytes.Bytes.new()
+            }
+            if err == 0 && req.cmd == CMD_FLUSH {
+                // FLUSH is a strict barrier: join every earlier request, then flush inline.
+                conn_join_all(move active)
+                active = Vec.new_linear<InflightReq>()
+                let (code, _) = conn_exec(req, [])
+                if !conn_send_reply(write_mu, dead, code, req.handle, []) { break }
+                continue
+            }
+            let payload_bytes: u64 = payload.len()
+            active = conn_wait_budget(move active, payload_bytes, inflight_bytes)
+            std.sync.Shared.with(inflight_bytes) { a => { let _ = a.fetch_add(payload_bytes, .AcqRel) } }
+            let work = ConnWork {
+                req,
+                payload: move payload,
+                err,
+                payload_bytes,
+            }
+            match std.sync.Channel.try_send(work_ch, move work) {
+                .Ok(_) => {},
+                .Err(.Full { item }) => {
+                    let _ = item
+                    std.sync.Shared.with(inflight_bytes) { a => { let _ = a.fetch_sub(payload_bytes, .AcqRel) } }
+                    break
+                },
+                .Err(.Closed { item }) => {
+                    let _ = item
+                    std.sync.Shared.with(inflight_bytes) { a => { let _ = a.fetch_sub(payload_bytes, .AcqRel) } }
+                    break
+                },
+            }
+            let task = fork { conn_run_forked(work_ch, write_mu, dead, inflight_bytes) }
+            active.push_linear(InflightReq { task })
+            if is_dead(dead) { break }
+        }
+        conn_join_all(move active)
+    }
+}
+
+priv fn serve_transmission_with_size(move sock: NbdSock, stop: std.sync.Shared<std.sync.Atomic<bool>>, size_atomic: std.sync.Shared<std.sync.Atomic<u64>>) needs { BlockBackend, NbdSys, std.tasks.Tasks } {
+    let _ = sock.set_timeout_ms(IO_TIMEOUT_MS)
+    let read_only = BlockBackend.is_read_only()
+    let work_ch = std.sync.Channel.new<ConnWork>(MAX_CONN_INFLIGHT)
+    let dead = std.sync.Shared.new_atomic<bool>(false)
+    let write_mu = std.sync.Shared.new_mutex<ConnOut>(ConnOut { fd: sock.raw_fd(), dead: false })
+    let inflight_bytes = std.sync.Shared.new_atomic<u64>(0)
+    conn_reader(sock, stop, size_atomic, read_only, work_ch, write_mu, dead, inflight_bytes)
+    std.sync.Channel.release(move work_ch)
+    std.sync.Shared.release_atomic(move dead)
+    std.sync.Shared.release_mutex(move write_mu)
+    std.sync.Shared.release_atomic(move inflight_bytes)
     NbdSock.close(move sock)
 }
 
