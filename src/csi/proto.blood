@@ -148,11 +148,7 @@ pub fn PbWriter.write_str(mut w: PbWriter, field: u64, s: str) {
     w.buf.push_str(s)
 }
 
-pub fn PbWriter.write_msg(mut w: PbWriter, field: u64, payload: [u8]) {
-    w.write_tag(field, WIRE_LEN)
-    w.write_varint(payload.len())
-    w.buf.push_bytes(payload)
-}
+pub fn PbWriter.write_msg(mut w: PbWriter, field: u64, payload: [u8]) { w.write_bytes(field, payload) }
 
 pub fn PbWriter.write_map_entry(mut w: PbWriter, field: u64, k: str, v: str) {
     let entry = PbWriter.with_capacity(k.len() + v.len() + 8)

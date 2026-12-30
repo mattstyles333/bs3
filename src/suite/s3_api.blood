@@ -92,10 +92,6 @@ pub fn Api.request(a: Api, method: str, target: str, headers: Vec<(str, str)> = 
     send(method, a.url, target, h, body)
 }
 
-pub fn Api.signed_post(a: Api, method: str, target: str, headers: Vec<(str, str)> = [], body: Vec<u8> = []) -> Answer needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
-    a.request(method, target, headers, body)
-}
-
 // ---- S3 buckets ----
 
 pub fn Api.create_bucket(a: Api, bucket: str, lock: bool = false) -> Answer needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
@@ -307,14 +303,6 @@ pub fn create_access_key(url: str, root: Key, user: str) -> Answer needs { std.s
 
 pub fn update_access_key(url: str, root: Key, user: str, access_id: str, status: str) -> Answer needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
     api_of(url, root).iam("UpdateAccessKey", [("UserName", user.clone()), ("AccessKeyId", access_id.clone()), ("Status", status.clone())])
-}
-
-pub fn list_users(url: str, root: Key) -> Answer needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
-    api_of(url, root).iam("ListUsers", [])
-}
-
-pub fn assume_role(url: str, root: Key, role_arn: str, session_name: str, policy: str) -> Answer needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
-    api_of(url, root).iam("AssumeRole", [("RoleArn", role_arn.clone()), ("RoleSessionName", session_name.clone()), ("Policy", policy.clone())])
 }
 
 pub fn user_id(a: Answer) -> str { xml_between(Answer.text(a), "<UserId>", "</UserId>") }

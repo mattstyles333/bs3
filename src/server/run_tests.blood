@@ -124,8 +124,9 @@ test "a gateway that is done goes on until the others are, because Raft stores i
         let good = std.sync.Atomic.new<u64>(0)
         std.tasks.parallel_for(2) { i =>
             if i == 0 {
-                try { if first_gate(post, polls)? { let _ = good.fetch_add(1, .AcqRel) } } catch { _ => {} }
+                if first_gate(post, polls) ?? false { let _ = good.fetch_add(1, .AcqRel) }
             } else {
+                // bandage-ignore-next-line sleep-in-test -- lets the first task block in first_gate
                 std.sys.Clock.sleep(std.time.millis(100))
                 if post.gates_open() == 1 { let _ = good.fetch_add(1, .AcqRel) }
                 post.gate_closed()

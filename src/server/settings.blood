@@ -105,7 +105,7 @@ pub fn parse(args: [str], cores: u64) -> Settings fails { BadSetting } {
             s.internal = move v
         } else if name == "--join" { s.join = move v } else if name == "--bootstrap" { s.bootstrap = read_list(v)? } else if name == "--name" { s.name = move v } else if name == "--zone" { s.zone = move v } else if name == "--proxy" {
             let cut = v.find("/") ?? v.len()
-            let ok = try { let _ = std.sys.IpAddr.parse(v[0..cut])?; cut == v.len() || std.num.parse_u64(v[cut + 1..v.len()])? <= 128 } catch { _ => false }
+            let ok = try { let _ = std.sys.IpAddr.parse(v[0..cut])?; cut == v.len() || std.num.parse_u64(v[cut + 1..v.len()])? <= 128 } catch { std.Malformed { .. } => false, std.Overflow { .. } => false }
             if !ok { fail BadSetting { why: "--proxy needs an IP address or a network, such as 127.0.0.1 or 10.0.0.0/8" } }
             s.proxies.push(move v)
         } else if name == "--domain" { s.domain = std.text.ascii_lower_str(v) } else if name == "--keys" {

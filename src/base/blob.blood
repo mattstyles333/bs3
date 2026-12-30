@@ -106,3 +106,12 @@ pub struct Held { pub blob: BlobRef, pub shard: u8, pub kind: BlobKind, pub owne
 
 @derive(Copy, Eq, Show, std.Draw, bind.Pack)
 pub struct DiskStat { pub size: u64, pub used: u64, pub shards: u64, pub damaged: u64, pub slow_ms: u32 }
+
+/// Whether a blob's code and shard unit can hold its length.
+pub fn sound_blob(b: BlobRef) -> bool {
+    let copies = if b.code is .Copies { n } { n >= 1 && n <= 64 } else { true }
+    copies && b.len <= BLOB_MAX && b.unit % 16384 == 0
+}
+
+/// Disk requests that only read, so they may go to any reader without waiting behind writers.
+pub fn only_reads(r: DiskReq) -> bool { r is .Read { .. } | .Head { .. } | .Holds { .. } | .Stat | .Check { .. } }

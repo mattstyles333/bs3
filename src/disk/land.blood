@@ -258,9 +258,6 @@ priv fn take_in(c: Cell, puts: Vec<base.DiskReq>) -> Vec<base.DiskRsp> needs { s
 }
 
 /// Neither part opens without the other, because then shards would seem lost.
-pub fn open_pair(dir: str, fast: str, size: u64, id: u32) -> Disk needs { std.sys.Fs, std.sys.Random, Volume } fails { std.sys.IoError, NotOurs } {
-    pair_up(dir, fast, id, sized(dir)?, Config.for_size(size))?
-}
 fn pair_up(dir: str, fast: str, id: u32, cfg: Config, fast_cfg: Config) -> Disk needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, NotOurs } {
     let main = open_part(dir, id, cfg)?
     let f = open_part(fast, id, fast_cfg)?

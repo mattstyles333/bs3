@@ -29,5 +29,4 @@ Package {
         ]
         linux: Link { c_sources: ["c/ublk_uring.c"] }
     }
-    deps: [Dep { name: "base" }]
 }

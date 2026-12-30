@@ -5,7 +5,6 @@ namespace server
 priv fn attr(a: bs3fs.FsAttr) -> fuse.Attr { fuse.Attr { ino: a.ino, size: a.size, blocks: a.blocks, atime_s: a.atime_s, mtime_s: a.mtime_s, ctime_s: a.ctime_s, mode: a.mode, nlink: a.nlink, uid: a.uid, gid: a.gid, blksize: a.blksize } }
 priv fn entry(e: bs3fs.FsEntry) -> fuse.EntryOut { fuse.EntryOut { ino: e.ino, generation: e.generation, entry_ttl_s: e.entry_ttl_s, attr_ttl_s: e.attr_ttl_s, attr: attr(e.attr) } }
 priv fn opened(o: bs3fs.FsOpen) -> fuse.OpenOut { fuse.OpenOut { fh: o.fh, flags: o.flags } }
-priv fn err(e: bs3fs.FsErr) -> fuse.FuseErr { fuse.FuseErr { errno: e.errno } }
 
 priv layer Files(v: bs3fs.Vfs): fuse.Handler needs { base.Outbound, std.sys.Clock, std.sys.Stdio } {
 

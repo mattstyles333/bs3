@@ -92,7 +92,10 @@ priv fn write(mut a: S3, mut o: Op, move clean: Vec<u8>) fails { base.Fault } {
     if needs_md5(o) {
         let lane = o.up.md5 ?? a.md5.start()
         o.up.md5 = .Some(lane)
-        while a.hashers.len() <= lane { a.hashers.push(0) }
+        if a.hashers.len() <= lane {
+            a.hashers.reserve(lane + 1 - a.hashers.len())
+            while a.hashers.len() <= lane { a.hashers.push(0) }
+        }
         a.hashers[lane] = o.id
         a.md5.give(lane, move clean)
         if !a.patient { let _ = a.md5.hash(std.u64.MAX); hashed(mut a, mut o) }

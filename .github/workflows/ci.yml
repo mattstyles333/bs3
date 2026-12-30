@@ -24,8 +24,16 @@ jobs:
         run: |
           curl -fsSL "https://raw.githubusercontent.com/anomalyco/blood/v$BLOOD_VERSION/tools/install/install.sh" -o "$RUNNER_TEMP/install.sh"
           sh "$RUNNER_TEMP/install.sh" --version "$BLOOD_VERSION"
+      - name: Install bandage v0.3.0 (SHA-256 pinned)
+        run: |
+          curl -fsSL "https://github.com/anveld-dev/bandage/releases/download/v0.3.0/bandage-linux-x86_64.tar.gz" -o "$RUNNER_TEMP/bandage.tar.gz"
+          echo "4636d90674c002607208c80a74270d73a7b91409bac55cf9865ee30db2a3e6b3  $RUNNER_TEMP/bandage.tar.gz" | sha256sum -c -
+          mkdir -p "$HOME/.local/bin"
+          tar -xzf "$RUNNER_TEMP/bandage.tar.gz" -C "$HOME/.local/bin" bandage
+          "$HOME/.local/bin/bandage" --version
       - name: Check, lint and build
         run: |
-          export PATH="$HOME/.blood/bin:$PATH"
+          export PATH="$HOME/.blood/bin:$HOME/.local/bin:$PATH"
+          bandage .
           deploy/check-quick.sh
           blood build server.main -o bs3

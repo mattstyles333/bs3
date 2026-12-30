@@ -538,6 +538,7 @@ test "machines that are all marked down are used again once they answer, or they
     }
 }
 
+// bandage-ignore-next-line conditional-assert -- the loop reports the failing configuration only when a write fails
 test "a machine wrongly marked down counts again while another is gone and not marked yet" {
     for machines in 3u32..7u32 { for per in 1u32..4u32 { for dead in 0..machines { for marked in 0..machines {
         if dead == marked { continue }

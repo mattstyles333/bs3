@@ -114,7 +114,10 @@ priv fn Heads.free(mut h: Heads, i: u64) {
     h.slots[i] = .None
 }
 fn Heads.keep(mut h: Heads, move k: Known) {
-    while h.slots.len() < SLOTS { h.slots.push(.None) }
+    if h.slots.len() < SLOTS {
+        h.slots.reserve(SLOTS - h.slots.len())
+        while h.slots.len() < SLOTS { h.slots.push(.None) }
+    }
     let i = slot_of(k.id, k.shard)
     h.free(i)
     let add = k.own.len() * 4

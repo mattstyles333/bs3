@@ -144,10 +144,6 @@ fn Meta.counted(mut m: Meta, ino: u64) {
     if m.nodes.lookup(ino) is .Some(n) { n.lookups += 1; m.nodes.insert(ino, move n) }
 }
 
-fn Meta.put_node(mut m: Meta, ino: u64, move n: Node) {
-    if m.nodes.contains(ino) { m.nodes.insert(ino, move n) }
-}
-
 /// Forgets the listings of every directory above `key`: a change can make or remove any of them.
 fn Meta.touched(mut m: Meta, key: str) {
     m.list_epoch += 1

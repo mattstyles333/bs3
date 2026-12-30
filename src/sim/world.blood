@@ -171,7 +171,7 @@ priv fn rings_of(p: Plan) -> Vec<crypt.Ring> {
     let old = "s0-keys 1\n${key_line("s0", 1)}\n${key_line("payroll", 1)}\n"
     let all: Vec<crypt.Ring> = []
     for text in [old.clone(), "$old${key_line("s0", 2)} next\n${key_line("payroll", 2)} next\n", "$old${key_line("s0", 2)}\n${key_line("payroll", 2)}\n"] {
-        let r = provide { fake.Outbound.Down } { crypt.load(text, .None) catch { _ => crypt.Ring.none() } }
+        let r = provide { fake.Outbound.Down } { crypt.load(text, .None) ?? crypt.Ring.none() }
         r.always = p.keys % 2 == 1
         all.push(move r)
     }

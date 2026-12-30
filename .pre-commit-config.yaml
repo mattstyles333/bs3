@@ -10,3 +10,11 @@ repos:
         files: \.blood$
         pass_filenames: false
         stages: [pre-push]
+      - id: bandage
+        name: bandage
+        entry: bandage
+        args: ["."]
+        language: system
+        files: (\.blood$|bandage\.toml$)
+        pass_filenames: false
+        stages: [pre-push]

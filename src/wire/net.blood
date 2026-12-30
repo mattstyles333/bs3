@@ -155,7 +155,7 @@ priv fn connected_raw(fd: i32) -> bool needs { std.sys.Net } {
     ok
 }
 priv fn random32() -> Option<[u8; 32]> needs { std.sys.Random } {
-    let v: Vec<u8> = try { std.sys.Random.bytes(32)? } catch { _ => return .None }
+    let v: Vec<u8> = try { std.sys.Random.bytes(32)? } catch { std.os.Errno { .. } => return .None }
     if v.len() != 32 { return .None }
     .Some(bytes32(v))
 }
@@ -176,13 +176,6 @@ pub fn Wire.start(mut t: Wire, mut poll: std.sys.Poller) needs { std.sys.Net, st
     if ready is .Err(e) { fail std.sys.io(e.kind, e.path) }
     std.sys.Poll.register(mut poll, fd, token_of(NONE, 0), std.sys.Interest.of(.Readable))?
     t.listening = true
-}
-pub fn Wire.port(t: Wire) -> u16 needs { std.sys.Net } {
-    if t.listener < 0 { return 0 }
-    let f = std.os.from_raw(t.listener)
-    let p = std.sys.Net.local_port(f) ?? 0
-    let _ = std.os.into_raw(move f)
-    p
 }
 pub fn Wire.stop(mut t: Wire, mut poll: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } {
     for i in 0..t.conns.len() { t.close(mut poll, i.to_u32()) }

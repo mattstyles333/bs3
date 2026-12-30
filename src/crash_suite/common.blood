@@ -73,8 +73,6 @@ pub fn Rng.chance(mut r: Rng) -> f64 {
     bits.to_f64() * (1.0 / 9007199254740992.0)
 }
 
-pub fn Rng.indexOf(mut r: Rng, n: u64) -> u64 { r.range(n) }
-
 /// The bytes of one object, the same every time they are asked for.
 pub fn body(key: str, n: u64, size: u64) -> Vec<u8> {
     let seed = std.crypto.sha256(std.bytes.of_str("$key/$n"))

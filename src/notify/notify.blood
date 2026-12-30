@@ -8,10 +8,6 @@ priv const TIMEOUT_MS: u64 = 30_000
 pub struct Job { pub n: u64, pub call: base.HttpCall }
 pub struct Done { pub n: u64, pub reply: Option<base.HttpReply>, pub why: str }
 
-pub fn work(j: Job) -> Done needs { base.Outbound } {
-    try { Done { n: j.n, reply: .Some(base.Outbound.call(j.call)?), why: "" } } catch { base.Unreachable { why } => Done { n: j.n, reply: .None, why } }
-}
-
 pub fn backoff(fails: u32) -> u64
     ensures { r => r <= 60_000_000 }
 {
@@ -168,10 +164,6 @@ priv struct Shown { name: str, kind: str, url: str, access: str, inside: bool, u
 @derive(std.Json)
 priv struct ShownAll { targets: Vec<Shown>, trouble: str }
 
-priv fn arg(r: base.AdminReq, name: str) -> str {
-    for x in r.args { if x.0 == name { return x.1.clone() } }
-    ""
-}
 priv fn yes(s: str) -> bool { s is "true" | "yes" | "1" }
 priv fn tell(to: base.Addr, id: u64, status: u32, json: str, mut out: base.Out) { out.reply(to, id, .AdminRsp { r: base.AdminRsp { status, json: json.clone() } }) }
 priv fn refuse(to: base.Addr, id: u64, status: u32, why: str, mut out: base.Out) { tell(to, id, status, std.json.encode(Wrong { error: why.clone() }), mut out) }
@@ -179,8 +171,8 @@ priv fn refuse(to: base.Addr, id: u64, status: u32, why: str, mut out: base.Out)
 priv fn say(to: base.Addr, id: u64, dry_run: bool, note: str, mut out: base.Out) { tell(to, id, 200, std.json.encode(Said { ok: true, dry_run, note: note.clone() }), mut out) }
 
 priv fn command(mut a: Notify, to: base.Addr, id: u64, r: base.AdminReq, mut out: base.Out) {
-    let name = arg(r, "name")
-    let dry = yes(arg(r, "dry-run"))
+    let name = base.admin_arg(r, "name")
+    let dry = yes(base.admin_arg(r, "dry-run"))
     let change: base.Change = match r.name {
         "target.list" | "target.drop" => {
             let n = a.feed.next_id()
@@ -190,10 +182,10 @@ priv fn command(mut a: Notify, to: base.Addr, id: u64, r: base.AdminReq, mut out
         }
         "target.set" => {
             if !good_name(name) { return refuse(to, id, 400, "a target's name has 1 to 64 letters, digits, - and _", mut out) }
-            let kind = arg(r, "kind")
-            let place = arg(r, "region")
-            let t = Target { kind: if kind.is_empty() { "webhook" } else { kind }, url: arg(r, "url"), token: arg(r, "token"), access: arg(r, "access"), secret: arg(r, "secret"),
-                aws_region: if place.is_empty() { "us-east-1" } else { place }, inside: yes(arg(r, "inside")) }
+            let kind = base.admin_arg(r, "kind")
+            let place = base.admin_arg(r, "region")
+            let t = Target { kind: if kind.is_empty() { "webhook" } else { kind }, url: base.admin_arg(r, "url"), token: base.admin_arg(r, "token"), access: base.admin_arg(r, "access"), secret: base.admin_arg(r, "secret"),
+                aws_region: if place.is_empty() { "us-east-1" } else { place }, inside: yes(base.admin_arg(r, "inside")) }
             if wrong(t) is .Some(why) { return refuse(to, id, 400, why, mut out) }
             a.drawn += 1
             let seed = std.crypto.hmac_sha256(a.pool, std.bytes.of_str("${a.drawn}"))

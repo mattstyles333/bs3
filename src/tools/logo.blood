@@ -3,8 +3,6 @@ namespace tools.logo
 const CARD: str = "#0f141c"
 const BORDER: str = "#2b3545"
 const RED: str = "#e63946"
-const WHITE: str = "#eef2f7"
-const BLUE: str = "#3b82f6"
 const INK: str = "#f8fafc"
 
 // The mark: a stack of three storage layers, drawn in a 128 x 128 box.

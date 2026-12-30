@@ -6,12 +6,9 @@ Package {
     ffi: Ffi { symbols: ["getrlimit", "setrlimit"] }
     deps: [
         Dep { name: "base" }
-        Dep { name: "coding" }
-        Dep { name: "place" }
         Dep { name: "wire", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Env, .Stdio, .Tty] }
         Dep { name: "auth" }
         Dep { name: "crypt" }
-        Dep { name: "table" }
         Dep { name: "wal", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Env, .Stdio, .Tty] }
         Dep { name: "raft" }
         Dep { name: "disk", allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Env, .Stdio, .Tty] }
@@ -22,14 +19,10 @@ Package {
         Dep { name: "repair" }
         Dep { name: "web", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Env, .Stdio, .Tty] }
         Dep { name: "s3" }
-        Dep { name: "bucket" }
-        Dep { name: "listing" }
-        Dep { name: "iam" }
         Dep { name: "lifecycle" }
         Dep { name: "notify", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Env, .Stdio, .Tty] }
         Dep { name: "replicate", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Env, .Stdio, .Tty] }
         Dep { name: "cli", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Env, .Stdio, .Tty] }
-        Dep { name: "console" }
         Dep { name: "migrate", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Env, .Stdio, .Tty] }
         Dep { name: "observe", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Env, .Stdio, .Tty] }
         Dep { name: "restore", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Env, .Stdio, .Tty] }
@@ -42,6 +35,6 @@ Package {
     ]
     test_deps: [
         Dep { name: "verify", source: .Blood }
-        Dep { name: "proof" }
+        Dep { name: "coding" }
     ]
 }

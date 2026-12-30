@@ -60,7 +60,7 @@ priv fn make_calls(queues: Vec<std.sync.Channel<Errand>>, back: std.sync.Mutex<V
 
 priv fn serve(queue: std.sync.Channel<Errand>, back: std.sync.Mutex<Vec<Return>>, bell: std.sys.Waker) needs { base.Outbound } {
     while !std.sync.Channel.is_closed(queue) {
-        let e = try { std.sync.Channel.recv(queue)? } catch { _ => return }
+        let e = match try { std.sync.Channel.recv(queue)? } { .Ok(e) => e, .Err(_) => return }
         let (role, n) = (e.role, e.n)
         keep(back, match move e.ask {
             .Call { call } => plain(role, n, try { base.Outbound.call(call)? }),

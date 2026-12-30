@@ -120,7 +120,7 @@ priv fn fresh_memory(ring: crypt.Ring) -> MemoryStore needs { std.sys.Host } fai
 }
 
 priv fn host_name() -> str needs { std.sys.Fs } {
-    let text = try { std.sys.Fs.read_text("/etc/hostname")? } catch { _ => "" }
+    let text = std.sys.Fs.read_text("/etc/hostname") ?? ""
     if text.trim().is_empty() { "s0" } else { text.trim().clone() }
 }
 

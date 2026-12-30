@@ -24,3 +24,13 @@ pub struct Unreachable { pub why: str }
 pub shareable service Outbound {
     fn call(c: HttpCall) -> HttpReply fails { Unreachable };
 }
+
+/// Decodes one complete `bind.Pack` value and rejects extra or malformed bytes.
+pub fn unpack_pack<T: bind.Pack>(b: [u8]) -> Option<T> {
+    try {
+        let r = bind.reader_with_limit(b, b.len())?
+        let x: T = bind.Pack.unpack(b, mut r)?
+        bind.finished(b, r)?
+        Option<T>.Some(x)
+    } catch { bind.TooLarge { .. } => .None, std.Malformed { .. } => .None }
+}

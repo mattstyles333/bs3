@@ -89,8 +89,6 @@ pub fn Meta.new(me: base.Addr, seed: u64) -> Meta {
         tune: Tune {}, fresh: [], job: .None, own: 0, missing: 0, rest_until: 0, worked: 0, held: [], look_again: 0, moving: 0, left: Map.new(), swept: [], dirty: .None, full: false,
     }
 }
-pub fn Meta.leads(a: Meta) -> bool { a.term.is_some() }
-
 priv fn new_id(mut a: Meta) -> u64 { a.last_id += 1; a.last_id }
 priv fn log_at(a: Meta) -> base.Addr { base.at(a.me.node, .Log) }
 priv fn blob_at(a: Meta) -> base.Addr { base.at(a.me.node, .Blob) }
@@ -426,7 +424,7 @@ priv fn on_round(mut a: Meta, id: u64, clock: Option<u64>, mut out: base.Out) {
     let i: u64 = 0
     while i < a.rounds.len() && a.rounds[i].0 != id { i += 1 }
     if i == a.rounds.len() { return }
-    let r = a.rounds.remove(i) catch { _ => return }
+    let r = match try { a.rounds.remove(i)? } { .Ok(r) => r, .Err(_) => return }
     for w in r.1 {
         let .Some(t0) = a.tasks.remove(w) else { continue }
         let t = move t0

@@ -136,7 +136,7 @@ priv fn unwrap_with(v: Vault, key: str, sealed: str, line: u64) -> [u8; 32] need
     // Vault says 503 while it is sealed. That passes, unlike a refusal.
     if a.status >= 500 { fail base.Unreachable { why: "Vault answered ${a.status}" } }
     if a.status != 200 { fail BadKeys { line, why: "Vault refused to unwrap this key: ${a.status}" } }
-    let plain = try { std.json.Cursor.new(a.body).field("data")?.field("plaintext")?.as_str()? } catch { std.json.Bad { .. } => "" }
+    let plain = try { std.json.Cursor.new(a.body).field("data")?.field("plaintext")?.as_str()? } catch { std.json.Bad { .. } => fail BadKeys { line, why: "Vault's answer has no plaintext" } }
     let b = decode(plain)
     if b.len() != 32 { fail BadKeys { line, why: "Vault's answer isn't a key of 32 bytes" } }
     first32(b)

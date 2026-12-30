@@ -4,8 +4,6 @@ pub const EMPTY_SHA: str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495
 
 pub struct Failure { pub why: str }
 
-pub fn fail_with(why: str) fails { Failure } { fail Failure { why: why.clone() } }
-
 pub fn must(cond: bool, why: str) fails { Failure } { if !cond { fail Failure { why: why.clone() } } }
 
 pub struct Key {
@@ -290,9 +288,6 @@ pub fn sigv2_auth(secret: str, date: str, resource: str) -> str {
     std.enc.base64_str(std.crypto.hmac_sha1(std.bytes.of_str(secret), std.bytes.of_str(text)), .Standard)
 }
 
-/// A settled value with no socket in it.
-pub struct AnswerList { pub items: Vec<Answer> }
-
 struct Conn {
     fd: i32
     poll: std.sys.Poller
@@ -537,11 +532,6 @@ pub fn signed_at(method: str, url: str, target: str, key: Key, headers: Vec<(str
 
 pub fn signed(method: str, url: str, target: str, key: Key, headers: Vec<(str, str)> = [], body: Vec<u8> = [], extra: Vec<(str, str)> = []) -> Answer needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
     signed_at(method, url, target, key, headers, body, extra, 0)
-}
-
-pub fn signed_service(method: str, url: str, target: str, key: Key, headers: Vec<(str, str)> = [], body: Vec<u8> = [], service: str = "s3") -> Answer needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
-    let h = sign_service(method, url, target, key, headers, sha256_hex(body), 0, service)
-    send(method, url, target, h, body)
 }
 
 pub fn need_ok(a: Answer) fails { Failure } {

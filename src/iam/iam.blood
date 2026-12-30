@@ -179,7 +179,10 @@ priv fn fresh(w: World, r: base.S3Req, use_for: str) -> [u8; 64] fails { base.Fa
 priv fn fresh_id(w: World, r: base.S3Req, prefix: str) -> str fails { base.Fault } {
     let b = fresh(w, r, "id $prefix")?
     let out = prefix.clone()
-    for i in 0..16 { out.push_byte(LETTERS.byte((b[i] & 31).to_u64())) }
+    for i in 0..16 {
+        let at = (b[i] & 31).to_u64()
+        out.push(LETTERS[at..at + 1])
+    }
     out
 }
 priv fn fresh_secret(w: World, r: base.S3Req, use_for: str, bytes: u64) -> str fails { base.Fault }

@@ -2,15 +2,8 @@ namespace fuse
 
 pub const ENOENT: i32 = 2
 pub const EIO: i32 = 5
-pub const EACCES: i32 = 13
-pub const EEXIST: i32 = 17
-pub const ENOTDIR: i32 = 20
-pub const EISDIR: i32 = 21
 pub const EINVAL: i32 = 22
-pub const ENOSPC: i32 = 28
-pub const EROFS: i32 = 30
 pub const ENOSYS: i32 = 38
-pub const ENOTEMPTY: i32 = 39
 
 /// The `errno` a request is answered with.
 @derive(Copy, std.Show)

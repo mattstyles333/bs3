@@ -123,3 +123,9 @@ pub enum RepairMsg {
 pub struct AdminReq { pub name: str, pub args: Vec<(str, str)>, pub who: str }
 @derive(std.Draw, bind.Pack)
 pub struct AdminRsp { pub status: u32, pub json: str }
+
+/// The value of a named argument, or empty when it was not given.
+pub fn admin_arg(r: AdminReq, name: str) -> str {
+    for x in r.args { if x.0 == name { return x.1.clone() } }
+    ""
+}

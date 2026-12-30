@@ -113,18 +113,14 @@ pub fn push_iso(mut out: std.bytes.Bytes, ms: u64) {
     let d = std.time.civil_from_days(day.to_i64())
     let s = ms / 1000 % 86400
     let year = d.year.to_u64()
-    two(mut out, year / 100)
-    two(mut out, year % 100)
+    base.two_digits(mut out, year / 100)
+    base.two_digits(mut out, year % 100)
     let rest: [(u8, u64); 5] = [('-', d.month.to_u64()), ('-', d.day.to_u64()), ('T', s / 3600), (':', s / 60 % 60), (':', s % 60)]
     for x in rest {
         out.push_byte(x.0)
-        two(mut out, x.1)
+        base.two_digits(mut out, x.1)
     }
     out.push_str(".000Z")
-}
-priv fn two(mut out: std.bytes.Bytes, n: u64) {
-    out.push_byte('0' + (n / 10).to_u8())
-    out.push_byte('0' + (n % 10).to_u8())
 }
 
 pub fn parse_time(s: str) -> Option<u64> {

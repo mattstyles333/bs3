@@ -64,8 +64,6 @@ pub struct Flow {
 
 pub fn Flow.new(id: u64, move origin: Origin) -> Flow { Flow { id, origin: move origin } }
 
-pub const ID_STEP: u64 = 65536
-
 priv fn next_id(id: u64) -> u64 {
     let n = (id >> 16) + 1 & 0xff_ffff_ffff
     id & 0xff00_0000_0000_ffff | n << 16

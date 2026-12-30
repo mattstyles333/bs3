@@ -17,7 +17,7 @@ pub fn plan_of(seed: u64) -> Plan {
     Plan { chores, machines, disks: if machines == 1 { 8 } else { 6 }, clients: 2 + seed % 4, keys: 1 + seed % 3, big: seed % 7 == 0, brisk, sealed: seed / 7 % 3 == 1, aging: seed / 11 % 3 == 1, tight: seed / 13 % 3 == 1, wired: seed / 17 % 4 == 1 }
 }
 
-fn number(a: Vec<str>, i: u64, or: u64) -> u64 { if i < a.len() { std.num.parse_u64(a[i]) ?? or } else { or } }
+pub fn number(a: Vec<str>, i: u64, or: u64) -> u64 { if i < a.len() { std.num.parse_u64(a[i]) ?? or } else { or } }
 
 priv const BUGS: [Bug; 14] = [.Overtakes, .NoWake, .Unsealed, .OnePart, .Sloppy, .NewIds, .EarlyFree, .OldUsers, .FalseYes, .NoCond, .StaleReads, .OwnClock, .Forged, .OneMore]
 priv const EXPIRY_FLAWS: [lifecycle.Flaw; 2] = [.Blind, .OwnClock]

@@ -12,8 +12,7 @@ priv const PATIENCE_US: u64 = 20_000_000
 priv const RESEND_US: u64 = 1_000_000
 priv const SESSION_AGE_US: u64 = 43_200_000_000
 priv const STALLED_US: u64 = 60_000_000
-priv const SPACES: [str; 5] = ["user", "key", "group", "policy", "session"]
-/// What a gateway loads: the above, and the custom domains.
+/// What a gateway loads: users, keys, groups, policies, sessions and the custom domains.
 priv const LOADED: [str; 6] = ["user", "key", "group", "policy", "session", "domain"]
 
 @derive(Copy, Eq, Show)

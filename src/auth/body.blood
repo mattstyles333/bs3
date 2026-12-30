@@ -1,7 +1,6 @@
 namespace auth
 
 priv const MAX_LINE: u64 = 1024
-priv const MAX_TRAILERS: u64 = 16
 
 priv enum Running {
     Crc { crc: u64 }

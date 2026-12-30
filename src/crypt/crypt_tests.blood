@@ -265,7 +265,7 @@ test "random bytes are never an envelope, and never trap" {
 
 priv fn hex(t: str) -> Vec<u8> {
     let v: Vec<u8> = []
-    let n: u64 = try { v.push_hex_decoded(t)? } catch { _ => 0 }
+    let n: u64 = match try { v.push_hex_decoded(t)? } { .Ok(n) => n, .Err(_) => 0 }
     assert n * 2 == t.len()
     v
 }

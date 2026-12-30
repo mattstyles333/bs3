@@ -3,10 +3,10 @@ namespace fuzz
 
 priv fn head_of(d: [u8]) -> Option<base.Head> {
     let scan = web.Scan {}
-    try {
+    match try {
         let end = web.head_end(d, mut scan)? ?? (fail web.Refusal.Malformed)
         Option.Some(web.read_head(d[..end], web.Origin { ip: .V4(std.sys.Ipv4Addr.from_bits(0x0a000001)), proxied: false })?.head)
-    } catch { _ => .None }
+    } { .Ok(h) => h, .Err(_) => .None }
 }
 priv fn text_of(h: base.Head) -> Vec<u8> {
     let out = std.bytes.Bytes.new()

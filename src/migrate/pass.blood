@@ -470,12 +470,11 @@ pub fn refused(code: u32, why: str) -> base.AdminRsp {
     b.push_str("}")
     base.AdminRsp { status: code, json: std.text.from_utf8_lossy(std.bytes.Bytes.into_vec(move b)) }
 }
-priv fn arg(r: base.AdminReq, name: str) -> str { for x in r.args { if x.0 == name { return x.1.clone() } }; "" }
-priv fn given(r: base.AdminReq, name: str) -> bool { arg(r, name) is "true" | "yes" }
+priv fn given(r: base.AdminReq, name: str) -> bool { base.admin_arg(r, name) is "true" | "yes" }
 priv fn listed(s: str) -> Vec<str> { let v: Vec<str> = []; for p in s.split(",") { if !p.is_empty() { v.push(p.clone()) } }; v }
 
 priv fn command(mut a: Migrate, from: base.Addr, id: u64, r: base.AdminReq, now: base.Now, mut out: base.Out) {
-    let dry = !arg(r, "dry-run").is_empty()
+    let dry = !base.admin_arg(r, "dry-run").is_empty()
     let next = a.next.clone()
     let n = a.n
     match try { order(mut a, r, now)? } {
@@ -499,18 +498,18 @@ priv fn order(mut a: Migrate, r: base.AdminReq, now: base.Now) -> bool fails { b
     match r.name {
         "migrate.check" | "migrate.start" => {
             if !over(p) { fail refused(409, "A move is already under way. See `s0 migrate status`.") }
-            let s = Server { url: arg(r, "from"), access: arg(r, "access-key"), secret: arg(r, "secret-key"), aws_region: arg(r, "region") }
+            let s = Server { url: base.admin_arg(r, "from"), access: base.admin_arg(r, "access-key"), secret: base.admin_arg(r, "secret-key"), aws_region: base.admin_arg(r, "region") }
             while s.url.ends_with("/") { s.url = s.url[..(s.url.len() - 1)].clone() }
             if bad_url(s.url) is .Some(why) { fail refused(400, why) }
             if s.access.is_empty() || s.secret.is_empty() { fail refused(400, "a key of the old server is missing") }
             if s.aws_region.is_empty() { s.aws_region = "us-east-1" }
             if r.name == "migrate.check" { a.trial = .Some((move s, a.me, 0)); return false }
             a.n = Totals { passes: 0, copied: 0, bytes: 0, dropped: 0, unverified: 0, fetched: 0, pushed: 0 }
-            a.next = .Some(Saved { phase: .Copy, server: move s, buckets: listed(arg(r, "bucket")), hidden: [], accept: false, pushed: 0, at_ms: now.wall, who: r.who.clone(), plain: given(r, "s3-only") })
+            a.next = .Some(Saved { phase: .Copy, server: move s, buckets: listed(base.admin_arg(r, "bucket")), hidden: [], accept: false, pushed: 0, at_ms: now.wall, who: r.who.clone(), plain: given(r, "s3-only") })
         }
         "migrate.freeze" => {
             if !(p is .Copy | .Final) { fail refused(409, "There is no copy to finish.") }
-            let h = arg(r, "hidden")
+            let h = base.admin_arg(r, "hidden")
             if h.is_empty() { fail refused(400, "Say which keys MinIO hides: run hidden.sh on its disks, store the output on it, and give --hidden bucket/key. Or give --hidden none, if the old server isn't MinIO.") }
             let lists = if h == "none" { [] } else { listed(h) }
             for l in lists { let at = l.find("/") ?? 0; if at == 0 || at + 1 == l.len() { fail refused(400, "--hidden needs a bucket and a key, such as move/hidden.txt") } }

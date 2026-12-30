@@ -224,6 +224,7 @@ fn call_http(c: base.HttpCall) -> base.HttpReply needs { http.Client } fails { b
 }
 
 /// HTTP with keep-alive for every method the mount uses.
+// bandage-ignore-next-line unused-service -- public outbound layer for embedders of bs3fs
 pub layer Outbound.Http: base.Outbound needs { http.Client } {
     fn call(c: base.HttpCall) -> base.HttpReply fails { base.Unreachable } { call_http(c)? }
 }
