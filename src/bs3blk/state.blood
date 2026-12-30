@@ -15,14 +15,36 @@ priv enum st_DirtyEntry {
 
 /// One in-flight flushing chunk layer entry (immutable until commit or restore).
 priv enum st_FlushingEntry {
-    Data { buf: Vec<u8>, gen: u64 }
+    Data { buf: std.sync.Shared<Vec<u8>>, gen: u64 }
     Trim { gen: u64 }
+}
+
+/// Linear slot pairing a chunk index with its flushing entry.
+priv struct st_FlushingSlot {
+    chunk_idx: u64
+    entry: st_FlushingEntry
 }
 
 /// Per-gate shard of `dirty` and `flushing` layers.
 priv struct st_GateBucket {
     dirty: Map<u64, st_DirtyEntry>
-    flushing: Map<u64, st_FlushingEntry>
+    flushing: Vec<st_FlushingSlot>
+}
+
+priv fn st_flushing_find(slots: [st_FlushingSlot], chunk_idx: u64) -> Option<u64> {
+    let i: u64 = 0
+    while i < slots.len() {
+        if slots[i].chunk_idx == chunk_idx { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+priv fn st_flushing_share_data(slots: [st_FlushingSlot], i: u64) -> Option<std.sync.Shared<Vec<u8>>> {
+    match slots[i].entry {
+        .Data { buf, gen: _ } => .Some(std.sync.Shared.share(buf)),
+        .Trim { gen: _ } => .None,
+    }
 }
 
 /// Snapshot metadata for one chunk selected into a flushing slice.
@@ -68,6 +90,35 @@ priv struct st_Admit {
     admitted: bool
     batch_seq: u64
     gen: u64
+}
+
+/// Releases the immutable shared buffer owned by a flushing data entry.
+priv fn st_release_flushing_entry(move e: st_FlushingEntry) {
+    match move e {
+        .Data { buf, gen: _ } => std.sync.Shared.release(move buf),
+        .Trim { gen: _ } => (),
+    }
+}
+
+/// Releases every flushing entry's shared buffer in one gate bucket.
+priv fn st_release_gate_bucket(move b: st_GateBucket) {
+    let st_GateBucket { dirty: _, flushing } = move b
+    flushing.drain_with { move slot =>
+        let st_FlushingSlot { chunk_idx: _, entry } = move slot
+        st_release_flushing_entry(move entry)
+    }
+}
+
+/// Consumes one shared flushing buffer into an owned dirty buffer.
+priv fn st_shared_vec_into_vec(move s: std.sync.Shared<Vec<u8>>) -> Vec<u8> {
+    match std.sync.Shared.try_unwrap(move s) {
+        .Ok(v) => v,
+        .Err(still) => {
+            let copy = std.sync.Shared.with(still) { bytes => bytes.clone() }
+            std.sync.Shared.release(move still)
+            copy
+        },
+    }
 }
 
 /// Committed manifest view: lazily loaded shards overlaid by committed WALs.
@@ -294,6 +345,7 @@ priv fn st_committed_lookup(st: ChunkState, chunk_idx: u64) -> Option<ChunkId> n
                 let page = page_res?
                 let slot: Option<ShardPage> = .Some(move page)
                 std.sync.Shared.with_mutex(st.committed) { mut c =>
+                    // Defensive: never insert a lazily fetched shard into a newer base_root.
                     if c.base_root_key == base_root_key {
                         if std.mem.replace(mut slot, .None) is .Some(p) {
                             c.shards.insert(shard.shard_idx, move p)
@@ -354,7 +406,7 @@ priv fn st_build_gates() -> Vec<std.sync.Shared<std.sync.Mutex<st_GateBucket>>> 
     let gates = Vec.new_linear<std.sync.Shared<std.sync.Mutex<st_GateBucket>>>()
     let i: u64 = 0
     while i < CHUNK_GATE_COUNT {
-        let b = st_GateBucket { dirty: Map.new(), flushing: Map.new() }
+        let b = st_GateBucket { dirty: Map.new(), flushing: Vec.new_linear<st_FlushingSlot>() }
         gates.push_linear(std.sync.Shared.new_mutex<st_GateBucket>(move b))
         i += 1
     }
@@ -444,6 +496,15 @@ pub fn open_chunk_state_rw(
             fail e
         },
     }
+    try {
+        lease.check_valid()?
+    } catch {
+        e => {
+            st_nvme_slot_close(move nvme_slot)
+            Store.close(move store)
+            fail e
+        },
+    }
     let committed_state = st_Committed {
         base_root_key: head.base_root.clone(),
         base_root: move base_root,
@@ -490,6 +551,11 @@ pub fn open_chunk_state_ro(
     max_dirty_bytes: u64,
  ) -> ChunkState needs { base.Outbound, bs3blk.BootClock, std.sys.Clock, std.sys.Fs } fails { BlkErr } {
     let nvme_slot = st_nvme_slot_new(move nvme_cache)
+    if pin.state != "active" {
+        st_nvme_slot_close(move nvme_slot)
+        Store.close(move store)
+        fail BlkErr { errno: EINVAL, msg: "pin state is not active" }
+    }
     let vol_uuid = try {
         Uuid128.from_hex(pin.vol_uuid)?
     } catch {
@@ -656,7 +722,9 @@ pub fn ChunkState.close(move st: ChunkState) -> () needs { std.sys.Fs } {
     std.sync.Shared.release_mutex(move flush_mu)
     std.sync.Shared.release_mutex(move committed)
     std.sync.Shared.release_mutex(move cap)
-    gates.drain_with { move g => std.sync.Shared.release_mutex(move g) }
+    gates.drain_with { move g =>
+        std.sync.Shared.release_mutex_with(move g, { move b => st_release_gate_bucket(move b) })
+    }
     std.sync.Shared.release_with(move store, { move s => Store.close(move s) })
 }
 
@@ -695,6 +763,20 @@ priv fn st_cap_dirty_seq(st: ChunkState) -> u64 {
 
 priv fn st_cap_durable_seq(st: ChunkState) -> u64 {
     std.sync.Shared.with_mutex(st.cap) { mut c => c.durable_seq }
+}
+
+priv fn st_cap_view(st: ChunkState) -> (u64, u64, u64) {
+    std.sync.Shared.with_mutex(st.cap) { mut c =>
+        (c.dirty_entries, c.dirty_seq, c.durable_seq)
+    }
+}
+
+priv fn st_cap_ensure_dirty_seq(st: ChunkState) {
+    std.sync.Shared.with_mutex(st.cap) { mut c =>
+        if c.dirty_entries > 0 && c.dirty_seq <= c.durable_seq && c.durable_seq < std.u64.MAX {
+            c.dirty_seq = c.durable_seq + 1
+        }
+    }
 }
 
 priv fn st_bump_dirty_seq(st: ChunkState) -> u64 {
@@ -795,25 +877,35 @@ pub fn ChunkState.read(st: ChunkState, off: u64, len: u64) -> Vec<u8> needs { ba
         let step = std.num.min(len - pos, cb - chunk_off)
         let chunk_end = chunk_off + step
         let gidx = st_gate_index(chunk_idx)
-        let handled = std.sync.Shared.with_mutex(st.gates[gidx]) { mut b =>
+        let hit: (bool, Option<std.sync.Shared<Vec<u8>>>) = std.sync.Shared.with_mutex(st.gates[gidx]) { mut b =>
             match b.dirty.get_view(chunk_idx) {
                 .Some(.Data { buf, gen: _ }) => {
                     std.Vec.copy_from_slice(mut out, pos, buf.view_of(), chunk_off, step)
-                    true
+                    (true, Option.None)
                 },
-                .Some(.Trim { gen: _ }) => true,
+                .Some(.Trim { gen: _ }) => (true, Option.None),
                 .None => {
-                    match b.flushing.get_view(chunk_idx) {
-                        .Some(.Data { buf, gen: _ }) => {
-                            std.Vec.copy_from_slice(mut out, pos, buf.view_of(), chunk_off, step)
-                            true
+                    match st_flushing_find(b.flushing.view_linear(), chunk_idx) {
+                        .Some(fi) => match st_flushing_share_data(b.flushing.view_linear(), fi) {
+                            .Some(shared) => (true, Option.Some(shared)),
+                            .None => (true, Option.None),
                         },
-                        .Some(.Trim { gen: _ }) => true,
-                        .None => false,
+                        .None => (false, Option.None),
                     }
                 },
             }
         }
+        let (handled, shared_opt) = hit
+        match shared_opt {
+            .Some(shared) => {
+                defer std.sync.Shared.release(move shared)
+                std.sync.Shared.with(shared) { bytes =>
+                    std.Vec.copy_from_slice(mut out, pos, bytes.view_of(), chunk_off, step)
+                }
+            },
+            .None => (),
+        }
+        let _ = chunk_end
         if !handled {
             let cid_opt = st_committed_lookup(st, chunk_idx)?
             if cid_opt is .Some(cid) {
@@ -821,7 +913,6 @@ pub fn ChunkState.read(st: ChunkState, off: u64, len: u64) -> Vec<u8> needs { ba
                 std.Vec.copy_from_slice(mut out, pos, buf.view_of(), chunk_off, step)
             }
         }
-        let _ = chunk_end
         pos += step
     }
     if !st.read_only { st_lease_check(st)? }
@@ -849,8 +940,11 @@ priv fn st_write_full_chunk(
     let gidx = st_gate_index(chunk_idx)
     let buf_slot: Option<Vec<u8>> = .Some(move new_buf)
     let cb = st.chunk_bytes.to_u64()
+    let locked = false
+    defer if locked { st_rw_read_unlock(st.mutate_rwlock) }
     loop {
         st_rw_read_lock(st.mutate_rwlock)
+        locked = true
         st_lease_check(st)?
         let batch_seq: u64 = 0
         let admitted = std.sync.Shared.with_mutex(st.gates[gidx]) { mut b =>
@@ -875,10 +969,19 @@ priv fn st_write_full_chunk(
         }
         if admitted {
             st_rw_read_unlock(st.mutate_rwlock)
-            st_lease_check(st)?
+            locked = false
+            try {
+                st_lease_check(st)?
+            } catch {
+                e => {
+                    let _ = st_bump_dirty_seq(st)
+                    fail e
+                },
+            }
             return
         }
         st_rw_read_unlock(st.mutate_rwlock)
+        locked = false
         flush_to(st, batch_seq)?
     }
 }
@@ -890,8 +993,11 @@ priv fn st_trim_full_chunk(
 ) -> () needs { base.Outbound, bs3blk.BootClock, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Threads } fails { BlkErr } {
     let gidx = st_gate_index(chunk_idx)
     let cb = st.chunk_bytes.to_u64()
+    let locked = false
+    defer if locked { st_rw_read_unlock(st.mutate_rwlock) }
     loop {
         st_rw_read_lock(st.mutate_rwlock)
+        locked = true
         st_lease_check(st)?
         let batch_seq: u64 = 0
         let admitted = std.sync.Shared.with_mutex(st.gates[gidx]) { mut b =>
@@ -914,10 +1020,19 @@ priv fn st_trim_full_chunk(
         }
         if admitted {
             st_rw_read_unlock(st.mutate_rwlock)
-            st_lease_check(st)?
+            locked = false
+            try {
+                st_lease_check(st)?
+            } catch {
+                e => {
+                    let _ = st_bump_dirty_seq(st)
+                    fail e
+                },
+            }
             return
         }
         st_rw_read_unlock(st.mutate_rwlock)
+        locked = false
         flush_to(st, batch_seq)?
     }
 }
@@ -956,14 +1071,17 @@ priv fn st_rmw_chunk(
     let cb = st.chunk_bytes.to_u64()
     let patched_slot: Option<Vec<u8>> = .None
     let expected_slot: Option<ChunkId> = .None
+    let locked = false
+    defer if locked { st_rw_read_unlock(st.mutate_rwlock) }
     loop {
         st_rw_read_lock(st.mutate_rwlock)
+        locked = true
         st_lease_check(st)?
         let action = std.sync.Shared.with_mutex(st.gates[gidx]) { mut b =>
             if patched_slot is .Some(_) {
                 // Verify mode: dirty/flushing must be absent and committed still expected.
                 let dirty_present = b.dirty.get_view(chunk_idx) is .Some(_)
-                let flushing_present = b.flushing.get_view(chunk_idx) is .Some(_)
+                let flushing_present = st_flushing_find(b.flushing.view_linear(), chunk_idx) is .Some(_)
                 if dirty_present || flushing_present {
                     return st_RmwAction.RetryFresh
                 }
@@ -1016,30 +1134,33 @@ priv fn st_rmw_chunk(
                 .None => (),
             }
 
-            // Fresh mode: flushing entry present.
-            let old_flush = b.flushing.remove(chunk_idx)
-            match move old_flush {
-                .Some(st_FlushingEntry.Data { buf, gen: old_gen }) => {
-                    let adm = st_cap_admit(st, 1, cb, 0)
-                    if !adm.admitted {
-                        b.flushing.insert(chunk_idx, st_FlushingEntry.Data { buf: move buf, gen: old_gen })
-                        return st_RmwAction.Flush { seq: adm.batch_seq }
+            // Fresh mode: flushing entry present. Never remove the flushing
+            // entry here: it is owned by the in-flight flush until commit/restore.
+            match st_flushing_find(b.flushing.view_linear(), chunk_idx) {
+                .Some(fi) => {
+                    match st_flushing_share_data(b.flushing.view_linear(), fi) {
+                        .Some(handle) => {
+                            let out = std.sync.Shared.with(handle) { bytes => bytes.clone() }
+                            std.sync.Shared.release(move handle)
+                            let adm = st_cap_admit(st, 1, cb, 0)
+                            if !adm.admitted {
+                                return st_RmwAction.Flush { seq: adm.batch_seq }
+                            }
+                            st_apply_patch(mut out, chunk_off, chunk_end, src, src_off, zero)
+                            b.dirty.insert(chunk_idx, st_DirtyEntry.Data { buf: move out, gen: adm.gen })
+                            return st_RmwAction.Done
+                        },
+                        .None => {
+                            let adm = st_cap_admit(st, 1, cb, 0)
+                            if !adm.admitted {
+                                return st_RmwAction.Flush { seq: adm.batch_seq }
+                            }
+                            let out = Vec.zeroed_u8(cb)
+                            st_apply_patch(mut out, chunk_off, chunk_end, src, src_off, zero)
+                            b.dirty.insert(chunk_idx, st_DirtyEntry.Data { buf: move out, gen: adm.gen })
+                            return st_RmwAction.Done
+                        },
                     }
-                    let out = buf.clone()
-                    st_apply_patch(mut out, chunk_off, chunk_end, src, src_off, zero)
-                    b.dirty.insert(chunk_idx, st_DirtyEntry.Data { buf: move out, gen: adm.gen })
-                    return st_RmwAction.Done
-                },
-                .Some(st_FlushingEntry.Trim { gen: old_gen }) => {
-                    let adm = st_cap_admit(st, 1, cb, 0)
-                    if !adm.admitted {
-                        b.flushing.insert(chunk_idx, st_FlushingEntry.Trim { gen: old_gen })
-                        return st_RmwAction.Flush { seq: adm.batch_seq }
-                    }
-                    let out = Vec.zeroed_u8(cb)
-                    st_apply_patch(mut out, chunk_off, chunk_end, src, src_off, zero)
-                    b.dirty.insert(chunk_idx, st_DirtyEntry.Data { buf: move out, gen: adm.gen })
-                    return st_RmwAction.Done
                 },
                 .None => (),
             }
@@ -1071,17 +1192,27 @@ priv fn st_rmw_chunk(
         match action {
             .Done => {
                 st_rw_read_unlock(st.mutate_rwlock)
-                st_lease_check(st)?
+                locked = false
+                try {
+                    st_lease_check(st)?
+                } catch {
+                    e => {
+                        let _ = st_bump_dirty_seq(st)
+                        fail e
+                    },
+                }
                 return
             },
             .RetryFresh => {
                 patched_slot = .None
                 expected_slot = .None
                 st_rw_read_unlock(st.mutate_rwlock)
+                locked = false
                 st_lease_check(st)?
             },
             .NeedShard => {
                 st_rw_read_unlock(st.mutate_rwlock)
+                locked = false
                 st_lease_check(st)?
                 let cid = st_committed_lookup(st, chunk_idx)?
                 if patched_slot is .Some(_) {
@@ -1097,11 +1228,13 @@ priv fn st_rmw_chunk(
             },
             .Flush { seq } => {
                 st_rw_read_unlock(st.mutate_rwlock)
+                locked = false
                 flush_to(st, seq)?
                 st_lease_check(st)?
             },
             .Fetch { cid } => {
                 st_rw_read_unlock(st.mutate_rwlock)
+                locked = false
                 let mut_buf = st_fetch_chunk(st, cid)?
                 st_apply_patch(mut mut_buf, chunk_off, chunk_end, src, src_off, zero)
                 patched_slot = .Some(move mut_buf)
@@ -1113,10 +1246,14 @@ priv fn st_rmw_chunk(
 
 /// Finishes a write-like request: bumps `dirty_seq`, optional FUA barrier, lease exit.
 priv fn st_finish_mutation(st: ChunkState, fua: bool) -> () needs { base.Outbound, bs3blk.BootClock, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Threads } fails { BlkErr } {
+    let locked = false
+    defer if locked { st_rw_read_unlock(st.mutate_rwlock) }
     st_rw_read_lock(st.mutate_rwlock)
+    locked = true
     st_lease_check(st)?
     let my_seq = st_bump_dirty_seq(st)
     st_rw_read_unlock(st.mutate_rwlock)
+    locked = false
     if fua {
         flush_to(st, my_seq)?
     }
@@ -1135,6 +1272,9 @@ pub fn ChunkState.write(st: ChunkState, off: u64, data: [u8], fua: bool) -> () n
     let size = st_current_size(st)
     validate_io_range(size, off, len)?
     let cb = st.chunk_bytes.to_u64()
+    let dirtied_any = false
+    let seq_bumped = false
+    defer if dirtied_any && !seq_bumped { let _ = st_bump_dirty_seq(st) }
     let pos: u64 = 0
     while pos < len {
         let abs = off + pos
@@ -1150,10 +1290,12 @@ pub fn ChunkState.write(st: ChunkState, off: u64, data: [u8], fua: bool) -> () n
         } else {
             st_rmw_chunk(st, chunk_idx, chunk_off, chunk_end, data, pos, false)?
         }
+        dirtied_any = true
         st_lease_check(st)?
         pos += step
     }
     st_finish_mutation(st, fua)?
+    seq_bumped = true
 }
 
 /// Advisory discard: full chunks become `.Trim`; partial edges are left untouched.
@@ -1167,6 +1309,9 @@ pub fn ChunkState.trim(st: ChunkState, off: u64, len: u64, fua: bool) -> () need
     let size = st_current_size(st)
     validate_io_range(size, off, len)?
     let cb = st.chunk_bytes.to_u64()
+    let dirtied_any = false
+    let seq_bumped = false
+    defer if dirtied_any && !seq_bumped { let _ = st_bump_dirty_seq(st) }
     let pos: u64 = 0
     while pos < len {
         let abs = off + pos
@@ -1177,11 +1322,13 @@ pub fn ChunkState.trim(st: ChunkState, off: u64, len: u64, fua: bool) -> () need
         let is_full = chunk_off == 0 && chunk_end == cb
         if is_full {
             st_trim_full_chunk(st, chunk_idx)?
+            dirtied_any = true
         }
         st_lease_check(st)?
         pos += step
     }
     st_finish_mutation(st, fua)?
+    seq_bumped = true
 }
 
 /// Zeroes `[off, off+len)`: full chunks become `.Trim`, partial chunks RMW-zero.
@@ -1195,6 +1342,9 @@ pub fn ChunkState.write_zeroes(st: ChunkState, off: u64, len: u64, fua: bool) ->
     let size = st_current_size(st)
     validate_io_range(size, off, len)?
     let cb = st.chunk_bytes.to_u64()
+    let dirtied_any = false
+    let seq_bumped = false
+    defer if dirtied_any && !seq_bumped { let _ = st_bump_dirty_seq(st) }
     let pos: u64 = 0
     while pos < len {
         let abs = off + pos
@@ -1209,10 +1359,12 @@ pub fn ChunkState.write_zeroes(st: ChunkState, off: u64, len: u64, fua: bool) ->
             let empty: [u8] = []
             st_rmw_chunk(st, chunk_idx, chunk_off, chunk_end, empty, 0, true)?
         }
+        dirtied_any = true
         st_lease_check(st)?
         pos += step
     }
     st_finish_mutation(st, fua)?
+    seq_bumped = true
 }
 
 /// Point-in-time `(dirty_entries, dirty_bytes, dirty_seq, durable_seq)` view.

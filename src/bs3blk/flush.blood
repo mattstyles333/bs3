@@ -28,6 +28,8 @@ priv struct fl_UploadJob {
 /// Argument for one parallel chunk-upload worker thread.
 priv struct fl_UploadArg {
     store: std.sync.Shared<Store>
+    lease: RwLease
+    abort: std.sync.Shared<std.sync.Atomic<bool>>
     vol_uuid: Uuid128
     epoch: u64
     chunk_bytes: u32
@@ -56,6 +58,8 @@ priv struct fl_SliceCommit {
 
 priv fn fl_snapshot_handoff(st: ChunkState) -> st_Slice needs { std.sys.Clock } {
     st_rw_write_lock(st.mutate_rwlock)
+    let locked = true
+    defer if locked { st_rw_write_unlock(st.mutate_rwlock) }
     let items: Vec<st_SliceMeta> = []
     let cb = st.chunk_bytes.to_u64()
     let moved_entries: u64 = 0
@@ -95,13 +99,16 @@ priv fn fl_snapshot_handoff(st: ChunkState) -> st_Slice needs { std.sys.Clock } 
                 let old = b.dirty.remove(k)
                 match move old {
                     .Some(st_DirtyEntry.Data { buf, gen }) => {
-                        b.flushing.insert(k, st_FlushingEntry.Data { buf: move buf, gen })
+                        b.flushing.push_linear(st_FlushingSlot {
+                            chunk_idx: k,
+                            entry: st_FlushingEntry.Data { buf: std.sync.Shared.new<Vec<u8>>(move buf), gen },
+                        })
                         moved_entries += 1
                         moved_bytes += cb
                         out.push(st_SliceMeta { chunk_idx: k, is_data: true, gen })
                     },
                     .Some(st_DirtyEntry.Trim { gen }) => {
-                        b.flushing.insert(k, st_FlushingEntry.Trim { gen })
+                        b.flushing.push_linear(st_FlushingSlot { chunk_idx: k, entry: st_FlushingEntry.Trim { gen } })
                         moved_entries += 1
                         out.push(st_SliceMeta { chunk_idx: k, is_data: false, gen })
                     },
@@ -127,6 +134,7 @@ priv fn fl_snapshot_handoff(st: ChunkState) -> st_Slice needs { std.sys.Clock } 
         }
     }
     st_rw_write_unlock(st.mutate_rwlock)
+    locked = false
     items.sort_by { a, b => a.chunk_idx.cmp(b.chunk_idx) }
     st_Slice { items: move items, seq: slice_seq }
 }
@@ -139,10 +147,16 @@ priv fn fl_advance_durable(st: ChunkState, seq: u64) {
 
 priv fn fl_clear_flushing_and_advance(st: ChunkState, seq: u64) -> () needs { std.sys.Clock } {
     st_rw_write_lock(st.mutate_rwlock)
+    let locked = true
+    defer if locked { st_rw_write_unlock(st.mutate_rwlock) }
     let gi: u64 = 0
     while gi < CHUNK_GATE_COUNT {
         std.sync.Shared.with_mutex(st.gates[gi]) { mut b =>
-            b.flushing.clear()
+            let old = std.mem.replace(mut b.flushing, Vec.new_linear<st_FlushingSlot>())
+            old.drain_with { move slot =>
+                let st_FlushingSlot { chunk_idx: _, entry } = move slot
+                st_release_flushing_entry(move entry)
+            }
         }
         gi += 1
     }
@@ -150,6 +164,7 @@ priv fn fl_clear_flushing_and_advance(st: ChunkState, seq: u64) -> () needs { st
         if seq > c.durable_seq { c.durable_seq = seq }
     }
     st_rw_write_unlock(st.mutate_rwlock)
+    locked = false
 }
 
 /// Bounded failure restoration: merge flushing back into dirty only where no
@@ -159,36 +174,37 @@ priv fn fl_restore_slice(st: ChunkState) -> () needs { std.sys.Clock } {
     let restored_entries: u64 = 0
     let restored_bytes: u64 = 0
     st_rw_write_lock(st.mutate_rwlock)
+    let locked = true
+    defer if locked { st_rw_write_unlock(st.mutate_rwlock) }
     let gi: u64 = 0
     while gi < CHUNK_GATE_COUNT {
         let counts = std.sync.Shared.with_mutex(st.gates[gi]) { mut b =>
             let cnt_e: u64 = 0
             let cnt_b: u64 = 0
-            let keys: Vec<u64> = []
-            for k in b.flushing.keys_view() {
-                keys.push(k)
-            }
-            let ki: u64 = 0
-            while ki < keys.len() {
-                let k = keys[ki]
+            let old = std.mem.replace(mut b.flushing, Vec.new_linear<st_FlushingSlot>())
+            while old.len_linear() > 0 {
+                let .Ok(slot) = try old.pop_linear() else { break }
+                let st_FlushingSlot { chunk_idx: k, entry } = move slot
                 if b.dirty.get_view(k) is .None {
-                    let old = b.flushing.remove(k)
-                    match move old {
-                        .Some(st_FlushingEntry.Data { buf, gen }) => {
-                            b.dirty.insert(k, st_DirtyEntry.Data { buf: move buf, gen })
+                    match move entry {
+                        .Data { buf, gen } => {
+                            let v = st_shared_vec_into_vec(move buf)
+                            b.dirty.insert(k, st_DirtyEntry.Data { buf: move v, gen })
                             cnt_e += 1
                             cnt_b += cb
                         },
-                        .Some(st_FlushingEntry.Trim { gen }) => {
+                        .Trim { gen } => {
                             b.dirty.insert(k, st_DirtyEntry.Trim { gen })
                             cnt_e += 1
                         },
-                        .None => (),
                     }
                 } else {
-                    let _ = b.flushing.remove(k)
+                    st_release_flushing_entry(move entry)
                 }
-                ki += 1
+            }
+            old.drain_with { move slot =>
+                let st_FlushingSlot { chunk_idx: _, entry } = move slot
+                st_release_flushing_entry(move entry)
             }
             (cnt_e, cnt_b)
         }
@@ -201,52 +217,88 @@ priv fn fl_restore_slice(st: ChunkState) -> () needs { std.sys.Clock } {
         c.dirty_bytes += restored_bytes
     }
     st_rw_write_unlock(st.mutate_rwlock)
+    locked = false
 }
 
 priv fn fl_upload_worker(move arg: fl_UploadArg) -> fl_UploadResult needs { base.Outbound, bs3blk.BootClock, std.sys.Clock, std.sys.Random } {
-    let fl_UploadArg { store, vol_uuid, epoch, chunk_bytes, jobs } = move arg
+    let fl_UploadArg { store, lease, abort, vol_uuid, epoch, chunk_bytes, jobs } = move arg
+    defer std.sync.Shared.release_with(move store, { move s => Store.close(move s) })
+    defer RwLease.close(move lease)
+    defer std.sync.Shared.release_atomic(move abort)
     let results: Vec<(u64, ChunkId)> = []
     let ok = true
     let errno: i32 = 0
     let msg = ""
     for job in jobs {
         if ok {
-            let res: Result<ChunkId, BlkErr> = std.sync.Shared.with(store) { s =>
-                try {
-                    Result.Ok(put_immutable_chunk(
-                        s,
-                        vol_uuid,
-                        epoch,
-                        job.seq,
-                        job.buf.view_of(),
-                        chunk_bytes,
-                        DATA_HTTP_TIMEOUT_MS,
-                    )?)
-                } catch {
-                    e => Result.Err(e),
+            let pre: Result<u64, BlkErr> = try {
+                if (std.sync.Shared.with(abort) { a => a.load(.Acquire) }) || lease.is_fenced() {
+                    fail BlkErr { errno: EIO, msg: "chunk upload aborted: lease fenced or sibling failed" }
                 }
+                lease.check_valid()?
+                let now = boottime_ms()?
+                let deadline = lease.deadline_ms()
+                if deadline <= COMPLETION_GUARD_MS || now >= deadline - COMPLETION_GUARD_MS {
+                    lease.trip_fence()
+                    fail BlkErr { errno: EIO, msg: "lease expired during chunk upload" }
+                }
+                let rem = deadline - COMPLETION_GUARD_MS - now
+                if rem == 0 {
+                    fail BlkErr { errno: EIO, msg: "lease deadline exhausted during chunk upload" }
+                }
+                Result.Ok(std.num.min(DATA_HTTP_TIMEOUT_MS, rem))
+            } catch {
+                e => Result.Err(e),
             }
-            match res {
-                .Ok(cid) => results.push((job.chunk_idx, cid)),
+            match pre {
+                .Ok(timeout_ms) => {
+                    let res: Result<ChunkId, BlkErr> = std.sync.Shared.with(store) { s =>
+                        try {
+                            Result.Ok(put_immutable_chunk(
+                                s,
+                                vol_uuid,
+                                epoch,
+                                job.seq,
+                                job.buf.view_of(),
+                                chunk_bytes,
+                                timeout_ms,
+                            )?)
+                        } catch {
+                            e => Result.Err(e),
+                        }
+                    }
+                    match res {
+                        .Ok(cid) => results.push((job.chunk_idx, cid)),
+                        .Err(e) => {
+                            ok = false
+                            errno = if e.errno == 0 { EIO } else { e.errno }
+                            msg = e.msg.clone()
+                            std.sync.Shared.with(abort) { a => a.store(true, .Release) }
+                        },
+                    }
+                },
                 .Err(e) => {
                     ok = false
                     errno = if e.errno == 0 { EIO } else { e.errno }
                     msg = e.msg.clone()
+                    std.sync.Shared.with(abort) { a => a.store(true, .Release) }
                 },
             }
         }
     }
-    std.sync.Shared.release_with(move store, { move s => Store.close(move s) })
     fl_UploadResult { ok, errno, msg, results }
 }
 
 priv fn fl_upload_jobs(
     st: ChunkState,
+    lease: RwLease,
     vol_uuid: Uuid128,
     epoch: u64,
     mut jobs: Map<u64, Vec<fl_UploadJob>>,
 ) -> Map<u64, ChunkId> needs { base.Outbound, bs3blk.BootClock, std.sys.Clock, std.sys.Random, std.sys.Threads } fails { BlkErr } {
     let threads = Vec.new_linear<std.sys.Thread<fl_UploadResult>>()
+    let abort = std.sync.Shared.new_atomic<bool>(false)
+    defer std.sync.Shared.release_atomic(move abort)
     let spawn_failed = false
     let bi: u64 = 0
     while bi < 16 {
@@ -255,6 +307,8 @@ priv fn fl_upload_jobs(
             if !list.is_empty() {
                 let arg = fl_UploadArg {
                     store: std.sync.Shared.share(st.store),
+                    lease: RwLease.clone_handle(lease),
+                    abort: std.sync.Shared.share(abort),
                     vol_uuid,
                     epoch,
                     chunk_bytes: st.chunk_bytes,
@@ -269,7 +323,19 @@ priv fn fl_upload_jobs(
                     .Ok(t) => threads.push_linear(t),
                     .Err(e) => {
                         let failed_arg = e.arg
-                        std.sync.Shared.release_with(move failed_arg.store, { move s => Store.close(move s) })
+                        let fl_UploadArg {
+                            store: failed_store,
+                            lease: failed_lease,
+                            abort: failed_abort,
+                            vol_uuid: _,
+                            epoch: _,
+                            chunk_bytes: _,
+                            jobs: _,
+                        } = move failed_arg
+                        std.sync.Shared.with(failed_abort) { a => a.store(true, .Release) }
+                        std.sync.Shared.release_atomic(move failed_abort)
+                        RwLease.close(move failed_lease)
+                        std.sync.Shared.release_with(move failed_store, { move s => Store.close(move s) })
                         spawn_failed = true
                     },
                 }
@@ -337,9 +403,16 @@ priv fn fl_all_zero(buf: [u8]) -> bool {
 priv fn fl_read_flushing_clone(st: ChunkState, chunk_idx: u64) -> Option<Vec<u8>> {
     let gidx = st_gate_index(chunk_idx)
     std.sync.Shared.with_mutex(st.gates[gidx]) { mut b =>
-        match b.flushing.get_view(chunk_idx) {
-            .Some(.Data { buf, gen: _ }) => .Some(buf.clone()),
-            _ => .None,
+        match st_flushing_find(b.flushing.view_linear(), chunk_idx) {
+            .Some(fi) => match st_flushing_share_data(b.flushing.view_linear(), fi) {
+                .Some(handle) => {
+                    let out = std.sync.Shared.with(handle) { bytes => bytes.clone() }
+                    std.sync.Shared.release(move handle)
+                    Option.Some(out)
+                },
+                .None => Option.None,
+            },
+            .None => Option.None,
         }
     }
 }
@@ -353,6 +426,12 @@ priv fn fl_commit_slice(st: ChunkState, slice: st_Slice) -> fl_SliceCommit needs
     }
     let head = head_snap.head
     let max_chunks = validate_volume_size_eio(head.size_bytes, st.chunk_bytes)?
+    let expected_data_rev = head.data_rev
+    let expected_wal_seq = meta.wal_seq
+    let expected_base_wal_seq = meta.base_wal_seq
+    let expected_base_root = meta.base_root_key.clone()
+    let expected_size_bytes = head.size_bytes
+    let expected_wal_tail_len = meta.wal_tail.len()
     let jobs_by_bucket: Map<u64, Vec<fl_UploadJob>> = Map.new()
     let next_seq: u64 = meta.next_chunk_seq
     let uploaded_flags_base: Vec<fl_WalBuild> = []
@@ -382,7 +461,10 @@ priv fn fl_commit_slice(st: ChunkState, slice: st_Slice) -> fl_SliceCommit needs
         }
         idx += 1
     }
-    let cids = fl_upload_jobs(st, st.vol_uuid, head.epoch, mut jobs_by_bucket)?
+    let cids = match st.lease {
+        .Some(l) => fl_upload_jobs(st, l, st.vol_uuid, head.epoch, mut jobs_by_bucket)?,
+        .None => fail BlkErr { errno: EIO, msg: "flush requires an RW lease" },
+    }
     st_lease_check(st)?
     let wal_entries: Vec<WalEntry> = []
     let wi: u64 = 0
@@ -424,9 +506,12 @@ priv fn fl_commit_slice(st: ChunkState, slice: st_Slice) -> fl_SliceCommit needs
     if compact_now {
         let mut_tail = meta.wal_tail.clone()
         mut_tail.push(new_wal_ref)
+        let tail_len = mut_tail.len()
+        let fold_timeout_ms = std.num.max(60_000u64, (tail_len + 16) * DATA_HTTP_TIMEOUT_MS)
         let key_res: Result<str, BlkErr> = std.sync.Shared.with(st.store) { store =>
             try {
-                Result.Ok(fold_wals_to_root(
+                st_lease_check(st)?
+                let key = fold_wals_to_root(
                     store,
                     st.vol_uuid,
                     head.epoch,
@@ -437,8 +522,10 @@ priv fn fl_commit_slice(st: ChunkState, slice: st_Slice) -> fl_SliceCommit needs
                     st.chunk_bytes,
                     meta.wal_epoch,
                     mut_tail,
-                    DATA_HTTP_TIMEOUT_MS,
-                )?)
+                    fold_timeout_ms,
+                )?
+                st_lease_check(st)?
+                Result.Ok(key)
             } catch {
                 e => Result.Err(e),
             }
@@ -463,6 +550,14 @@ priv fn fl_commit_slice(st: ChunkState, slice: st_Slice) -> fl_SliceCommit needs
         .Some(l) => std.sync.Shared.with(st.store) { store =>
             try {
                 Result.Ok(l.cas_head_with(store, { cur_head =>
+                if cur_head.data_rev != expected_data_rev
+                    || cur_head.wal_seq != expected_wal_seq
+                    || cur_head.base_wal_seq != expected_base_wal_seq
+                    || cur_head.base_root != expected_base_root
+                    || cur_head.size_bytes != expected_size_bytes
+                    || cur_head.wal_tail.len() != expected_wal_tail_len {
+                    fail BlkErr { errno: EIO, msg: "head data lineage changed concurrently" }
+                }
                 HeadDoc {
                     format: cur_head.format,
                     state: cur_head.state.clone(),
@@ -577,7 +672,17 @@ priv fn fl_flush_to_locked(st: ChunkState, target_seq: u64) -> () needs { base.O
         if durable >= target_seq { return }
         let slice = fl_snapshot_handoff(st)
         if slice.items.is_empty() {
-            if slice.seq > durable {
+            let (dirty_entries, dirty_seq, durable_now) = st_cap_view(st)
+            if dirty_entries == 0 {
+                if target_seq > dirty_seq {
+                    fail BlkErr { errno: EINVAL, msg: "flush target_seq exceeds dirty_seq" }
+                }
+                if dirty_seq > durable_now {
+                    fl_advance_durable(st, dirty_seq)
+                }
+                return
+            }
+            if slice.seq > durable_now {
                 fl_advance_durable(st, slice.seq)
             } else {
                 return
@@ -602,6 +707,7 @@ priv fn fl_flush_to_locked(st: ChunkState, target_seq: u64) -> () needs { base.O
 /// Flushes all dirty chunks up to the current `dirty_seq` (durable barrier).
 pub fn flush_all(st: ChunkState) -> () needs { base.Outbound, bs3blk.BootClock, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Threads } fails { BlkErr } {
     st_check_writable_lease(st)?
+    st_cap_ensure_dirty_seq(st)
     let target = st_cap_dirty_seq(st)
     flush_to(st, target)?
     st_lease_check(st)?
@@ -624,10 +730,18 @@ priv fn fl_compact_tail_locked(st: ChunkState) -> () needs { base.Outbound, bs3b
         .Some(l) => l.snapshot_head(),
         .None => fail BlkErr { errno: EIO, msg: "compaction requires an RW lease" },
     }
-    let _ = head_snap
+    let expected_data_rev = head_snap.head.data_rev
+    let expected_wal_seq = meta.wal_seq
+    let expected_base_wal_seq = meta.base_wal_seq
+    let expected_base_root = meta.base_root_key.clone()
+    let expected_size_bytes = head_snap.head.size_bytes
+    let expected_wal_tail_len = meta.wal_tail.len()
+    let tail_len = meta.wal_tail.len()
+    let fold_timeout_ms = std.num.max(60_000u64, (tail_len + 16) * DATA_HTTP_TIMEOUT_MS)
     let key_res: Result<str, BlkErr> = std.sync.Shared.with(st.store) { store =>
         try {
-            Result.Ok(fold_wals_to_root(
+            st_lease_check(st)?
+            let key = fold_wals_to_root(
                 store,
                 st.vol_uuid,
                 head_snap.head.epoch,
@@ -638,8 +752,10 @@ priv fn fl_compact_tail_locked(st: ChunkState) -> () needs { base.Outbound, bs3b
                 st.chunk_bytes,
                 meta.wal_epoch,
                 meta.wal_tail,
-                DATA_HTTP_TIMEOUT_MS,
-            )?)
+                fold_timeout_ms,
+            )?
+            st_lease_check(st)?
+            Result.Ok(key)
         } catch {
             e => Result.Err(e),
         }
@@ -661,6 +777,14 @@ priv fn fl_compact_tail_locked(st: ChunkState) -> () needs { base.Outbound, bs3b
         .Some(l) => std.sync.Shared.with(st.store) { store =>
             try {
                 Result.Ok(l.cas_head_with(store, { cur_head =>
+                if cur_head.data_rev != expected_data_rev
+                    || cur_head.wal_seq != expected_wal_seq
+                    || cur_head.base_wal_seq != expected_base_wal_seq
+                    || cur_head.base_root != expected_base_root
+                    || cur_head.size_bytes != expected_size_bytes
+                    || cur_head.wal_tail.len() != expected_wal_tail_len {
+                    fail BlkErr { errno: EIO, msg: "head data lineage changed concurrently" }
+                }
                 HeadDoc {
                     format: cur_head.format,
                     state: cur_head.state.clone(),
@@ -710,6 +834,7 @@ priv fn fl_compact_tail_locked(st: ChunkState) -> () needs { base.Outbound, bs3b
 /// Flushes all dirty chunks and folds any remaining WAL tail into a fresh root.
 pub fn flush_and_compact(st: ChunkState) -> () needs { base.Outbound, bs3blk.BootClock, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Threads } fails { BlkErr } {
     st_check_writable_lease(st)?
+    st_cap_ensure_dirty_seq(st)
     let target = st_cap_dirty_seq(st)
     std.sync.Shared.with_mutex(st.flush_mu) { mut _u =>
         fl_flush_to_locked(st, target)?
@@ -729,7 +854,13 @@ priv fn fl_resize_locked(st: ChunkState, new_size_bytes: u64) -> HeadSnap needs 
     if new_size_bytes <= old_size {
         fail BlkErr { errno: EINVAL, msg: "online resize only grows the volume" }
     }
-    let _ = validate_volume_size_eio(new_size_bytes, st.chunk_bytes)?
+    let _ = validate_volume_size(new_size_bytes, st.chunk_bytes)?
+    let expected_data_rev = head.data_rev
+    let expected_wal_seq = head.wal_seq
+    let expected_base_wal_seq = head.base_wal_seq
+    let expected_base_root = head.base_root.clone()
+    let expected_size_bytes = head.size_bytes
+    let expected_wal_tail_len = head.wal_tail.len()
     let root_key_res: Result<str, BlkErr> = std.sync.Shared.with(st.store) { store =>
         try {
             Result.Ok(grow_root(
@@ -752,6 +883,14 @@ priv fn fl_resize_locked(st: ChunkState, new_size_bytes: u64) -> HeadSnap needs 
         .Some(l) => std.sync.Shared.with(st.store) { store =>
             try {
                 Result.Ok(l.cas_head_with(store, { cur_head =>
+                if cur_head.data_rev != expected_data_rev
+                    || cur_head.wal_seq != expected_wal_seq
+                    || cur_head.base_wal_seq != expected_base_wal_seq
+                    || cur_head.base_root != expected_base_root
+                    || cur_head.size_bytes != expected_size_bytes
+                    || cur_head.wal_tail.len() != expected_wal_tail_len {
+                    fail BlkErr { errno: EIO, msg: "head data lineage changed concurrently" }
+                }
                 HeadDoc {
                     format: cur_head.format,
                     state: cur_head.state.clone(),
@@ -783,12 +922,15 @@ priv fn fl_resize_locked(st: ChunkState, new_size_bytes: u64) -> HeadSnap needs 
     }
     let cas_snap = cas?
     st_rw_write_lock(st.mutate_rwlock)
+    let locked = true
+    defer if locked { st_rw_write_unlock(st.mutate_rwlock) }
     std.sync.Shared.with_mutex(st.committed) { mut c =>
         c.base_root_key = new_root_key.clone()
         c.base_root.size_bytes = new_size_bytes
     }
     std.sync.Shared.with(st.size_bytes) { a => a.store(new_size_bytes, .Release) }
     st_rw_write_unlock(st.mutate_rwlock)
+    locked = false
     st_lease_check(st)?
     cas_snap
 }
