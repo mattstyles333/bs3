@@ -1,0 +1,26 @@
+Package {
+    name: "ublk"
+    version: "0.1.0"
+    /// Raw Linux `io_uring` + `ublk` UAPI shim (`c/ublk_uring.c`); zero external C library dependencies.
+    ffi: Ffi {
+        symbols: [
+            "bs3_ublk_abi_check",
+            "bs3_ublk_last_errno",
+            "bs3_ublk_ctrl_open",
+            "bs3_ublk_ctrl_close",
+            "bs3_ublk_add_dev",
+            "bs3_ublk_set_params",
+            "bs3_ublk_start_dev",
+            "bs3_ublk_stop_dev",
+            "bs3_ublk_del_dev",
+            "bs3_ublk_queue_open",
+            "bs3_ublk_queue_wait",
+            "bs3_ublk_queue_read_buf",
+            "bs3_ublk_queue_write_buf",
+            "bs3_ublk_queue_commit",
+            "bs3_ublk_queue_close",
+        ]
+        linux: Link { c_sources: ["c/ublk_uring.c"] }
+    }
+    deps: [Dep { name: "base" }]
+}

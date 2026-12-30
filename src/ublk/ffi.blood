@@ -1,0 +1,219 @@
+namespace ublk
+
+/// Operation codes from `<linux/ublk_cmd.h>`.
+pub const OP_READ: u8 = 0
+pub const OP_WRITE: u8 = 1
+pub const OP_FLUSH: u8 = 2
+pub const OP_DISCARD: u8 = 3
+pub const OP_WRITE_ZEROES: u8 = 5
+
+/// `ublksrv_io_desc` flags (already shifted right by 8 by `ublksrv_get_flags`).
+/// Note: `UBLK_IO_F_FUA` is `(1 << 13)` in `op_flags`, so `>> 8` is `(1 << 5) = 32`.
+pub const FUA: u32 = 32
+
+/// `ublk_param_basic.attrs` flags from `<linux/ublk_cmd.h>`.
+pub const ATTR_READ_ONLY: u32 = 1
+pub const ATTR_VOLATILE_CACHE: u32 = 4
+pub const ATTR_FUA: u32 = 8
+
+/// Serialized wire length of `IoReq` written by `bs3_ublk_queue_wait`.
+pub const IO_REQ_WIRE_LEN: u64 = 24
+
+/// Linux errno returned by `Ctrl`/`Queue` operations.
+@derive(Copy, std.Show)
+pub struct UblkErr {
+    pub errno: i32
+}
+
+/// Parameters passed to `Ctrl.set_params` (`UBLK_U_CMD_SET_PARAMS`).
+@derive(Copy)
+pub struct UblkParams {
+    pub dev_sectors: u64
+    pub logical_bs_shift: u32
+    pub physical_bs_shift: u32
+    pub io_opt_shift: u32
+    pub max_sectors: u32
+    pub attrs: u32
+    pub discard_granularity: u32
+    pub max_discard_sectors: u32
+    pub max_write_zeroes_sectors: u32
+}
+
+/// Decoded request descriptor returned by `Queue.wait`.
+@derive(Copy, std.Show)
+pub struct IoReq {
+    pub tag: u16
+    pub op: u8
+    pub flags: u32
+    pub start_sector: u64
+    pub nr_sectors: u32
+    pub cqe_res: i32
+}
+
+/// Raw C FFI bindings to `c/ublk_uring.c`.
+pub shareable extern service UblkSys {
+    fn abi_check() -> i32 = "bs3_ublk_abi_check"
+    fn last_errno() -> i32 = "bs3_ublk_last_errno"
+    fn ctrl_open() -> u64 = "bs3_ublk_ctrl_open"
+    fn ctrl_close(ctrl: u64) = "bs3_ublk_ctrl_close"
+    fn add_dev(ctrl: u64, dev_id: i32, nr_hw_queues: u16, queue_depth: u16, max_io_buf_bytes: u32, flags: u64, @ptr mut out_dev_id: [u8]) -> i32 fails { std.os.Errno } = "bs3_ublk_add_dev"
+    fn set_params(ctrl: u64, dev_id: i32, dev_sectors: u64, logical_bs_shift: u32, physical_bs_shift: u32, io_opt_shift: u32, max_sectors: u32, attrs: u32, discard_granularity: u32, max_discard_sectors: u32, max_write_zeroes_sectors: u32) -> i32 fails { std.os.Errno } = "bs3_ublk_set_params"
+    fn start_dev(ctrl: u64, dev_id: i32, daemon_pid: i32) -> i32 fails { std.os.Errno } = "bs3_ublk_start_dev"
+    fn stop_dev(ctrl: u64, dev_id: i32) -> i32 fails { std.os.Errno } = "bs3_ublk_stop_dev"
+    fn del_dev(ctrl: u64, dev_id: i32) -> i32 fails { std.os.Errno } = "bs3_ublk_del_dev"
+    fn queue_open(dev_id: i32, q_id: u16, queue_depth: u16, max_io_buf_bytes: u32) -> u64 = "bs3_ublk_queue_open"
+    fn queue_wait(q: u64, @ptr mut out_req: [u8], out_len: u64) -> i32 fails { std.os.Errno } = "bs3_ublk_queue_wait"
+    fn queue_read_buf(q: u64, tag: u16, @ptr mut dst: [u8], len: u64) -> i32 fails { std.os.Errno } = "bs3_ublk_queue_read_buf"
+    fn queue_write_buf(q: u64, tag: u16, @ptr src: [u8], len: u64) -> i32 fails { std.os.Errno } = "bs3_ublk_queue_write_buf"
+    fn queue_commit(q: u64, tag: u16, result: i32) -> i32 fails { std.os.Errno } = "bs3_ublk_queue_commit"
+    fn queue_close(q: u64) = "bs3_ublk_queue_close"
+}
+
+/// Runs the pure-C ABI layout and constant check. Returns `0` when all Linux UAPI invariants hold.
+pub fn abi_check() -> i32 needs { UblkSys } {
+    UblkSys.abi_check()
+}
+
+/// Handle to `/dev/ublk-control` and its SQE128 `io_uring` control ring.
+pub struct Ctrl {
+    handle: u64
+}
+
+pub fn Ctrl.open() -> Ctrl needs { UblkSys } fails { UblkErr } {
+    let ptr = UblkSys.ctrl_open()
+    if ptr == 0 {
+        let code = UblkSys.last_errno()
+        fail UblkErr { errno: if code > 0 { code } else { 5 } }
+    }
+    Ctrl { handle: ptr }
+}
+
+pub fn Ctrl.add_dev(ctrl: Ctrl, dev_id: i32, nr_hw_queues: u16, queue_depth: u16, max_io_buf_bytes: u32, flags: u64) -> i32 needs { UblkSys } fails { UblkErr } {
+    let out = std.bytes.Bytes.zeroed(4)
+    let mut_out = out.slice_mut(0, 4)
+    let r = try UblkSys.add_dev(ctrl.handle, dev_id, nr_hw_queues, queue_depth, max_io_buf_bytes, flags, mut mut_out)
+    match r {
+        .Ok(_) => std.bytes.load_u32_le(out.view_of(), 0).to_i32(),
+        .Err(std.os.Errno { code }) => fail UblkErr { errno: code },
+    }
+}
+
+pub fn Ctrl.set_params(ctrl: Ctrl, dev_id: i32, p: UblkParams) needs { UblkSys } fails { UblkErr } {
+    let r = try UblkSys.set_params(
+        ctrl.handle,
+        dev_id,
+        p.dev_sectors,
+        p.logical_bs_shift,
+        p.physical_bs_shift,
+        p.io_opt_shift,
+        p.max_sectors,
+        p.attrs,
+        p.discard_granularity,
+        p.max_discard_sectors,
+        p.max_write_zeroes_sectors,
+    )
+    match r {
+        .Ok(_) => {}
+        .Err(std.os.Errno { code }) => fail UblkErr { errno: code },
+    }
+}
+
+pub fn Ctrl.start_dev(ctrl: Ctrl, dev_id: i32, daemon_pid: i32) needs { UblkSys } fails { UblkErr } {
+    let r = try UblkSys.start_dev(ctrl.handle, dev_id, daemon_pid)
+    match r {
+        .Ok(_) => {}
+        .Err(std.os.Errno { code }) => fail UblkErr { errno: code },
+    }
+}
+
+pub fn Ctrl.stop_dev(ctrl: Ctrl, dev_id: i32) needs { UblkSys } fails { UblkErr } {
+    let r = try UblkSys.stop_dev(ctrl.handle, dev_id)
+    match r {
+        .Ok(_) => {}
+        .Err(std.os.Errno { code }) => fail UblkErr { errno: code },
+    }
+}
+
+pub fn Ctrl.del_dev(ctrl: Ctrl, dev_id: i32) needs { UblkSys } fails { UblkErr } {
+    let r = try UblkSys.del_dev(ctrl.handle, dev_id)
+    match r {
+        .Ok(_) => {}
+        .Err(std.os.Errno { code }) => fail UblkErr { errno: code },
+    }
+}
+
+pub fn Ctrl.close(move ctrl: Ctrl) needs { UblkSys } {
+    if ctrl.handle != 0 {
+        UblkSys.ctrl_close(ctrl.handle)
+    }
+}
+
+/// Handle to one `/dev/ublkc<dev_id>` queue ring and its page-aligned tag buffers.
+pub struct Queue {
+    handle: u64
+}
+
+pub fn Queue.open(dev_id: i32, q_id: u16, queue_depth: u16, max_io_buf_bytes: u32) -> Queue needs { UblkSys } fails { UblkErr } {
+    let ptr = UblkSys.queue_open(dev_id, q_id, queue_depth, max_io_buf_bytes)
+    if ptr == 0 {
+        let code = UblkSys.last_errno()
+        fail UblkErr { errno: if code > 0 { code } else { 5 } }
+    }
+    Queue { handle: ptr }
+}
+
+/// Waits for the next I/O request CQE. Returns `None` on `UBLK_IO_RES_ABORT` teardown.
+pub fn Queue.wait(q: Queue) -> Option<IoReq> needs { UblkSys } fails { UblkErr } {
+    let raw = std.bytes.Bytes.zeroed(IO_REQ_WIRE_LEN)
+    let mut_raw = raw.slice_mut(0, IO_REQ_WIRE_LEN)
+    let r = try UblkSys.queue_wait(q.handle, mut mut_raw, IO_REQ_WIRE_LEN)
+    match r {
+        .Ok(rc) => {
+            if rc == 0 {
+                .None
+            } else {
+                let v = raw.view_of()
+                let tag = std.bytes.load_u16_le(v, 0)
+                let op = v[2]
+                let flags = std.bytes.load_u32_le(v, 4)
+                let start_sector = std.bytes.load_u64_le(v, 8)
+                let nr_sectors = std.bytes.load_u32_le(v, 16)
+                let cqe_res = std.bytes.load_u32_le(v, 20).to_i32()
+                .Some(IoReq { tag, op, flags, start_sector, nr_sectors, cqe_res })
+            }
+        }
+        .Err(std.os.Errno { code }) => fail UblkErr { errno: code },
+    }
+}
+
+pub fn Queue.read_buf(q: Queue, tag: u16, mut dst: [u8]) needs { UblkSys } fails { UblkErr } {
+    let n = dst.len()
+    let r = try UblkSys.queue_read_buf(q.handle, tag, mut dst, n)
+    match r {
+        .Ok(_) => {}
+        .Err(std.os.Errno { code }) => fail UblkErr { errno: code },
+    }
+}
+
+pub fn Queue.write_buf(q: Queue, tag: u16, src: [u8]) needs { UblkSys } fails { UblkErr } {
+    let n = src.len()
+    let r = try UblkSys.queue_write_buf(q.handle, tag, src, n)
+    match r {
+        .Ok(_) => {}
+        .Err(std.os.Errno { code }) => fail UblkErr { errno: code },
+    }
+}
+
+pub fn Queue.commit(q: Queue, tag: u16, result: i32) needs { UblkSys } fails { UblkErr } {
+    let r = try UblkSys.queue_commit(q.handle, tag, result)
+    match r {
+        .Ok(_) => {}
+        .Err(std.os.Errno { code }) => fail UblkErr { errno: code },
+    }
+}
+
+pub fn Queue.close(move q: Queue) needs { UblkSys } {
+    if q.handle != 0 {
+        UblkSys.queue_close(q.handle)
+    }
+}
