@@ -1,0 +1,1209 @@
+namespace bs3blk
+
+// ---------------------------------------------------------------------------
+// Shared deadline, store, decode, and fence helpers (all private names snap_*).
+// ---------------------------------------------------------------------------
+
+priv fn snap_budget(deadline_ms: u64) -> CasBudget {
+    CasBudget {
+        deadline_ms,
+        max_retry_window_ms: 6_000,
+        per_req_timeout_ms: HEAD_HTTP_TIMEOUT_MS,
+    }
+}
+
+priv fn snap_get(
+    store: Store,
+    rel_key: str,
+    deadline_ms: u64,
+) -> GetOutcome needs { base.Outbound, bs3blk.BootClock, std.sys.Clock } fails { BlkErr } {
+    let rem = manifest_remaining(deadline_ms)?
+    let got = try { store.get(rel_key, rem)? } catch {
+        BlkErr { msg, .. } => fail BlkErr { errno: EIO, msg },
+    }
+    let after = boottime_ms()?
+    if after > deadline_ms {
+        fail BlkErr { errno: EIO, msg: "GET past deadline" }
+    }
+    got
+}
+
+priv fn snap_list_all(
+    store: Store,
+    rel_prefix: str,
+    deadline_ms: u64,
+) -> Vec<ListEntry> needs { base.Outbound, bs3blk.BootClock, std.sys.Clock } fails { BlkErr } {
+    let rem = manifest_remaining(deadline_ms)?
+    let entries = try { store.list_all(rel_prefix, rem)? } catch {
+        BlkErr { msg, .. } => fail BlkErr { errno: EIO, msg },
+    }
+    let after = boottime_ms()?
+    if after > deadline_ms {
+        fail BlkErr { errno: EIO, msg: "LIST past deadline" }
+    }
+    entries
+}
+
+priv fn snap_decode_name(body: [u8]) -> NameDoc fails { BlkErr } {
+    try { decode_name_doc(body)? } catch {
+        BlkErr { msg, .. } => fail BlkErr { errno: EIO, msg },
+    }
+}
+
+priv fn snap_decode_head(body: [u8]) -> HeadDoc fails { BlkErr } {
+    try { decode_head_doc(body)? } catch {
+        BlkErr { msg, .. } => fail BlkErr { errno: EIO, msg },
+    }
+}
+
+priv fn snap_decode_snap(body: [u8]) -> SnapDoc fails { BlkErr } {
+    try { decode_snap_doc(body)? } catch {
+        BlkErr { msg, .. } => fail BlkErr { errno: EIO, msg },
+    }
+}
+
+priv fn snap_decode_pin(body: [u8]) -> PinDoc fails { BlkErr } {
+    try { decode_pin_doc(body)? } catch {
+        BlkErr { msg, .. } => fail BlkErr { errno: EIO, msg },
+    }
+}
+
+priv fn snap_encode_head(doc: HeadDoc) -> Vec<u8> fails { BlkErr } {
+    try { encode_head_doc(doc)? } catch {
+        BlkErr { msg, .. } => fail BlkErr { errno: EIO, msg },
+    }
+}
+
+priv fn snap_encode_snap(doc: SnapDoc) -> Vec<u8> fails { BlkErr } {
+    try { encode_snap_doc(doc)? } catch {
+        BlkErr { msg, .. } => fail BlkErr { errno: EIO, msg },
+    }
+}
+
+priv fn snap_encode_pin(doc: PinDoc) -> Vec<u8> fails { BlkErr } {
+    try { encode_pin_doc(doc)? } catch {
+        BlkErr { msg, .. } => fail BlkErr { errno: EIO, msg },
+    }
+}
+
+priv fn snap_unreg(
+    store: Store,
+    ticket: FenceTicket,
+    deadline_ms: u64,
+) -> () needs { base.Outbound, bs3blk.BootClock, std.sys.Clock, std.sys.Random } fails { BlkErr } {
+    let rem = manifest_remaining(deadline_ms)?
+    fence_unregister(store, ticket, rem)?
+}
+
+priv fn snap_finish_cas(
+    store: Store,
+    ticket: FenceTicket,
+    deadline_ms: u64,
+    outcome: CasOutcome,
+    conflict_errno: i32,
+    conflict_msg: str,
+) -> () needs { base.Outbound, bs3blk.BootClock, std.sys.Clock, std.sys.Random } fails { BlkErr } {
+    match outcome {
+        .Committed { .. } => {
+            snap_unreg(store, ticket, deadline_ms)?
+            ()
+        },
+        .Conflict => {
+            snap_unreg(store, ticket, deadline_ms)?
+            fail BlkErr { errno: conflict_errno, msg: conflict_msg.clone() }
+        },
+        .Rejected { errno, msg, .. } => {
+            snap_unreg(store, ticket, deadline_ms)?
+            let final_errno = if errno == 0 { EIO } else { errno }
+            fail BlkErr { errno: final_errno, msg: msg.clone() }
+        },
+        .Uncertain { msg } => {
+            fail BlkErr { errno: EIO, msg: "conditional write outcome uncertain: $msg" }
+        },
+    }
+}
+
+priv fn snap_resolve_active_name(
+    store: Store,
+    vol_name: str,
+    deadline_ms: u64,
+) -> (str, Uuid128) needs { base.Outbound, bs3blk.BootClock, std.sys.Clock } fails { BlkErr } {
+    let key = name_doc_key("", vol_name)
+    let got = snap_get(store, key, deadline_ms)?
+    let body = match got {
+        .NotFound => fail BlkErr { errno: ENOENT, msg: "volume name not found" },
+        .Found { body, etag: _ } => body,
+    }
+    let doc = snap_decode_name(body.view_of())?
+    if doc.name != vol_name {
+        fail BlkErr { errno: EIO, msg: "name doc name does not match key" }
+    }
+    if doc.state != "active" {
+        fail BlkErr { errno: ENOENT, msg: "volume name is not active" }
+    }
+    let uuid = try { Uuid128.from_hex(doc.vol_uuid)? } catch {
+        BlkErr { msg, .. } => fail BlkErr { errno: EIO, msg },
+    }
+    (doc.vol_uuid.clone(), uuid)
+}
+
+// ---------------------------------------------------------------------------
+// Snapshot create (O(1)).
+// ---------------------------------------------------------------------------
+
+/// Creates a point-in-time snapshot descriptor in O(1), pinning the current
+/// active head's `(base_root, wal_epoch, wal_tail)`.
+pub fn snapshot_create(
+    store: Store,
+    vol_name: str,
+    snap_name: str,
+    now_wall_ms: u64,
+    timeout_ms: u64,
+) -> SnapDoc needs { base.Outbound, bs3blk.BootClock, std.sys.Clock, std.sys.Random } fails { BlkErr } {
+    if !valid_name(vol_name) || !valid_name(snap_name) {
+        fail BlkErr { errno: EINVAL, msg: "invalid volume or snapshot name" }
+    }
+    let deadline_ms = manifest_timeout_deadline(timeout_ms)?
+    let (vol_uuid_hex, vol_uuid) = snap_resolve_active_name(store, vol_name, deadline_ms)?
+    let snap_key = snap_doc_key("", vol_uuid, snap_name)
+    let rem0 = manifest_remaining(deadline_ms)?
+    let ticket = fence_begin_preparing(
+        store,
+        "snapshot_create",
+        vol_uuid_hex.clone(),
+        "",
+        "",
+        snap_name.clone(),
+        snap_key.clone(),
+        now_wall_ms,
+        rem0,
+    )?
+
+    // Re-read the name mapping after fence registration; it must still be active.
+    let name_got = try { snap_get(store, name_doc_key("", vol_name), deadline_ms)? } catch {
+        BlkErr { errno, msg } => {
+            snap_unreg(store, ticket, deadline_ms)?
+            fail BlkErr { errno, msg }
+        },
+    }
+    let name_doc = match name_got {
+        .NotFound => {
+            snap_unreg(store, ticket, deadline_ms)?
+            fail BlkErr { errno: ENOENT, msg: "volume name disappeared" }
+        },
+        .Found { body, etag: _ } => {
+            let d = try { snap_decode_name(body.view_of())? } catch {
+                BlkErr { errno, msg } => {
+                    snap_unreg(store, ticket, deadline_ms)?
+                    fail BlkErr { errno, msg }
+                },
+            }
+            d
+        },
+    }
+    if name_doc.state != "active" || name_doc.name != vol_name || name_doc.vol_uuid != vol_uuid_hex {
+        snap_unreg(store, ticket, deadline_ms)?
+        fail BlkErr { errno: ENOENT, msg: "volume is no longer active" }
+    }
+
+    let head_key = head_doc_key("", vol_uuid)
+    let head_got = try { snap_get(store, head_key, deadline_ms)? } catch {
+        BlkErr { errno, msg } => {
+            snap_unreg(store, ticket, deadline_ms)?
+            fail BlkErr { errno, msg }
+        },
+    }
+    let head = match head_got {
+        .NotFound => {
+            snap_unreg(store, ticket, deadline_ms)?
+            fail BlkErr { errno: ENOENT, msg: "volume head not found" }
+        },
+        .Found { body, etag: _ } => {
+            let h = try { snap_decode_head(body.view_of())? } catch {
+                BlkErr { errno, msg } => {
+                    snap_unreg(store, ticket, deadline_ms)?
+                    fail BlkErr { errno, msg }
+                },
+            }
+            h
+        },
+    }
+    if head.state != "active" || head.uuid != vol_uuid_hex {
+        snap_unreg(store, ticket, deadline_ms)?
+        fail BlkErr { errno: EIO, msg: "volume head is not active" }
+    }
+
+    let snap_got = try { snap_get(store, snap_key.clone(), deadline_ms)? } catch {
+        BlkErr { errno, msg } => {
+            snap_unreg(store, ticket, deadline_ms)?
+            fail BlkErr { errno, msg }
+        },
+    }
+    let spec: (u64, str, str) = match snap_got {
+        .NotFound => (1u64, "if_none_match", ""),
+        .Found { body, etag } => {
+            let old = try { snap_decode_snap(body.view_of())? } catch {
+                BlkErr { errno, msg } => {
+                    snap_unreg(store, ticket, deadline_ms)?
+                    fail BlkErr { errno, msg }
+                },
+            }
+            if old.state == "active" {
+                snap_unreg(store, ticket, deadline_ms)?
+                fail BlkErr { errno: EEXIST, msg: "snapshot already exists" }
+            }
+            if old.state == "deleted" {
+                if old.snap_name != snap_name || old.vol_uuid != vol_uuid_hex {
+                    snap_unreg(store, ticket, deadline_ms)?
+                    fail BlkErr { errno: EIO, msg: "deleted snapshot identity mismatch" }
+                }
+            } else if old.state != "aborted" {
+                snap_unreg(store, ticket, deadline_ms)?
+                fail BlkErr { errno: EIO, msg: "invalid snapshot state" }
+            }
+            if old.gen == std.u64.MAX {
+                snap_unreg(store, ticket, deadline_ms)?
+                fail BlkErr { errno: EIO, msg: "snapshot gen overflow" }
+            }
+            (old.gen + 1, "if_match", etag)
+        },
+    }
+    let gen = spec.0
+    let cond_mode = spec.1
+    let if_match = spec.2
+
+    let commit_id = rand_commit_id()
+    let snap_doc = SnapDoc {
+        format: FORMAT_VERSION,
+        gen,
+        state: "active",
+        snap_name: snap_name.clone(),
+        vol_uuid: vol_uuid_hex.clone(),
+        vol_name: vol_name.clone(),
+        size_bytes: head.size_bytes,
+        chunk_bytes: head.chunk_bytes,
+        base_root: head.base_root.clone(),
+        wal_epoch: head.wal_epoch,
+        wal_tail: head.wal_tail.clone(),
+        commit_id: commit_id.clone(),
+        created_ms: now_wall_ms,
+    }
+    let body = try { snap_encode_snap(snap_doc.clone())? } catch {
+        BlkErr { errno, msg } => {
+            snap_unreg(store, ticket, deadline_ms)?
+            fail BlkErr { errno, msg }
+        },
+    }
+    let rem1 = manifest_remaining(deadline_ms)?
+    let ticket2 = fence_set_committing(
+        store,
+        ticket,
+        snap_key.clone(),
+        cond_mode.clone(),
+        if_match.clone(),
+        commit_id.clone(),
+        rem1,
+    )?
+
+    let none: Option<std.sync.Shared<std.sync.Atomic<bool>>> = Option.None
+    defer match move none {
+        .None => (),
+        .Some(f) => std.sync.Shared.release(move f),
+    }
+    let outcome = if cond_mode == "if_none_match" {
+        cas_put_if_none_match(
+            store,
+            snap_key,
+            body,
+            commit_id,
+            snap_budget(deadline_ms),
+            none,
+            CasMatch.Snap(snap_doc.clone()),
+        )?
+    } else {
+        cas_put_if_match(
+            store,
+            snap_key,
+            if_match,
+            body,
+            commit_id,
+            snap_budget(deadline_ms),
+            none,
+            CasMatch.Snap(snap_doc.clone()),
+        )?
+    }
+    let conflict_errno = if cond_mode == "if_none_match" { EEXIST } else { EBUSY }
+    let conflict_msg = if cond_mode == "if_none_match" {
+        "snapshot already exists"
+    } else {
+        "snapshot changed concurrently"
+    }
+    snap_finish_cas(store, ticket2, deadline_ms, outcome, conflict_errno, conflict_msg)?
+    snap_doc
+}
+
+// ---------------------------------------------------------------------------
+// Snapshot list.
+// ---------------------------------------------------------------------------
+
+/// Lists active snapshots for an active volume, sorted by snapshot name.
+pub fn snapshot_list(
+    store: Store,
+    vol_name: str,
+    timeout_ms: u64,
+) -> Vec<SnapDoc> needs { base.Outbound, bs3blk.BootClock, std.sys.Clock } fails { BlkErr } {
+    if !valid_name(vol_name) {
+        fail BlkErr { errno: EINVAL, msg: "invalid volume name" }
+    }
+    let deadline_ms = manifest_timeout_deadline(timeout_ms)?
+    let (vol_uuid_hex, _u) = snap_resolve_active_name(store, vol_name, deadline_ms)?
+    let prefix = "snapshots/${vol_uuid_hex}/"
+    let entries = snap_list_all(store, prefix, deadline_ms)?
+    let out: Vec<SnapDoc> = []
+    let i: u64 = 0
+    while i < entries.len() {
+        let key = entries[i].rel_key.clone()
+        let got = snap_get(store, key, deadline_ms)?
+        let body = match got {
+            .NotFound => fail BlkErr { errno: EIO, msg: "listed snapshot disappeared" },
+            .Found { body, etag: _ } => body,
+        }
+        let snap = snap_decode_snap(body.view_of())?
+        if snap.state == "active" {
+            if snap.vol_uuid != vol_uuid_hex {
+                fail BlkErr { errno: EIO, msg: "snapshot vol_uuid mismatch" }
+            }
+            out.push(snap)
+        }
+        i += 1
+    }
+    out.sort_by { a, b => a.snap_name.cmp(b.snap_name) }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Snapshot remove (persistent tombstone; active-pin protected).
+// ---------------------------------------------------------------------------
+
+/// Tombstones an active snapshot descriptor, refusing `EBUSY` while any
+/// `state == "active"` pin exists below `snap_pins/<vol_uuid>/<snap_name>/`.
+pub fn snapshot_rm(
+    store: Store,
+    vol_name: str,
+    snap_name: str,
+    now_wall_ms: u64,
+    timeout_ms: u64,
+) -> () needs { base.Outbound, bs3blk.BootClock, std.sys.Clock, std.sys.Random } fails { BlkErr } {
+    if !valid_name(vol_name) || !valid_name(snap_name) {
+        fail BlkErr { errno: EINVAL, msg: "invalid volume or snapshot name" }
+    }
+    let deadline_ms = manifest_timeout_deadline(timeout_ms)?
+    let (vol_uuid_hex, vol_uuid) = snap_resolve_active_name(store, vol_name, deadline_ms)?
+    let snap_key = snap_doc_key("", vol_uuid, snap_name)
+    let rem0 = manifest_remaining(deadline_ms)?
+    let ticket = fence_begin_preparing(
+        store,
+        "snapshot_rm",
+        vol_uuid_hex.clone(),
+        "",
+        "",
+        snap_name.clone(),
+        snap_key.clone(),
+        now_wall_ms,
+        rem0,
+    )?
+
+    let snap_got = try { snap_get(store, snap_key.clone(), deadline_ms)? } catch {
+        BlkErr { errno, msg } => {
+            snap_unreg(store, ticket, deadline_ms)?
+            fail BlkErr { errno, msg }
+        },
+    }
+    let old = match snap_got {
+        .NotFound => {
+            snap_unreg(store, ticket, deadline_ms)?
+            fail BlkErr { errno: ENOENT, msg: "snapshot not found" }
+        },
+        .Found { body, etag } => {
+            let d = try { snap_decode_snap(body.view_of())? } catch {
+                BlkErr { errno, msg } => {
+                    snap_unreg(store, ticket, deadline_ms)?
+                    fail BlkErr { errno, msg }
+                },
+            }
+            if d.state != "active" {
+                snap_unreg(store, ticket, deadline_ms)?
+                fail BlkErr { errno: ENOENT, msg: "snapshot is not active" }
+            }
+            if d.snap_name != snap_name || d.vol_uuid != vol_uuid_hex {
+                snap_unreg(store, ticket, deadline_ms)?
+                fail BlkErr { errno: EIO, msg: "snapshot identity mismatch" }
+            }
+            // Stash the snapshot ETag by pairing it with the decoded document below.
+            (d, etag)
+        },
+    }
+    let old_snap = old.0
+    let snap_etag = old.1
+
+    let pin_prefix = "snap_pins/${vol_uuid_hex}/${snap_name}/"
+    let pin_entries = try { snap_list_all(store, pin_prefix, deadline_ms)? } catch {
+        BlkErr { errno, msg } => {
+            snap_unreg(store, ticket, deadline_ms)?
+            fail BlkErr { errno, msg }
+        },
+    }
+    let active_pins: u64 = 0
+    let i: u64 = 0
+    while i < pin_entries.len() {
+        let key = pin_entries[i].rel_key.clone()
+        let got = try { snap_get(store, key, deadline_ms)? } catch {
+            BlkErr { errno, msg } => {
+                snap_unreg(store, ticket, deadline_ms)?
+                fail BlkErr { errno, msg }
+            },
+        }
+        let body = match got {
+            .NotFound => {
+                snap_unreg(store, ticket, deadline_ms)?
+                fail BlkErr { errno: EIO, msg: "listed pin disappeared" }
+            },
+            .Found { body, etag: _ } => body,
+        }
+        let pin = try { snap_decode_pin(body.view_of())? } catch {
+            BlkErr { errno, msg } => {
+                snap_unreg(store, ticket, deadline_ms)?
+                fail BlkErr { errno, msg }
+            },
+        }
+        if pin.state == "active" {
+            if pin.vol_uuid != vol_uuid_hex || pin.snap_name != snap_name {
+                snap_unreg(store, ticket, deadline_ms)?
+                fail BlkErr { errno: EIO, msg: "active pin identity mismatch" }
+            }
+            active_pins += 1
+        }
+        i += 1
+    }
+    if active_pins > 0 {
+        snap_unreg(store, ticket, deadline_ms)?
+        fail BlkErr { errno: EBUSY, msg: "snapshot has active pins" }
+    }
+    if old_snap.gen == std.u64.MAX {
+        snap_unreg(store, ticket, deadline_ms)?
+        fail BlkErr { errno: EIO, msg: "snapshot gen overflow" }
+    }
+
+    let commit_id = rand_commit_id()
+    let deleted_doc = SnapDoc {
+        format: FORMAT_VERSION,
+        gen: old_snap.gen + 1,
+        state: "deleted",
+        snap_name: old_snap.snap_name.clone(),
+        vol_uuid: old_snap.vol_uuid.clone(),
+        vol_name: old_snap.vol_name.clone(),
+        size_bytes: old_snap.size_bytes,
+        chunk_bytes: old_snap.chunk_bytes,
+        base_root: "",
+        wal_epoch: old_snap.wal_epoch,
+        wal_tail: [],
+        commit_id: commit_id.clone(),
+        created_ms: old_snap.created_ms,
+    }
+    let body = try { snap_encode_snap(deleted_doc.clone())? } catch {
+        BlkErr { errno, msg } => {
+            snap_unreg(store, ticket, deadline_ms)?
+            fail BlkErr { errno, msg }
+        },
+    }
+    let rem1 = manifest_remaining(deadline_ms)?
+    let ticket2 = fence_set_committing(
+        store,
+        ticket,
+        snap_key.clone(),
+        "if_match",
+        snap_etag.clone(),
+        commit_id.clone(),
+        rem1,
+    )?
+    let none: Option<std.sync.Shared<std.sync.Atomic<bool>>> = Option.None
+    defer match move none {
+        .None => (),
+        .Some(f) => std.sync.Shared.release(move f),
+    }
+    let outcome = cas_put_if_match(
+        store,
+        snap_key,
+        snap_etag,
+        body,
+        commit_id,
+        snap_budget(deadline_ms),
+        none,
+        CasMatch.Snap(deleted_doc.clone()),
+    )?
+    snap_finish_cas(store, ticket2, deadline_ms, outcome, EBUSY, "snapshot changed concurrently")?
+}
+
+// ---------------------------------------------------------------------------
+// Clone (O(1) empty-tail, WAL fold non-empty-tail).
+// ---------------------------------------------------------------------------
+
+priv fn snap_tombstone_staging_eexist(
+    store: Store,
+    ticket: FenceTicket,
+    head_key: str,
+    staging: HeadDoc,
+    staging_etag: str,
+    deadline_ms: u64,
+) -> () needs { base.Outbound, bs3blk.BootClock, std.sys.Clock, std.sys.Random } fails { BlkErr } {
+    let tomb_cid = rand_commit_id()
+    let tomb = HeadDoc {
+        format: FORMAT_VERSION,
+        state: "deleted",
+        uuid: staging.uuid.clone(),
+        name: staging.name.clone(),
+        size_bytes: staging.size_bytes,
+        chunk_bytes: staging.chunk_bytes,
+        epoch: staging.epoch,
+        rev: staging.rev + 1,
+        data_rev: staging.data_rev + 1,
+        commit_id: tomb_cid.clone(),
+        holder: "",
+        lease_ttl_ms: staging.lease_ttl_ms,
+        base_root: "",
+        base_wal_seq: 0,
+        wal_epoch: 0,
+        wal_seq: 0,
+        wal_tail: [],
+        next_chunk_seq: 0,
+        created_ms: staging.created_ms,
+        parent_snapshot: staging.parent_snapshot.clone(),
+    }
+    let body = try { snap_encode_head(tomb.clone())? } catch {
+        BlkErr { errno, msg } => {
+            snap_unreg(store, ticket, deadline_ms)?
+            fail BlkErr { errno, msg }
+        },
+    }
+    let rem1 = manifest_remaining(deadline_ms)?
+    let ticket2 = fence_set_committing(
+        store,
+        ticket,
+        head_key.clone(),
+        "if_match",
+        staging_etag.clone(),
+        tomb_cid.clone(),
+        rem1,
+    )?
+    let none: Option<std.sync.Shared<std.sync.Atomic<bool>>> = Option.None
+    defer match move none {
+        .None => (),
+        .Some(f) => std.sync.Shared.release(move f),
+    }
+    let outcome = cas_put_if_match(
+        store,
+        head_key,
+        staging_etag,
+        body,
+        tomb_cid,
+        snap_budget(deadline_ms),
+        none,
+        CasMatch.Head(tomb.clone()),
+    )?
+    match outcome {
+        .Committed { .. } => {
+            snap_unreg(store, ticket2, deadline_ms)?
+            fail BlkErr { errno: EEXIST, msg: "destination volume name already exists" }
+        },
+        .Conflict => {
+            snap_unreg(store, ticket2, deadline_ms)?
+            fail BlkErr { errno: EEXIST, msg: "destination volume name already exists" }
+        },
+        .Rejected { errno, msg, .. } => {
+            snap_unreg(store, ticket2, deadline_ms)?
+            let final_errno = if errno == 0 { EIO } else { errno }
+            fail BlkErr { errno: final_errno, msg }
+        },
+        .Uncertain { msg } => {
+            fail BlkErr { errno: EIO, msg: "conditional write outcome uncertain: $msg" }
+        },
+    }
+}
+
+/// Clones a snapshot into an independent active volume.
+pub fn clone_volume(
+    store: Store,
+    src_vol_name: str,
+    src_snap_name: str,
+    dst_vol_name: str,
+    now_wall_ms: u64,
+    timeout_ms: u64,
+) -> HeadDoc needs { base.Outbound, bs3blk.BootClock, std.sys.Clock, std.sys.Random } fails { BlkErr } {
+    if !valid_name(src_vol_name) || !valid_name(src_snap_name) || !valid_name(dst_vol_name) {
+        fail BlkErr { errno: EINVAL, msg: "invalid volume or snapshot name" }
+    }
+    let deadline_ms = manifest_timeout_deadline(timeout_ms)?
+    let (src_vol_uuid_hex, src_vol_uuid) = snap_resolve_active_name(store, src_vol_name, deadline_ms)?
+    let dst_uuid = rand_uuid128()
+    let dst_hex = dst_uuid.to_hex()
+    let names_key = name_doc_key("", dst_vol_name)
+    let rem0 = manifest_remaining(deadline_ms)?
+    let ticket = fence_begin_preparing(
+        store,
+        "clone",
+        dst_hex.clone(),
+        dst_vol_name.clone(),
+        src_vol_uuid_hex.clone(),
+        src_snap_name.clone(),
+        names_key.clone(),
+        now_wall_ms,
+        rem0,
+    )?
+
+    let snap_key = snap_doc_key("", src_vol_uuid, src_snap_name)
+    let snap_got = try { snap_get(store, snap_key, deadline_ms)? } catch {
+        BlkErr { errno, msg } => {
+            snap_unreg(store, ticket, deadline_ms)?
+            fail BlkErr { errno, msg }
+        },
+    }
+    let snap = match snap_got {
+        .NotFound => {
+            snap_unreg(store, ticket, deadline_ms)?
+            fail BlkErr { errno: ENOENT, msg: "source snapshot not found" }
+        },
+        .Found { body, etag: _ } => {
+            let d = try { snap_decode_snap(body.view_of())? } catch {
+                BlkErr { errno, msg } => {
+                    snap_unreg(store, ticket, deadline_ms)?
+                    fail BlkErr { errno, msg }
+                },
+            }
+            if d.state != "active" {
+                snap_unreg(store, ticket, deadline_ms)?
+                fail BlkErr { errno: ENOENT, msg: "source snapshot is not active" }
+            }
+            if d.snap_name != src_snap_name || d.vol_uuid != src_vol_uuid_hex {
+                snap_unreg(store, ticket, deadline_ms)?
+                fail BlkErr { errno: EIO, msg: "source snapshot identity mismatch" }
+            }
+            d
+        },
+    }
+
+    let cloned_root = if snap.wal_tail.is_empty() {
+        let rem_verify = manifest_remaining(deadline_ms)?
+        let _ = try { load_root(store, snap.base_root.clone(), snap.size_bytes, snap.chunk_bytes, rem_verify)? } catch {
+            BlkErr { errno, msg } => {
+                snap_unreg(store, ticket, deadline_ms)?
+                fail BlkErr { errno, msg }
+            },
+        }
+        snap.base_root.clone()
+    } else {
+        let rem_fold = manifest_remaining(deadline_ms)?
+        try {
+            fold_wals_to_root(
+                store,
+                dst_uuid,
+                0,
+                1,
+                snap.base_root.clone(),
+                src_vol_uuid,
+                snap.size_bytes,
+                snap.chunk_bytes,
+                snap.wal_epoch,
+                snap.wal_tail.clone(),
+                rem_fold,
+            )?
+        } catch {
+            BlkErr { errno, msg } => {
+                snap_unreg(store, ticket, deadline_ms)?
+                fail BlkErr { errno, msg }
+            },
+        }
+    }
+
+    let head_key = head_doc_key("", dst_uuid)
+    let parent_snapshot = "${src_vol_uuid_hex}/${src_snap_name}"
+    let staging_cid = rand_commit_id()
+    let staging_head = HeadDoc {
+        format: FORMAT_VERSION,
+        state: "staging",
+        uuid: dst_hex.clone(),
+        name: dst_vol_name.clone(),
+        size_bytes: snap.size_bytes,
+        chunk_bytes: snap.chunk_bytes,
+        epoch: 0,
+        rev: 1,
+        data_rev: 1,
+        commit_id: staging_cid.clone(),
+        holder: "",
+        lease_ttl_ms: DEFAULT_LEASE_TTL_MS,
+        base_root: cloned_root.clone(),
+        base_wal_seq: 0,
+        wal_epoch: 0,
+        wal_seq: 0,
+        wal_tail: [],
+        next_chunk_seq: 0,
+        created_ms: now_wall_ms,
+        parent_snapshot: parent_snapshot.clone(),
+    }
+    let staging_body = try { snap_encode_head(staging_head.clone())? } catch {
+        BlkErr { errno, msg } => {
+            snap_unreg(store, ticket, deadline_ms)?
+            fail BlkErr { errno, msg }
+        },
+    }
+    let none: Option<std.sync.Shared<std.sync.Atomic<bool>>> = Option.None
+    defer match move none {
+        .None => (),
+        .Some(f) => std.sync.Shared.release(move f),
+    }
+
+    let rem1 = manifest_remaining(deadline_ms)?
+    let ticket1 = fence_set_committing(
+        store,
+        ticket,
+        head_key.clone(),
+        "if_none_match",
+        "",
+        staging_cid.clone(),
+        rem1,
+    )?
+    let staging_outcome = cas_put_if_none_match(
+        store,
+        head_key.clone(),
+        staging_body,
+        staging_cid.clone(),
+        snap_budget(deadline_ms),
+        none,
+        CasMatch.Head(staging_head.clone()),
+    )?
+    let staging_etag = match staging_outcome {
+        .Committed { etag, .. } => etag,
+        .Conflict => {
+            snap_unreg(store, ticket1, deadline_ms)?
+            fail BlkErr { errno: EBUSY, msg: "staging head already exists" }
+        },
+        .Rejected { errno, msg, .. } => {
+            snap_unreg(store, ticket1, deadline_ms)?
+            let final_errno = if errno == 0 { EIO } else { errno }
+            fail BlkErr { errno: final_errno, msg }
+        },
+        .Uncertain { msg } => {
+            fail BlkErr { errno: EIO, msg: "conditional write outcome uncertain: $msg" }
+        },
+    }
+
+    let names_got = try { snap_get(store, names_key.clone(), deadline_ms)? } catch {
+        BlkErr { errno, msg } => {
+            snap_unreg(store, ticket1, deadline_ms)?
+            fail BlkErr { errno, msg }
+        },
+    }
+    let name_spec: (u64, str, str) = match names_got {
+        .NotFound => (1u64, "if_none_match", ""),
+        .Found { body, etag } => {
+            let old = try { snap_decode_name(body.view_of())? } catch {
+                BlkErr { errno, msg } => {
+                    snap_unreg(store, ticket1, deadline_ms)?
+                    fail BlkErr { errno, msg }
+                },
+            }
+            if old.state == "active" {
+                snap_tombstone_staging_eexist(
+                    store,
+                    ticket1,
+                    head_key.clone(),
+                    staging_head.clone(),
+                    staging_etag.clone(),
+                    deadline_ms,
+                )?
+                fail BlkErr { errno: EEXIST, msg: "destination volume name already exists" }
+            }
+            if old.state != "deleted" && old.state != "aborted" {
+                snap_unreg(store, ticket1, deadline_ms)?
+                fail BlkErr { errno: EIO, msg: "invalid name state" }
+            }
+            if old.state == "deleted" && old.name != dst_vol_name {
+                snap_unreg(store, ticket1, deadline_ms)?
+                fail BlkErr { errno: EIO, msg: "deleted name identity mismatch" }
+            }
+            if old.gen == std.u64.MAX {
+                snap_unreg(store, ticket1, deadline_ms)?
+                fail BlkErr { errno: EIO, msg: "name gen overflow" }
+            }
+            (old.gen + 1, "if_match", etag)
+        },
+    }
+    let name_gen = name_spec.0
+    let name_cond = name_spec.1
+    let name_if_match = name_spec.2
+    let name_cid = rand_commit_id()
+    let active_name = NameDoc {
+        format: FORMAT_VERSION,
+        gen: name_gen,
+        state: "active",
+        name: dst_vol_name.clone(),
+        vol_uuid: dst_hex.clone(),
+        commit_id: name_cid.clone(),
+    }
+    let name_body = encode_name_doc(active_name.clone())
+    let rem2 = manifest_remaining(deadline_ms)?
+    let ticket2 = fence_set_committing(
+        store,
+        ticket1,
+        names_key.clone(),
+        name_cond.clone(),
+        name_if_match.clone(),
+        name_cid.clone(),
+        rem2,
+    )?
+    let name_outcome = if name_cond == "if_none_match" {
+        cas_put_if_none_match(
+            store,
+            names_key.clone(),
+            name_body,
+            name_cid.clone(),
+            snap_budget(deadline_ms),
+            none,
+            CasMatch.Name(active_name.clone()),
+        )?
+    } else {
+        cas_put_if_match(
+            store,
+            names_key.clone(),
+            name_if_match.clone(),
+            name_body,
+            name_cid.clone(),
+            snap_budget(deadline_ms),
+            none,
+            CasMatch.Name(active_name.clone()),
+        )?
+    }
+    match name_outcome {
+        .Committed { .. } => (),
+        .Conflict => {
+            // 412 self-win check: inspect the current name doc.
+            let cur_got = try { snap_get(store, names_key.clone(), deadline_ms)? } catch {
+                BlkErr { errno, msg } => {
+                    snap_unreg(store, ticket2, deadline_ms)?
+                    fail BlkErr { errno, msg }
+                },
+            }
+            match cur_got {
+                .NotFound => {
+                    snap_unreg(store, ticket2, deadline_ms)?
+                    fail BlkErr { errno: EIO, msg: "name doc vanished after conflict" }
+                },
+                .Found { body, etag: _ } => {
+                    let cur = try { snap_decode_name(body.view_of())? } catch {
+                        BlkErr { errno, msg } => {
+                            snap_unreg(store, ticket2, deadline_ms)?
+                            fail BlkErr { errno, msg }
+                        },
+                    }
+                    if cur.state == "active" && cur.vol_uuid == dst_hex {
+                        ()
+                    } else if cur.state == "active" {
+                        snap_tombstone_staging_eexist(
+                            store,
+                            ticket2,
+                            head_key.clone(),
+                            staging_head.clone(),
+                            staging_etag.clone(),
+                            deadline_ms,
+                        )?
+                    } else {
+                        snap_unreg(store, ticket2, deadline_ms)?
+                        fail BlkErr { errno: EBUSY, msg: "destination name changed concurrently" }
+                    }
+                },
+            }
+        },
+        .Rejected { errno, msg, .. } => {
+            snap_unreg(store, ticket2, deadline_ms)?
+            let final_errno = if errno == 0 { EIO } else { errno }
+            fail BlkErr { errno: final_errno, msg }
+        },
+        .Uncertain { msg } => {
+            fail BlkErr { errno: EIO, msg: "conditional write outcome uncertain: $msg" }
+        },
+    }
+
+    let activate_cid = rand_commit_id()
+    let active_head = HeadDoc {
+        format: FORMAT_VERSION,
+        state: "active",
+        uuid: dst_hex.clone(),
+        name: dst_vol_name.clone(),
+        size_bytes: snap.size_bytes,
+        chunk_bytes: snap.chunk_bytes,
+        epoch: 0,
+        rev: 2,
+        data_rev: 1,
+        commit_id: activate_cid.clone(),
+        holder: "",
+        lease_ttl_ms: DEFAULT_LEASE_TTL_MS,
+        base_root: cloned_root.clone(),
+        base_wal_seq: 0,
+        wal_epoch: 0,
+        wal_seq: 0,
+        wal_tail: [],
+        next_chunk_seq: 0,
+        created_ms: now_wall_ms,
+        parent_snapshot,
+    }
+    let active_body = try { snap_encode_head(active_head.clone())? } catch {
+        BlkErr { errno, msg } => {
+            snap_unreg(store, ticket2, deadline_ms)?
+            fail BlkErr { errno, msg }
+        },
+    }
+    let rem3 = manifest_remaining(deadline_ms)?
+    let ticket3 = fence_set_committing(
+        store,
+        ticket2,
+        head_key.clone(),
+        "if_match",
+        staging_etag.clone(),
+        activate_cid.clone(),
+        rem3,
+    )?
+    let activate_outcome = cas_put_if_match(
+        store,
+        head_key,
+        staging_etag,
+        active_body,
+        activate_cid,
+        snap_budget(deadline_ms),
+        none,
+        CasMatch.Head(active_head.clone()),
+    )?
+    snap_finish_cas(
+        store,
+        ticket3,
+        deadline_ms,
+        activate_outcome,
+        EBUSY,
+        "head activation conflict",
+    )?
+    active_head
+}
+
+// ---------------------------------------------------------------------------
+// Pins: list and idempotent unpin (active -> released; never DELETE).
+// ---------------------------------------------------------------------------
+
+priv fn snap_unpin_key(
+    store: Store,
+    rel_key: str,
+    deadline_ms: u64,
+) -> PinDoc needs { base.Outbound, bs3blk.BootClock, std.sys.Clock, std.sys.Random } fails { BlkErr } {
+    validate_rel_key(rel_key)?
+    if !(rel_key.starts_with("snap_pins/") || rel_key.starts_with("ro_pins/"))
+        || !rel_key.ends_with(".json") {
+        fail BlkErr { errno: EINVAL, msg: "not a pin document key" }
+    }
+    let none: Option<std.sync.Shared<std.sync.Atomic<bool>>> = Option.None
+    defer match move none {
+        .None => (),
+        .Some(f) => std.sync.Shared.release(move f),
+    }
+    loop {
+        let got = try { snap_get(store, rel_key, deadline_ms)? } catch {
+            BlkErr { errno, msg } => fail BlkErr { errno, msg },
+        }
+        let (pin, etag) = match got {
+            .NotFound => fail BlkErr { errno: ENOENT, msg: "pin not found" },
+            .Found { body, etag } => {
+                let p = try { snap_decode_pin(body.view_of())? } catch {
+                    BlkErr { errno, msg } => fail BlkErr { errno, msg },
+                }
+                (p, etag)
+            },
+        }
+        if pin.state == "released" {
+            return pin
+        }
+        if pin.state == "aborted" {
+            fail BlkErr { errno: ENOENT, msg: "pin was aborted" }
+        }
+        if pin.state != "active" {
+            fail BlkErr { errno: EIO, msg: "invalid pin state" }
+        }
+        let rel_cid = rand_commit_id()
+        let released = PinDoc {
+            format: FORMAT_VERSION,
+            state: "released",
+            pin_id: pin.pin_id.clone(),
+            commit_id: rel_cid.clone(),
+            holder: pin.holder.clone(),
+            vol_uuid: pin.vol_uuid.clone(),
+            snap_name: pin.snap_name.clone(),
+            size_bytes: pin.size_bytes,
+            chunk_bytes: pin.chunk_bytes,
+            base_root: pin.base_root.clone(),
+            wal_epoch: pin.wal_epoch,
+            wal_tail: pin.wal_tail.clone(),
+            created_ms: pin.created_ms,
+        }
+        let body = try { snap_encode_pin(released.clone())? } catch {
+            BlkErr { errno, msg } => fail BlkErr { errno, msg },
+        }
+        let outcome = cas_put_if_match(
+            store,
+            rel_key,
+            etag,
+            body,
+            rel_cid,
+            snap_budget(deadline_ms),
+            none,
+            CasMatch.Pin(released.clone()),
+        )?
+        match outcome {
+            .Committed { .. } => return released,
+            .Conflict => {
+                let rem = manifest_remaining(deadline_ms)?
+                let wait_ms = std.num.min(10, rem)
+                if wait_ms > 0 {
+                    std.sys.Clock.sleep(std.time.millis(wait_ms.to_i64()))
+                }
+            },
+            .Rejected { errno, msg, .. } => {
+                let final_errno = if errno == 0 { EIO } else { errno }
+                fail BlkErr { errno: final_errno, msg }
+            },
+            .Uncertain { msg } => {
+                fail BlkErr { errno: EIO, msg: "conditional write outcome uncertain: $msg" }
+            },
+        }
+    }
+}
+
+/// Idempotently transitions a snapshot pin `active -> released` by volume name.
+pub fn unpin_snap(
+    store: Store,
+    vol_name: str,
+    snap_name: str,
+    pin_id: str,
+    timeout_ms: u64,
+) -> PinDoc needs { base.Outbound, bs3blk.BootClock, std.sys.Clock, std.sys.Random } fails { BlkErr } {
+    if !valid_name(vol_name) || !valid_name(snap_name) || !is_hex_lower(pin_id, 32) {
+        fail BlkErr { errno: EINVAL, msg: "invalid volume, snapshot, or pin id" }
+    }
+    let deadline_ms = manifest_timeout_deadline(timeout_ms)?
+    let (vol_uuid_hex, _u) = snap_resolve_active_name(store, vol_name, deadline_ms)?
+    let key = "snap_pins/${vol_uuid_hex}/${snap_name}/${pin_id}.json"
+    snap_unpin_key(store, key, deadline_ms)?
+}
+
+/// Idempotently transitions a read-only pin `active -> released` by volume name.
+pub fn unpin_ro(
+    store: Store,
+    vol_name: str,
+    pin_id: str,
+    timeout_ms: u64,
+) -> PinDoc needs { base.Outbound, bs3blk.BootClock, std.sys.Clock, std.sys.Random } fails { BlkErr } {
+    if !valid_name(vol_name) || !is_hex_lower(pin_id, 32) {
+        fail BlkErr { errno: EINVAL, msg: "invalid volume name or pin id" }
+    }
+    let deadline_ms = manifest_timeout_deadline(timeout_ms)?
+    let (vol_uuid_hex, _u) = snap_resolve_active_name(store, vol_name, deadline_ms)?
+    let key = "ro_pins/${vol_uuid_hex}/${pin_id}.json"
+    snap_unpin_key(store, key, deadline_ms)?
+}
+
+/// Idempotently transitions a pin `active -> released` by its exact relative key.
+pub fn unpin_by_key(
+    store: Store,
+    rel_key: str,
+    timeout_ms: u64,
+) -> PinDoc needs { base.Outbound, bs3blk.BootClock, std.sys.Clock, std.sys.Random } fails { BlkErr } {
+    let deadline_ms = manifest_timeout_deadline(timeout_ms)?
+    snap_unpin_key(store, rel_key, deadline_ms)?
+}
+
+/// Idempotently transitions a snapshot pin `active -> released` by volume UUID.
+pub fn unpin_snap_uuid(
+    store: Store,
+    vol_uuid_hex: str,
+    snap_name: str,
+    pin_id: str,
+    timeout_ms: u64,
+) -> PinDoc needs { base.Outbound, bs3blk.BootClock, std.sys.Clock, std.sys.Random } fails { BlkErr } {
+    if !is_hex_lower(vol_uuid_hex, 32) || !valid_name(snap_name) || !is_hex_lower(pin_id, 32) {
+        fail BlkErr { errno: EINVAL, msg: "invalid volume uuid, snapshot, or pin id" }
+    }
+    let deadline_ms = manifest_timeout_deadline(timeout_ms)?
+    let key = "snap_pins/${vol_uuid_hex}/${snap_name}/${pin_id}.json"
+    snap_unpin_key(store, key, deadline_ms)?
+}
+
+/// Idempotently transitions a read-only pin `active -> released` by volume UUID.
+pub fn unpin_ro_uuid(
+    store: Store,
+    vol_uuid_hex: str,
+    pin_id: str,
+    timeout_ms: u64,
+) -> PinDoc needs { base.Outbound, bs3blk.BootClock, std.sys.Clock, std.sys.Random } fails { BlkErr } {
+    if !is_hex_lower(vol_uuid_hex, 32) || !is_hex_lower(pin_id, 32) {
+        fail BlkErr { errno: EINVAL, msg: "invalid volume uuid or pin id" }
+    }
+    let deadline_ms = manifest_timeout_deadline(timeout_ms)?
+    let key = "ro_pins/${vol_uuid_hex}/${pin_id}.json"
+    snap_unpin_key(store, key, deadline_ms)?
+}
+
+/// Lists pin documents for an active volume. `Some(snap)` lists only that
+/// snapshot's pins; `None` lists all snapshot pins and read-only pins.
+pub fn list_pins(
+    store: Store,
+    vol_name: str,
+    snap_name_opt: Option<str>,
+    timeout_ms: u64,
+) -> Vec<PinDoc> needs { base.Outbound, bs3blk.BootClock, std.sys.Clock } fails { BlkErr } {
+    if !valid_name(vol_name) {
+        fail BlkErr { errno: EINVAL, msg: "invalid volume name" }
+    }
+    let deadline_ms = manifest_timeout_deadline(timeout_ms)?
+    let (vol_uuid_hex, _u) = snap_resolve_active_name(store, vol_name, deadline_ms)?
+    let prefixes: Vec<str> = []
+    if snap_name_opt is .Some(sn) {
+        if !valid_name(sn) {
+            fail BlkErr { errno: EINVAL, msg: "invalid snapshot name" }
+        }
+        prefixes.push("snap_pins/${vol_uuid_hex}/${sn}/")
+    } else {
+        prefixes.push("snap_pins/${vol_uuid_hex}/")
+        prefixes.push("ro_pins/${vol_uuid_hex}/")
+    }
+    let pairs: Vec<(str, PinDoc)> = []
+    let pi: u64 = 0
+    while pi < prefixes.len() {
+        let prefix = prefixes[pi].clone()
+        let entries = snap_list_all(store, prefix, deadline_ms)?
+        let ei: u64 = 0
+        while ei < entries.len() {
+            let key = entries[ei].rel_key.clone()
+            let got = snap_get(store, key.clone(), deadline_ms)?
+            let body = match got {
+                .NotFound => fail BlkErr { errno: EIO, msg: "listed pin disappeared" },
+                .Found { body, etag: _ } => body,
+            }
+            let pin = snap_decode_pin(body.view_of())?
+            pairs.push((key, pin))
+            ei += 1
+        }
+        pi += 1
+    }
+    pairs.sort_by { a, b => a.0.cmp(b.0) }
+    let out: Vec<PinDoc> = Vec.with_capacity(pairs.len())
+    let i: u64 = 0
+    while i < pairs.len() {
+        out.push(pairs[i].1.clone())
+        i += 1
+    }
+    out
+}
