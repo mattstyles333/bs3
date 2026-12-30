@@ -69,17 +69,22 @@ priv fn valid_fs_type(fs_type: str) -> bool {
     true
 }
 
-/// Validates one CSI volume capability against BS3's single-writer access rules.
+/// Validates one CSI volume capability against BS3's access rules.
 ///
 /// Returns `Ok(is_readonly)` for supported capabilities and `Err(reason)` otherwise.
 /// Reader-only modes (`SINGLE_NODE_READER_ONLY`, `MULTI_NODE_READER_ONLY`) return `true`.
-pub fn validate_capability(cap: VolumeCapability) -> Result<bool, str> {
+/// `allow_rwx` is true only for `rwx-fuse` volumes: those are mount-only and additionally
+/// permit `MULTI_NODE_MULTI_WRITER`; ordinary RWO block volumes strictly reject it.
+pub fn validate_capability_mode(cap: VolumeCapability, allow_rwx: bool) -> Result<bool, str> {
     let access_ok = match cap.access_type {
         .None => false,
-        .Block => true,
+        .Block => !allow_rwx,
         .Mount { mount } => mount.fs_type.is_empty() || valid_fs_type(mount.fs_type),
     }
     if !access_ok {
+        if allow_rwx {
+            return .Err("rwx-fuse volumes require mount access type")
+        }
         return .Err("invalid or missing volume capability access_type")
     }
     let mode = cap.access_mode
@@ -87,9 +92,16 @@ pub fn validate_capability(cap: VolumeCapability) -> Result<bool, str> {
         .Ok(false)
     } else if mode == ACCESS_MODE_SINGLE_NODE_READER_ONLY || mode == ACCESS_MODE_MULTI_NODE_READER_ONLY {
         .Ok(true)
+    } else if mode == ACCESS_MODE_MULTI_NODE_MULTI_WRITER && allow_rwx {
+        .Ok(false)
     } else {
         .Err("unsupported volume access mode")
     }
+}
+
+/// Validates one capability against the strict RWO block rules (`allow_rwx = false`).
+pub fn validate_capability(cap: VolumeCapability) -> Result<bool, str> {
+    validate_capability_mode(cap, false)
 }
 
 /// Resolves a CreateVolume `capacity_range` into a 4 KiB-aligned capacity.
@@ -207,10 +219,17 @@ priv fn handle_create_volume(body: [u8]) -> GrpcReply needs { ControllerBackend 
     if req.volume_capabilities.is_empty() {
         return GrpcReply.err(GRPC_INVALID_ARGUMENT, "volume_capabilities must not be empty")
     }
+    let is_rwx = csi_map_get(req.parameters.clone(), "mode") == "rwx-fuse"
     for i in 0..req.volume_capabilities.len() {
-        match validate_capability(req.volume_capabilities[i]) {
+        match validate_capability_mode(req.volume_capabilities[i], is_rwx) {
             .Ok(_) => {}
             .Err(reason) => return GrpcReply.err(GRPC_INVALID_ARGUMENT, reason),
+        }
+    }
+    if is_rwx {
+        match req.volume_content_source {
+            .None => {}
+            .Some(_) => return GrpcReply.err(GRPC_INVALID_ARGUMENT, "volume_content_source is not supported for rwx-fuse volumes"),
         }
     }
     let capacity_bytes: i64 = match req.capacity_range {
@@ -258,8 +277,9 @@ priv fn handle_controller_publish_volume(body: [u8]) -> GrpcReply needs { Contro
     if req.volume_id.is_empty() || req.node_id.is_empty() {
         return GrpcReply.err(GRPC_INVALID_ARGUMENT, "volume_id and node_id must not be empty")
     }
+    let is_rwx = req.volume_id.starts_with("rwx--")
     let mode_readonly: bool = match req.volume_capability {
-        .Some(cap) => match validate_capability(cap) {
+        .Some(cap) => match validate_capability_mode(cap, is_rwx) {
             .Ok(is_ro) => is_ro,
             .Err(reason) => return GrpcReply.err(GRPC_INVALID_ARGUMENT, reason),
         },
@@ -309,8 +329,25 @@ priv fn handle_validate_volume_capabilities(body: [u8]) -> GrpcReply needs { Con
     if !exists {
         return GrpcReply.err(GRPC_NOT_FOUND, "volume not found")
     }
+    let is_rwx = req.volume_id.starts_with("rwx--")
+    let ctx_mode = csi_map_get(req.volume_context.clone(), "mode")
+    if !ctx_mode.is_empty() && (ctx_mode == "rwx-fuse") != is_rwx {
+        let encoded = encode_validate_volume_capabilities_response(ValidateVolumeCapabilitiesResponse {
+            confirmed: .None,
+            message: "volume_context mode does not match volume_id",
+        })
+        return GrpcReply.ok(move encoded)
+    }
+    let param_mode = csi_map_get(req.parameters.clone(), "mode")
+    if !param_mode.is_empty() && (param_mode == "rwx-fuse") != is_rwx {
+        let encoded = encode_validate_volume_capabilities_response(ValidateVolumeCapabilitiesResponse {
+            confirmed: .None,
+            message: "parameters mode does not match volume_id",
+        })
+        return GrpcReply.ok(move encoded)
+    }
     for i in 0..req.volume_capabilities.len() {
-        match validate_capability(req.volume_capabilities[i]) {
+        match validate_capability_mode(req.volume_capabilities[i], is_rwx) {
             .Ok(_) => {}
             .Err(reason) => {
                 let encoded = encode_validate_volume_capabilities_response(ValidateVolumeCapabilitiesResponse {
@@ -383,9 +420,10 @@ priv fn handle_controller_expand_volume(body: [u8]) -> GrpcReply needs { Control
         .Ok(v) => v,
         .Err(e) => return map_backend_err(e),
     }
+    let is_rwx = req.volume_id.starts_with("rwx--")
     let is_block: bool = match req.volume_capability {
         .Some(cap) => {
-            match validate_capability(cap) {
+            match validate_capability_mode(cap, is_rwx) {
                 .Ok(_) => {}
                 .Err(reason) => return GrpcReply.err(GRPC_INVALID_ARGUMENT, reason),
             }

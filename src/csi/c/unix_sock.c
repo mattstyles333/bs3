@@ -8,6 +8,7 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <sys/un.h>
 #include <unistd.h>
 
@@ -208,4 +209,95 @@ int bs3_csi_send_all(int fd, const uint8_t *buf, size_t len) {
 /* Closes `fd`. */
 int bs3_csi_close(int fd) {
     return close(fd);
+}
+
+static uint64_t sat_mul_u64(uint64_t a, uint64_t b) {
+    if (a == 0 || b == 0) {
+        return 0;
+    }
+    if (a > UINT64_MAX / b) {
+        return UINT64_MAX;
+    }
+    return a * b;
+}
+
+/* Reads POSIX `statvfs(3)` byte and inode totals/availability for `path`.
+   Returns 0 on success or `-errno` on failure. */
+int bs3_csi_statvfs(
+    const char *path,
+    uint64_t *out_bytes_total,
+    uint64_t *out_bytes_avail,
+    uint64_t *out_inodes_total,
+    uint64_t *out_inodes_avail
+) {
+    if (path == NULL || out_bytes_total == NULL || out_bytes_avail == NULL
+        || out_inodes_total == NULL || out_inodes_avail == NULL) {
+        errno = EINVAL;
+        return -EINVAL;
+    }
+    struct statvfs st;
+    if (statvfs(path, &st) != 0) {
+        int e = errno;
+        if (e <= 0) {
+            e = EIO;
+        }
+        errno = e;
+        return -e;
+    }
+    uint64_t frsize = (uint64_t)st.f_frsize;
+    if (frsize == 0) {
+        frsize = (uint64_t)st.f_bsize;
+    }
+    *out_bytes_total = sat_mul_u64((uint64_t)st.f_blocks, frsize);
+    *out_bytes_avail = sat_mul_u64((uint64_t)st.f_bavail, frsize);
+    *out_inodes_total = (uint64_t)st.f_files;
+    *out_inodes_avail = (uint64_t)st.f_favail;
+    errno = 0;
+    return 0;
+}
+
+static void put_u64_le(uint8_t *dst, uint64_t v) {
+    for (size_t i = 0; i < 8; i++) {
+        dst[i] = (uint8_t)((v >> (unsigned)(i * 8)) & 0xffu);
+    }
+}
+
+/* Buffer wrapper around `bs3_csi_statvfs` for Blood FFI:
+   writes four little-endian u64s into `out[0..32]`
+   (`bytes_total`, `bytes_avail`, `inodes_total`, `inodes_avail`).
+   Returns 0 on success or `-errno` on failure. */
+int bs3_csi_statvfs_buf(
+    const uint8_t *path_bytes,
+    size_t len,
+    uint8_t *out,
+    size_t out_len
+) {
+    if (path_bytes == NULL || len == 0 || out == NULL || out_len < 32) {
+        errno = EINVAL;
+        return -EINVAL;
+    }
+    if (memchr(path_bytes, '\0', len) != NULL) {
+        errno = EINVAL;
+        return -EINVAL;
+    }
+    if (len >= 4096) {
+        errno = ENAMETOOLONG;
+        return -ENAMETOOLONG;
+    }
+    char path[4096];
+    memcpy(path, path_bytes, len);
+    path[len] = '\0';
+    uint64_t bt = 0;
+    uint64_t ba = 0;
+    uint64_t it = 0;
+    uint64_t ia = 0;
+    int rc = bs3_csi_statvfs(path, &bt, &ba, &it, &ia);
+    if (rc != 0) {
+        return rc;
+    }
+    put_u64_le(out, bt);
+    put_u64_le(out + 8, ba);
+    put_u64_le(out + 16, it);
+    put_u64_le(out + 24, ia);
+    return 0;
 }

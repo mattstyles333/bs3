@@ -18,13 +18,20 @@ priv struct NodeBackendCfg {
     cache_dir: Option<str>
     cache_mb: Option<u64>
     cache_gb: Option<u64>
+    hydrate: bool
     env_entries: Vec<str>
 }
 
+priv const RWX_MODE: str = "rwx-fuse"
+priv const RWX_VOLUME_PREFIX: str = "rwx--"
+
 /// Calls libc `waitpid(2)` to reap a detached `bs3 block attach` child.
-pub shareable extern service WaitPid {
+pub shareable extern service PidSys {
     fn waitpid(pid: i32, @ptr mut status: [u8], options: i32) -> i32 fails { std.os.Errno } = "waitpid"
 }
+
+/// Composite provider already wired by `server.main` for block/CSI commands.
+pub layer WaitPid = { PidSys, csi.VolumeStatsSys }
 
 priv struct StagedInfo {
     ctrl_sock: str
@@ -101,6 +108,160 @@ priv fn csi_find_param(params: Vec<(str, str)>, key: str) -> Option<str> {
         }
     }
     .None
+}
+
+priv fn csi_is_rwx_volume_id(volume_id: str) -> bool {
+    volume_id.starts_with(RWX_VOLUME_PREFIX)
+}
+
+priv fn csi_rwx_name(volume_id: str) -> Result<str, csi.CsiErr> {
+    if !volume_id.starts_with(RWX_VOLUME_PREFIX) || !csi_valid_volume_id(volume_id.clone()) {
+        return .Err(csi.CsiErr { code: csi.GRPC_INVALID_ARGUMENT, msg: "invalid rwx-fuse volume_id" })
+    }
+    let name = volume_id[RWX_VOLUME_PREFIX.len()..].clone()
+    if !csi_valid_volume_id(name.clone()) {
+        return .Err(csi.CsiErr { code: csi.GRPC_INVALID_ARGUMENT, msg: "invalid rwx-fuse volume_id" })
+    }
+    .Ok(name)
+}
+
+priv fn csi_rwx_prefix(name: str) -> str {
+    "rwx/${name}/"
+}
+
+priv fn csi_rwx_marker_key(name: str) -> str {
+    "rwx-meta/${name}.json"
+}
+
+priv fn csi_rwx_marker_text(name: str, capacity: u64) -> str {
+    "{\"format\":1,\"name\":\"${name}\",\"capacity_bytes\":${capacity}}\n"
+}
+
+priv fn csi_rwx_marker_capacity(text: str) -> Option<u64> {
+    let key = "\"capacity_bytes\""
+    let idx = try { text.find(key.clone())? } catch { std.NotFound { .. } => return Option.None }
+    let n = text.len()
+    let pos: u64 = idx + key.len()
+    let have_colon = false
+    while pos < n && !have_colon {
+        if text.byte(pos) == ':' {
+            have_colon = true
+            pos += 1
+        } else {
+            pos += 1
+        }
+    }
+    if !have_colon { return Option.None }
+    while pos < n && (text.byte(pos) == ' ' || text.byte(pos) == '\t' || text.byte(pos) == '\n' || text.byte(pos) == '\r') {
+        pos += 1
+    }
+    let start = pos
+    while pos < n {
+        let b = text.byte(pos)
+        if b >= '0' && b <= '9' {
+            pos += 1
+        } else {
+            break
+        }
+    }
+    if pos == start { return Option.None }
+    let parsed = std.num.parse_u64(text[start..pos].clone()) catch {
+        std.Malformed { .. } => return Option.None,
+        std.Overflow { .. } => return Option.None,
+    }
+    Option.Some(parsed)
+}
+
+priv fn csi_rwx_volume(name: str, capacity_bytes: i64) -> csi.Volume {
+    let ctx: Vec<(str, str)> = []
+    ctx.push(("mode", RWX_MODE.clone()))
+    ctx.push(("prefix", csi_rwx_prefix(name.clone())))
+    csi.Volume {
+        capacity_bytes,
+        volume_id: "${RWX_VOLUME_PREFIX}${name}",
+        volume_context: ctx,
+        content_source: .None,
+    }
+}
+
+priv fn csi_effective_store_prefix(raw: Option<str>) -> str {
+    let p = match raw {
+        .Some(v) => v.clone(),
+        .None => "",
+    }
+    try { bs3blk.normalize_prefix(p)? } catch { bs3blk.BlkErr { .. } => bs3blk.DEFAULT_PREFIX.clone() }
+}
+
+priv fn csi_node_rwx_mode(volume_id: str, volume_context: Vec<(str, str)>) -> Result<bool, csi.NodeErr> {
+    let id_rwx = csi_is_rwx_volume_id(volume_id.clone())
+    let ctx_mode = match csi_find_param(volume_context, "mode") {
+        .Some(v) => v,
+        .None => "",
+    }
+    let ctx_rwx = ctx_mode == RWX_MODE
+    if ctx_rwx && !id_rwx {
+        return .Err(csi.NodeErr { code: csi.GRPC_INVALID_ARGUMENT, msg: "rwx-fuse volume_context requires an rwx-- volume_id" })
+    }
+    if id_rwx && !ctx_mode.is_empty() && !ctx_rwx {
+        return .Err(csi.NodeErr { code: csi.GRPC_INVALID_ARGUMENT, msg: "volume_context mode does not match rwx-fuse volume_id" })
+    }
+    .Ok(id_rwx)
+}
+
+priv fn csi_clamp_i64(v: u64) -> i64 {
+    if v > 9_223_372_036_854_775_807 {
+        9_223_372_036_854_775_807
+    } else {
+        v.to_i64()
+    }
+}
+
+priv fn csi_statvfs_path(path: str) -> Result<(u64, u64, u64, u64), i32> needs { csi.VolumeStatsSys } {
+    let path_bytes = std.bytes.of_str(path)
+    let out = std.bytes.Bytes.zeroed(32)
+    let out_mut = out.slice_mut(0, 32)
+    let rc = csi.VolumeStatsSys.statvfs(path_bytes.view_of(), path_bytes.len(), mut out_mut, 32)
+    if rc != 0 {
+        return .Err(if rc < 0 { -rc } else { rc })
+    }
+    let view = out.view_of()
+    .Ok((std.bytes.load_u64_le(view, 0), std.bytes.load_u64_le(view, 8), std.bytes.load_u64_le(view, 16), std.bytes.load_u64_le(view, 24)))
+}
+
+priv fn csi_store_put_new(store: std.sync.Shared<bs3blk.Store>, key: str, text: str, timeout_ms: u64) -> Result<bs3blk.PutOutcome, bs3blk.BlkErr> needs { base.Outbound, bs3blk.BootClock, std.sys.Clock } {
+    std.sync.Shared.with(store) { s =>
+        try { Result.Ok(s.put_if_none_match(key, std.bytes.of_str(text), timeout_ms)?) } catch { e => Result.Err(e) }
+    }
+}
+
+priv fn csi_store_put_match(store: std.sync.Shared<bs3blk.Store>, key: str, etag: str, text: str, timeout_ms: u64) -> Result<bs3blk.PutOutcome, bs3blk.BlkErr> needs { base.Outbound, bs3blk.BootClock, std.sys.Clock } {
+    std.sync.Shared.with(store) { s =>
+        try { Result.Ok(s.put_if_match(key, etag, std.bytes.of_str(text), timeout_ms)?) } catch { e => Result.Err(e) }
+    }
+}
+
+priv fn csi_store_get(store: std.sync.Shared<bs3blk.Store>, key: str, timeout_ms: u64) -> Result<bs3blk.GetOutcome, bs3blk.BlkErr> needs { base.Outbound, bs3blk.BootClock, std.sys.Clock } {
+    std.sync.Shared.with(store) { s =>
+        try { Result.Ok(s.get(key, timeout_ms)?) } catch { e => Result.Err(e) }
+    }
+}
+
+priv fn csi_store_head(store: std.sync.Shared<bs3blk.Store>, key: str, timeout_ms: u64) -> Result<bs3blk.HeadOutcome, bs3blk.BlkErr> needs { base.Outbound, bs3blk.BootClock, std.sys.Clock } {
+    std.sync.Shared.with(store) { s =>
+        try { Result.Ok(s.head(key, timeout_ms)?) } catch { e => Result.Err(e) }
+    }
+}
+
+priv fn csi_store_list_all(store: std.sync.Shared<bs3blk.Store>, prefix: str, timeout_ms: u64) -> Result<Vec<bs3blk.ListEntry>, bs3blk.BlkErr> needs { base.Outbound, bs3blk.BootClock, std.sys.Clock } {
+    std.sync.Shared.with(store) { s =>
+        try { Result.Ok(s.list_all(prefix, timeout_ms)?) } catch { e => Result.Err(e) }
+    }
+}
+
+priv fn csi_store_delete_match(store: std.sync.Shared<bs3blk.Store>, key: str, etag: str, timeout_ms: u64) -> Result<bs3blk.DeleteOutcome, bs3blk.BlkErr> needs { base.Outbound, bs3blk.BootClock, std.sys.Clock } {
+    std.sync.Shared.with(store) { s =>
+        try { Result.Ok(s.delete_if_match(key, etag, timeout_ms)?) } catch { e => Result.Err(e) }
+    }
 }
 
 priv fn csi_chunk_bytes(params: Vec<(str, str)>) -> Result<u32, csi.CsiErr> {
@@ -230,6 +391,41 @@ priv fn csi_umount_path(path: str) -> Result<(), str> needs { std.sys.Process, s
     }
 }
 
+priv fn csi_umount_rwx(path: str) -> Result<(), str> needs { std.sys.Process, std.sys.Fs } {
+    if !csi_path_mounted(path.clone()) {
+        return .Ok(())
+    }
+    let args: Vec<str> = ["--", path.clone()]
+    match csi_proc_run("umount", args) {
+        .Ok(out) => {
+            if csi_output_ok(out) {
+                return .Ok(())
+            }
+        },
+        .Err(_) => {},
+    }
+    if !csi_path_mounted(path.clone()) {
+        return .Ok(())
+    }
+    let fuse_args: Vec<str> = ["-u", "--", path.clone()]
+    match csi_proc_run("fusermount3", fuse_args) {
+        .Ok(out) => {
+            if !csi_output_ok(out) && csi_path_mounted(path.clone()) {
+                return .Err("unmount $path failed: ${csi_output_text(out)}")
+            }
+        },
+        .Err(_) => {
+            if csi_path_mounted(path.clone()) {
+                return .Err("unmount $path failed and fusermount3 is unavailable")
+            }
+        },
+    }
+    if csi_path_mounted(path.clone()) {
+        return .Err("unmount $path failed: path is still mounted")
+    }
+    .Ok(())
+}
+
 priv fn csi_valid_mount_flag(flag: str) -> bool {
     if flag.is_empty() { return false }
     if flag.starts_with("-") { return false }
@@ -322,7 +518,8 @@ priv fn csi_mount_bind_tree(staging: str, target: str, is_block: bool, flags: Ve
     Result.Ok(())
 }
 
-priv fn csi_safe_fs_type(fs_type: str, is_block: bool) -> bool {
+priv fn csi_safe_fs_type(fs_type: str, is_block: bool, is_rwx: bool) -> bool {
+    if is_rwx { return fs_type.is_empty() || fs_type == "fuse" || fs_type == "bs3" || fs_type == "bs3fs" }
     if is_block { return fs_type.is_empty() || fs_type == "ext4" || fs_type == "xfs" }
     fs_type == "ext4" || fs_type == "xfs"
 }
@@ -466,7 +663,7 @@ priv fn csi_abort_stage(ctrl_sock: str, move child: std.sys.IoChild) needs { std
     }
 }
 
-priv fn csi_detach_and_wait(ctrl_sock: str, pid: u32) -> Result<(), str> needs { std.sys.Process, WaitPid, std.sys.Fs, std.sys.Clock, std.os.Libc, UnixConnect } {
+priv fn csi_detach_and_wait(ctrl_sock: str, pid: u32) -> Result<(), str> needs { std.sys.Process, PidSys, std.sys.Fs, std.sys.Clock, std.os.Libc, UnixConnect } {
     if !ctrl_sock.is_empty() {
         let exists = try { std.sys.Fs.exists(ctrl_sock)? } catch { std.sys.IoError { .. } => false }
         if exists {
@@ -484,7 +681,7 @@ priv fn csi_detach_and_wait(ctrl_sock: str, pid: u32) -> Result<(), str> needs {
         if !reaped {
             let status = std.bytes.Bytes.zeroed(8)
             let dst = status.slice_mut(0, 8)
-            let res = try { WaitPid.waitpid(pid.to_i32(), mut dst, 1)? } catch { std.os.Errno { .. } => -1 }
+            let res = try { PidSys.waitpid(pid.to_i32(), mut dst, 1)? } catch { std.os.Errno { .. } => -1 }
             if res < 0 || res == pid.to_i32() {
                 reaped = true
             }
@@ -662,7 +859,7 @@ priv fn csi_remove_quiet(path: str) needs { std.sys.Fs } {
 priv fn csi_write_stage_meta(ctrl_dir: str, volume_id: str, info: StagedInfo) -> Result<(), str> needs { std.sys.Fs } {
     let path = csi_stage_file(ctrl_dir.clone(), volume_id.clone())
     let tmp = "${path}.tmp"
-    let text = "dev_path=${info.dev_path}\nctrl_path=${info.ctrl_sock}\nstaging_target_path=${info.staging_target_path}\nreadonly=${if info.readonly { "1" } else { "0" }}\nfs_type=${info.fs_type}\nis_block=${if info.is_block { "1" } else { "0" }}\ndriver=${info.driver}\n"
+    let text = "dev_path=${info.dev_path}\nctrl_path=${info.ctrl_sock}\nstaging_target_path=${info.staging_target_path}\nreadonly=${if info.readonly { "1" } else { "0" }}\nfs_type=${info.fs_type}\nis_block=${if info.is_block { "1" } else { "0" }}\ndriver=${info.driver}\npid=${info.pid}\n"
     let wrote = try { std.sys.Fs.write(tmp.clone(), std.bytes.of_str(text.clone()))?; true } catch { std.sys.IoError { .. } => false }
     if !wrote {
         csi_remove_quiet(tmp.clone())
@@ -688,6 +885,7 @@ priv fn csi_read_stage_meta(cfg: NodeBackendCfg, volume_id: str) -> Option<Stage
     let fs_type = ""
     let is_block = false
     let driver = ""
+    let pid: u32 = 0
     for line in text.lines() {
         let eq = line.find("=") catch { std.NotFound { .. } => continue }
         let key = line[..eq].trim().clone()
@@ -699,6 +897,13 @@ priv fn csi_read_stage_meta(cfg: NodeBackendCfg, volume_id: str) -> Option<Stage
         else if key == "fs_type" { fs_type = val }
         else if key == "is_block" { is_block = csi_parse_bool(val) }
         else if key == "driver" { driver = val }
+        else if key == "pid" {
+            let parsed = std.num.parse_u64(val) catch {
+                std.Malformed { .. } => 0,
+                std.Overflow { .. } => 0,
+            }
+            pid = parsed.to_u32()
+        }
     }
     if dev_path.is_empty() || staging.is_empty() { return .None }
     let drv = if driver.is_empty() { cfg.driver.clone() } else { driver.clone() }
@@ -710,7 +915,7 @@ priv fn csi_read_stage_meta(cfg: NodeBackendCfg, volume_id: str) -> Option<Stage
         is_block,
         readonly,
         driver: drv.clone(),
-        pid: 0,
+        pid: if drv == RWX_MODE { pid } else { 0 },
     })
 }
 
@@ -817,11 +1022,133 @@ priv fn csi_verify_staged(existing: StagedInfo, spec: csi.StageSpec) -> () needs
         fail csi.NodeErr { code: csi.GRPC_ALREADY_EXISTS, msg: "volume is already staged with different parameters" }
     }
     let mounted = csi_path_mounted(spec.staging_target_path.clone())
+    if existing.driver == RWX_MODE || existing.dev_path == RWX_MODE {
+        if !mounted {
+            fail csi.NodeErr { code: csi.GRPC_FAILED_PRECONDITION, msg: "staged rwx volume is no longer mounted" }
+        }
+        if existing.pid != 0 {
+            let alive = try { std.sys.Fs.exists("/proc/${existing.pid}")? } catch { std.sys.IoError { .. } => false }
+            if !alive {
+                fail csi.NodeErr { code: csi.GRPC_FAILED_PRECONDITION, msg: "staged rwx mount process is no longer running" }
+            }
+        }
+        return ()
+    }
     let dev_ok = csi_valid_dev_path(existing.dev_path.clone()) && (try { std.sys.Fs.exists(existing.dev_path.clone())? } catch { std.sys.IoError { .. } => false })
     let ctrl_ok = existing.ctrl_sock.is_empty() || (try { std.sys.Fs.exists(existing.ctrl_sock.clone())? } catch { std.sys.IoError { .. } => false })
     if !mounted || !dev_ok || !ctrl_ok {
         fail csi.NodeErr { code: csi.GRPC_FAILED_PRECONDITION, msg: "staged volume is no longer healthy" }
     }
+}
+
+priv fn csi_rwx_wait_mounted(
+    staging: str,
+    log_path: str,
+    move child: std.sys.IoChild,
+) -> Result<u32, csi.NodeErr> needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    let waited: u64 = 0
+    let ready = false
+    let exited_early: Option<std.sys.Exit> = .None
+    while waited < 15_000 && !ready && exited_early.is_none() {
+        let st: Option<std.sys.Exit> = try { child.try_wait()? } catch { std.sys.IoError { .. } => .Some(.Unknown) }
+        match st {
+            .Some(e) => { exited_early = .Some(e) },
+            .None => {
+                if csi_path_mounted(staging) {
+                    ready = true
+                } else {
+                    std.sys.Clock.sleep(std.time.millis(50))
+                    waited += 50
+                }
+            },
+        }
+    }
+    if !ready {
+        let _ = csi_umount_rwx(staging.clone())
+        let exited = exited_early.is_some()
+        if exited {
+            let _ = try { child.close_exit()?; true } catch { std.sys.IoError { .. } => false }
+        } else {
+            child.abort()
+        }
+        match exited_early {
+            .Some(e) => return .Err(csi.NodeErr { code: csi.GRPC_INTERNAL, msg: "bs3 mount exited before the mount was ready (${csi_exit_desc(e)})${csi_log_tail(log_path)}" }),
+            .None => return .Err(csi.NodeErr { code: csi.GRPC_INTERNAL, msg: "timed out waiting for bs3 mount to become ready" }),
+        }
+    }
+    let pid = match child.detach() {
+        .Ok(p) => p,
+        .Err(std.sys.IoDetachError { child: c, error: _ }) => {
+            let _ = csi_umount_rwx(staging.clone())
+            c.abort()
+            return .Err(csi.NodeErr { code: csi.GRPC_INTERNAL, msg: "cannot detach bs3 mount child" })
+        },
+    }
+    Result.Ok(pid)
+}
+
+priv fn csi_spawn_rwx_stage(
+    cfg: NodeBackendCfg,
+    spec: csi.StageSpec,
+    staging: str,
+    log_path: str,
+) -> Result<StagedInfo, csi.NodeErr> needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    let program = std.sys.Process.self_path() catch {
+        std.sys.IoError { .. } => { return .Err(csi.NodeErr { code: csi.GRPC_INTERNAL, msg: "cannot locate the bs3 binary" }) },
+    }
+    let name = match csi_rwx_name(spec.volume_id.clone()) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(csi.NodeErr { code: e.code, msg: e.msg }),
+    }
+    let store_prefix = csi_effective_store_prefix(cfg.prefix.clone())
+    let mount_src = "${cfg.bucket}/${store_prefix}rwx/${name}/"
+    let cmd = std.sys.command(program.clone())
+    std.sys.arg(mut cmd, "mount")
+    std.sys.arg(mut cmd, mount_src.clone())
+    std.sys.arg(mut cmd, staging.clone())
+    match cfg.server.clone() {
+        .Some(v) => {
+            std.sys.arg(mut cmd, "--server")
+            std.sys.arg(mut cmd, v)
+        },
+        .None => {},
+    }
+    match cfg.r#region.clone() {
+        .Some(v) => {
+            std.sys.arg(mut cmd, "--region")
+            std.sys.arg(mut cmd, v)
+        },
+        .None => {},
+    }
+    if cfg.plain_http { std.sys.arg(mut cmd, "--plain-http") }
+    match cfg.ram_mb {
+        .Some(mb) => if mb > 0 && mb <= 4096 {
+            std.sys.arg(mut cmd, "--cache-mb")
+            std.sys.arg(mut cmd, "${mb}")
+        },
+        .None => {},
+    }
+    std.sys.arg(mut cmd, "--allow-other")
+    if spec.readonly { std.sys.arg(mut cmd, "--read-only") }
+    cmd.env = .Some(cfg.env_entries.clone())
+    let spawn_opts = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .File { path: log_path.clone(), append: true }, own_group: false, reset_sigpipe: false }
+    let child = std.sys.spawn_io(cmd, spawn_opts) catch {
+        std.sys.IoError { .. } => { return .Err(csi.NodeErr { code: csi.GRPC_INTERNAL, msg: "cannot start bs3 mount" }) },
+    }
+    let pid = match csi_rwx_wait_mounted(staging.clone(), log_path, move child) {
+        .Ok(p) => p,
+        .Err(e) => return .Err(e),
+    }
+    Result.Ok(StagedInfo {
+        ctrl_sock: "",
+        dev_path: RWX_MODE.clone(),
+        staging_target_path: staging.clone(),
+        fs_type: spec.fs_type.clone(),
+        is_block: false,
+        readonly: spec.readonly,
+        driver: RWX_MODE.clone(),
+        pid,
+    })
 }
 
 priv fn csi_spawn_stage(
@@ -856,9 +1183,23 @@ priv fn csi_spawn_stage(
     match cfg.lease_ttl_ms { .Some(v) => std.sys.arg(mut cmd, "--lease-ttl-ms=${v}"), .None => {} }
     match cfg.dirty_mb { .Some(v) => std.sys.arg(mut cmd, "--dirty-mb=${v}"), .None => {} }
     match cfg.ram_mb { .Some(v) => std.sys.arg(mut cmd, "--ram-mb=${v}"), .None => {} }
-    match cfg.cache_dir.clone() { .Some(v) => std.sys.arg(mut cmd, "--cache-dir=${v}"), .None => {} }
+    match cfg.cache_dir.clone() {
+        .Some(v) => {
+            std.sys.arg(mut cmd, "--cache-dir=${v}")
+            if cfg.hydrate && cfg.cache_mb.is_none() && cfg.cache_gb.is_none() {
+                std.sys.arg(mut cmd, "--cache-mb=1024")
+            }
+        },
+        .None => {},
+    }
     match cfg.cache_mb { .Some(v) => std.sys.arg(mut cmd, "--cache-mb=${v}"), .None => {} }
     match cfg.cache_gb { .Some(v) => std.sys.arg(mut cmd, "--cache-gb=${v}"), .None => {} }
+    if cfg.hydrate {
+        match cfg.cache_dir.clone() {
+            .Some(v) => if !v.is_empty() { std.sys.arg(mut cmd, "--hydrate") },
+            .None => {},
+        }
+    }
     cmd.env = .Some(cfg.env_entries.clone())
     let spawn_opts = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .File { path: log_path.clone(), append: true }, own_group: false, reset_sigpipe: false }
     let child = std.sys.spawn_io(cmd, spawn_opts) catch {
@@ -913,6 +1254,148 @@ priv fn csi_clone_source(src: Option<csi.VolumeContentSource>) -> Option<csi.Vol
     }
 }
 
+priv fn csi_param_eq(entries: Vec<(str, str)>, key: str, val: str) -> bool {
+    match csi_find_param(entries, key) {
+        .Some(v) => v == val,
+        .None => false,
+    }
+}
+
+priv fn csi_rwx_read_marker(store: std.sync.Shared<bs3blk.Store>, name: str, timeout_ms: u64) -> Result<Option<(u64, str)>, csi.CsiErr> needs { base.Outbound, bs3blk.BootClock, std.sys.Clock } {
+    let key = csi_rwx_marker_key(name)
+    let got = match csi_store_get(store, key, timeout_ms) {
+        .Ok(v) => v,
+        .Err(e) => return Result.Err(map_blk_err(e)),
+    }
+    match got {
+        .NotFound => Result.Ok(Option.None),
+        .Found { body, etag } => {
+            let text = std.text.from_utf8_lossy(body.view_of()).clone()
+            match csi_rwx_marker_capacity(text) {
+                .Some(cap) => Result.Ok(Option.Some((cap, etag.clone()))),
+                .None => Result.Err(csi.CsiErr { code: csi.GRPC_INTERNAL, msg: "malformed rwx volume marker" }),
+            }
+        },
+    }
+}
+
+priv fn csi_rwx_create_marker(store: std.sync.Shared<bs3blk.Store>, name: str, capacity: u64, timeout_ms: u64) -> Result<(), csi.CsiErr> needs { base.Outbound, bs3blk.BootClock, std.sys.Clock } {
+    let key = csi_rwx_marker_key(name.clone())
+    let text = csi_rwx_marker_text(name.clone(), capacity)
+    let put = match csi_store_put_new(store, key.clone(), text, timeout_ms) {
+        .Ok(v) => v,
+        .Err(e) => return Result.Err(map_blk_err(e)),
+    }
+    match put {
+        .Created { etag: _ } => Result.Ok(()),
+        .PreconditionFailed => {
+            let existing = match csi_rwx_read_marker(store, name.clone(), timeout_ms) {
+                .Ok(v) => v,
+                .Err(e) => return Result.Err(e),
+            }
+            match existing {
+                .Some(pair) => {
+                    if pair.0 != capacity {
+                        return Result.Err(csi.CsiErr { code: csi.GRPC_ALREADY_EXISTS, msg: "volume already exists with a different capacity" })
+                    }
+                    Result.Ok(())
+                },
+                .None => Result.Err(csi.CsiErr { code: csi.GRPC_INTERNAL, msg: "rwx volume marker disappeared during create" }),
+            }
+        },
+        .Rejected { status, errno, msg: _ } => {
+            Result.Err(map_blk_err(bs3blk.BlkErr { errno, msg: "PUT rejected with status ${status}" }))
+        },
+        .Uncertain { msg: why } => {
+            let existing = match csi_rwx_read_marker(store, name.clone(), timeout_ms) {
+                .Ok(v) => v,
+                .Err(e) => return Result.Err(e),
+            }
+            match existing {
+                .Some(pair) => {
+                    if pair.0 != capacity {
+                        return Result.Err(csi.CsiErr { code: csi.GRPC_ALREADY_EXISTS, msg: "volume already exists with a different capacity" })
+                    }
+                    Result.Ok(())
+                },
+                .None => Result.Err(csi.CsiErr { code: csi.GRPC_INTERNAL, msg: "rwx volume create uncertain: ${why}" }),
+            }
+        },
+    }
+}
+
+priv fn csi_rwx_delete_prefix(store: std.sync.Shared<bs3blk.Store>, name: str, timeout_ms: u64) -> Result<(), csi.CsiErr> needs { base.Outbound, bs3blk.BootClock, std.sys.Clock } {
+    let prefix = csi_rwx_prefix(name)
+    let pass: u64 = 0
+    while pass < 3 {
+        let listed = match csi_store_list_all(store, prefix, timeout_ms) {
+            .Ok(v) => v,
+            .Err(e) => return Result.Err(map_blk_err(e)),
+        }
+        if listed.len() == 0 {
+            return Result.Ok(())
+        }
+        let retry = false
+        for i in 0..listed.len() {
+            let rel_key = listed[i].rel_key.clone()
+            let etag = listed[i].etag.clone()
+            let outcome = match csi_store_delete_match(store, rel_key, etag, timeout_ms) {
+                .Ok(v) => v,
+                .Err(e) => return Result.Err(map_blk_err(e)),
+            }
+            match outcome {
+                .Deleted => {}
+                .NotFound => {}
+                .PreconditionFailed => { retry = true }
+                .Rejected { status, errno, msg: _ } => {
+                    return Result.Err(map_blk_err(bs3blk.BlkErr { errno, msg: "DELETE rejected with status ${status}" }))
+                },
+                .Uncertain { msg: _ } => {
+                    return Result.Err(csi.CsiErr { code: csi.GRPC_INTERNAL, msg: "rwx volume delete outcome uncertain" })
+                },
+            }
+        }
+        if !retry {
+            return Result.Ok(())
+        }
+        pass += 1
+    }
+    Result.Err(csi.CsiErr { code: csi.GRPC_INTERNAL, msg: "could not delete all rwx volume objects due to concurrent changes" })
+}
+
+priv fn csi_rwx_delete_marker(store: std.sync.Shared<bs3blk.Store>, name: str, timeout_ms: u64) -> Result<(), csi.CsiErr> needs { base.Outbound, bs3blk.BootClock, std.sys.Clock } {
+    let key = csi_rwx_marker_key(name)
+    let pass: u64 = 0
+    while pass < 3 {
+        let head = match csi_store_head(store, key, timeout_ms) {
+            .Ok(v) => v,
+            .Err(e) => return Result.Err(map_blk_err(e)),
+        }
+        match head {
+            .NotFound => return Result.Ok(()),
+            .Found { size: _, etag } => {
+                let outcome = match csi_store_delete_match(store, key, etag, timeout_ms) {
+                    .Ok(v) => v,
+                    .Err(e) => return Result.Err(map_blk_err(e)),
+                }
+                match outcome {
+                    .Deleted => return Result.Ok(()),
+                    .NotFound => return Result.Ok(()),
+                    .PreconditionFailed => {},
+                    .Rejected { status, errno, msg: _ } => {
+                        return Result.Err(map_blk_err(bs3blk.BlkErr { errno, msg: "DELETE rejected with status ${status}" }))
+                    },
+                    .Uncertain { msg: _ } => {
+                        return Result.Err(csi.CsiErr { code: csi.GRPC_INTERNAL, msg: "rwx volume marker delete outcome uncertain" })
+                    },
+                }
+            },
+        }
+        pass += 1
+    }
+    Result.Err(csi.CsiErr { code: csi.GRPC_INTERNAL, msg: "could not delete rwx volume marker due to concurrent changes" })
+}
+
 priv layer Bs3ControllerBackend(move store: std.sync.Shared<bs3blk.Store>, bucket: str, timeout_ms: u64): csi.ControllerBackend needs { base.Outbound, bs3blk.BootClock, std.sys.Clock, std.sys.Random } {
     defer csi_release_store(move store)
     fn create_volume(name: str, capacity_bytes: i64, parameters: Vec<(str, str)>, source: Option<csi.VolumeContentSource>) -> csi.Volume fails { csi.CsiErr } {
@@ -923,6 +1406,23 @@ priv layer Bs3ControllerBackend(move store: std.sync.Shared<bs3blk.Store>, bucke
             fail csi.CsiErr { code: csi.GRPC_INVALID_ARGUMENT, msg: "capacity_bytes must be positive" }
         }
         let capacity = capacity_bytes.to_u64()
+        if csi_param_eq(parameters.clone(), "mode", RWX_MODE) {
+            if name.len() > 59 || !csi_valid_volume_id("${RWX_VOLUME_PREFIX}${name}") {
+                fail csi.CsiErr { code: csi.GRPC_INVALID_ARGUMENT, msg: "rwx-fuse volume name is too long" }
+            }
+            match source {
+                .None => {}
+                .Some(_) => fail csi.CsiErr { code: csi.GRPC_INVALID_ARGUMENT, msg: "volume_content_source is not supported for rwx-fuse volumes" },
+            }
+            match csi_rwx_create_marker(store, name.clone(), capacity, timeout_ms) {
+                .Ok(()) => {}
+                .Err(e) => fail e,
+            }
+            return csi_rwx_volume(name.clone(), capacity_bytes)
+        }
+        if name.starts_with(RWX_VOLUME_PREFIX) {
+            fail csi.CsiErr { code: csi.GRPC_INVALID_ARGUMENT, msg: "volume name uses reserved rwx-- prefix" }
+        }
         let chunk_bytes = match csi_chunk_bytes(parameters.clone()) {
             .Ok(v) => v,
             .Err(e) => fail e,
@@ -1012,6 +1512,21 @@ priv layer Bs3ControllerBackend(move store: std.sync.Shared<bs3blk.Store>, bucke
     }
 
     fn delete_volume(volume_id: str) fails { csi.CsiErr } {
+        if csi_is_rwx_volume_id(volume_id.clone()) {
+            let name = match csi_rwx_name(volume_id.clone()) {
+                .Ok(v) => v,
+                .Err(e) => fail e,
+            }
+            match csi_rwx_delete_prefix(store, name, timeout_ms) {
+                .Ok(()) => {}
+                .Err(e) => fail e,
+            }
+            match csi_rwx_delete_marker(store, name, timeout_ms) {
+                .Ok(()) => {}
+                .Err(e) => fail e,
+            }
+            return ()
+        }
         let res: Result<(), bs3blk.BlkErr> = try { csi_ctrl_remove(store, volume_id, now_wall_ms()?, timeout_ms) } catch { e => Result.Err(e) }
         match res {
             .Ok(()) => {}
@@ -1020,6 +1535,24 @@ priv layer Bs3ControllerBackend(move store: std.sync.Shared<bs3blk.Store>, bucke
     }
 
     fn publish_volume(volume_id: str, _node_id: str, _readonly: bool, _volume_context: Vec<(str, str)>) -> Vec<(str, str)> fails { csi.CsiErr } {
+        if csi_is_rwx_volume_id(volume_id.clone()) {
+            let name = match csi_rwx_name(volume_id.clone()) {
+                .Ok(v) => v,
+                .Err(e) => fail e,
+            }
+            let head = match csi_store_head(store, csi_rwx_marker_key(name.clone()), timeout_ms) {
+                .Ok(v) => v,
+                .Err(e) => fail map_blk_err(e),
+            }
+            match head {
+                .Found { size: _, etag: _ } => {}
+                .NotFound => fail csi.CsiErr { code: csi.GRPC_NOT_FOUND, msg: "volume not found" },
+            }
+            let ctx: Vec<(str, str)> = []
+            ctx.push(("mode", RWX_MODE.clone()))
+            ctx.push(("prefix", csi_rwx_prefix(name.clone())))
+            return ctx
+        }
         let info = match csi_ctrl_info(store, volume_id.clone(), timeout_ms) { .Ok(v) => v, .Err(e) => fail map_blk_err(e) }
         let ctx: Vec<(str, str)> = []
         ctx.push(("volume_name", volume_id.clone()))
@@ -1029,6 +1562,20 @@ priv layer Bs3ControllerBackend(move store: std.sync.Shared<bs3blk.Store>, bucke
     }
 
     fn unpublish_volume(volume_id: str, _node_id: str) fails { csi.CsiErr } {
+        if csi_is_rwx_volume_id(volume_id.clone()) {
+            let name = match csi_rwx_name(volume_id.clone()) {
+                .Ok(v) => v,
+                .Err(e) => fail e,
+            }
+            let head = match csi_store_head(store, csi_rwx_marker_key(name.clone()), timeout_ms) {
+                .Ok(v) => v,
+                .Err(e) => fail map_blk_err(e),
+            }
+            match head {
+                .Found { size: _, etag: _ } => return (),
+                .NotFound => fail csi.CsiErr { code: csi.GRPC_NOT_FOUND, msg: "volume not found" },
+            }
+        }
         let res: Result<bs3blk.HeadDoc, bs3blk.BlkErr> = csi_ctrl_info(store, volume_id.clone(), timeout_ms)
         match res {
             .Ok(_) => {}
@@ -1037,11 +1584,26 @@ priv layer Bs3ControllerBackend(move store: std.sync.Shared<bs3blk.Store>, bucke
     }
 
     fn volume_exists(volume_id: str) -> bool fails { csi.CsiErr } {
-        let res: Result<bs3blk.HeadDoc, bs3blk.BlkErr> = csi_ctrl_info(store, volume_id.clone(), timeout_ms)
-        match res {
-            .Ok(_) => true,
-            .Err(e) => {
-                if e.errno == bs3blk.ENOENT { false } else { fail map_blk_err(e) }
+        if csi_is_rwx_volume_id(volume_id.clone()) {
+            let name = match csi_rwx_name(volume_id.clone()) {
+                .Ok(v) => v,
+                .Err(_) => return false,
+            }
+            let head = match csi_store_head(store, csi_rwx_marker_key(name.clone()), timeout_ms) {
+                .Ok(v) => v,
+                .Err(e) => if e.errno == bs3blk.ENOENT { return false } else { fail map_blk_err(e) },
+            }
+            match head {
+                .Found { size: _, etag: _ } => true,
+                .NotFound => false,
+            }
+        } else {
+            let res: Result<bs3blk.HeadDoc, bs3blk.BlkErr> = csi_ctrl_info(store, volume_id.clone(), timeout_ms)
+            match res {
+                .Ok(_) => true,
+                .Err(e) => {
+                    if e.errno == bs3blk.ENOENT { false } else { fail map_blk_err(e) }
+                }
             }
         }
     }
@@ -1132,6 +1694,45 @@ priv layer Bs3ControllerBackend(move store: std.sync.Shared<bs3blk.Store>, bucke
         if limit_bytes < 0 {
             fail csi.CsiErr { code: csi.GRPC_INVALID_ARGUMENT, msg: "limit_bytes must not be negative" }
         }
+        if csi_is_rwx_volume_id(volume_id.clone()) {
+            let name = match csi_rwx_name(volume_id.clone()) {
+                .Ok(v) => v,
+                .Err(e) => fail e,
+            }
+            let req = required_bytes.to_u64()
+            if limit_bytes > 0 && req > limit_bytes.to_u64() {
+                fail csi.CsiErr { code: csi.GRPC_INVALID_ARGUMENT, msg: "requested capacity exceeds limit_bytes" }
+            }
+            let marker = match csi_rwx_read_marker(store, name.clone(), timeout_ms) {
+                .Ok(v) => v,
+                .Err(e) => fail e,
+            }
+            let pair = match marker {
+                .Some(v) => v,
+                .None => fail csi.CsiErr { code: csi.GRPC_NOT_FOUND, msg: "volume not found" },
+            }
+            let current = pair.0
+            let etag = pair.1
+            if req < current {
+                fail csi.CsiErr { code: csi.GRPC_INVALID_ARGUMENT, msg: "rwx-fuse volumes cannot shrink" }
+            }
+            if req == current {
+                return (current.to_i64(), false)
+            }
+            let text = csi_rwx_marker_text(name.clone(), req)
+            let put = match csi_store_put_match(store, csi_rwx_marker_key(name.clone()), etag, text, timeout_ms) {
+                .Ok(v) => v,
+                .Err(e) => fail map_blk_err(e),
+            }
+            match put {
+                .Created { etag: _ } => return (req.to_i64(), false),
+                .PreconditionFailed => fail csi.CsiErr { code: csi.GRPC_ABORTED, msg: "rwx volume was modified concurrently; retry expansion" },
+                .Rejected { status, errno, msg: _ } => {
+                    fail map_blk_err(bs3blk.BlkErr { errno, msg: "PUT rejected with status ${status}" })
+                },
+                .Uncertain { msg: why } => fail csi.CsiErr { code: csi.GRPC_INTERNAL, msg: "rwx volume marker update uncertain: ${why}" },
+            }
+        }
         let info = match csi_ctrl_info(store, volume_id.clone(), timeout_ms) { .Ok(v) => v, .Err(e) => fail map_blk_err(e) }
         let req = required_bytes.to_u64()
         let size_ok: Result<u64, bs3blk.BlkErr> = try { Result.Ok(bs3blk.validate_volume_size(req, info.chunk_bytes)?) } catch { e => Result.Err(e) }
@@ -1156,19 +1757,19 @@ priv layer Bs3ControllerBackend(move store: std.sync.Shared<bs3blk.Store>, bucke
     }
 }
 
-priv fn csi_reap_pid(pid: u32) needs { WaitPid, std.sys.Clock, std.sys.Process } {
+priv fn csi_reap_pid(pid: u32) needs { PidSys, std.sys.Clock, std.sys.Process } {
     let status = std.bytes.Bytes.zeroed(8)
     let waited: u64 = 0
     while waited < 5000 {
         let dst = status.slice_mut(0, 8)
-        let res = try { WaitPid.waitpid(pid.to_i32(), mut dst, 1)? } catch { std.os.Errno { .. } => -1 }
+        let res = try { PidSys.waitpid(pid.to_i32(), mut dst, 1)? } catch { std.os.Errno { .. } => -1 }
         if res != 0 { return }
         std.sys.Clock.sleep(std.time.millis(25))
         waited += 25
     }
     let _ = try { std.sys.Process.kill(pid.to_u64(), std.sys.SIGKILL)?; true } catch { std.os.Errno { .. } => false }
     let dst2 = status.slice_mut(0, 8)
-    let _ = try { WaitPid.waitpid(pid.to_i32(), mut dst2, 0)? } catch { std.os.Errno { .. } => -1 }
+    let _ = try { PidSys.waitpid(pid.to_i32(), mut dst2, 0)? } catch { std.os.Errno { .. } => -1 }
 }
 
 priv fn csi_release_state(move state: std.sync.Shared<std.sync.Mutex<NodeState>>) {
@@ -1193,7 +1794,14 @@ priv layer Bs3NodeBackend(move cfg: NodeBackendCfg, move state: std.sync.Shared<
         if !csi_valid_abs_path(spec.staging_target_path.clone()) {
             fail csi.NodeErr { code: csi.GRPC_INVALID_ARGUMENT, msg: "staging_target_path must be an absolute clean path" }
         }
-        if !csi_safe_fs_type(spec.fs_type.clone(), spec.is_block) {
+        let is_rwx = match csi_node_rwx_mode(spec.volume_id.clone(), spec.volume_context.clone()) {
+            .Ok(v) => v,
+            .Err(e) => fail e,
+        }
+        if is_rwx && spec.is_block {
+            fail csi.NodeErr { code: csi.GRPC_INVALID_ARGUMENT, msg: "rwx-fuse volumes require mount access type" }
+        }
+        if !csi_safe_fs_type(spec.fs_type.clone(), spec.is_block, is_rwx) {
             fail csi.NodeErr { code: csi.GRPC_INVALID_ARGUMENT, msg: "fs_type must be ext4 or xfs" }
         }
         match csi_validate_mount_flags(spec.mount_flags.clone()) {
@@ -1224,8 +1832,28 @@ priv layer Bs3NodeBackend(move cfg: NodeBackendCfg, move state: std.sync.Shared<
             .Ok(()) => {}
             .Err(why) => fail csi.NodeErr { code: csi.GRPC_INTERNAL, msg: why },
         }
-        let ctrl_sock = csi_ctrl_file(cfg.ctrl_dir.clone(), spec.volume_id.clone())
         let log_path = std.path.join(cfg.ctrl_dir.clone(), "${spec.volume_id}.log")
+        if is_rwx {
+            match csi_ensure_dir(spec.staging_target_path.clone()) {
+                .Ok(()) => {}
+                .Err(why) => fail csi.NodeErr { code: csi.GRPC_INTERNAL, msg: why },
+            }
+            let info = match csi_spawn_rwx_stage(cfg, spec, spec.staging_target_path.clone(), log_path.clone()) {
+                .Ok(v) => v,
+                .Err(e) => fail e,
+            }
+            match csi_write_stage_meta(cfg.ctrl_dir.clone(), spec.volume_id.clone(), info) {
+                .Ok(()) => {}
+                .Err(why) => {
+                    let _ = csi_umount_rwx(info.staging_target_path.clone())
+                    if info.pid != 0 { csi_reap_pid(info.pid) }
+                    fail csi.NodeErr { code: csi.GRPC_INTERNAL, msg: why }
+                },
+            }
+            csi_state_insert_staged(state, spec.volume_id.clone(), info)
+            return ()
+        }
+        let ctrl_sock = csi_ctrl_file(cfg.ctrl_dir.clone(), spec.volume_id.clone())
         let dev = if cfg.driver == "nbd" {
             match csi_claim_nbd_dev(state) {
                 .Ok(d) => d,
@@ -1260,9 +1888,20 @@ priv layer Bs3NodeBackend(move cfg: NodeBackendCfg, move state: std.sync.Shared<
         if !csi_valid_abs_path(staging_target_path.clone()) {
             fail csi.NodeErr { code: csi.GRPC_INVALID_ARGUMENT, msg: "staging_target_path must be an absolute clean path" }
         }
+        let is_rwx = csi_is_rwx_volume_id(volume_id.clone())
         let found = csi_load_staged(state, cfg, volume_id.clone())
         match found {
             .Some(info) => {
+                if is_rwx || info.driver == RWX_MODE || info.dev_path == RWX_MODE {
+                    match csi_umount_rwx(staging_target_path.clone()) {
+                        .Ok(()) => {}
+                        .Err(why) => fail csi.NodeErr { code: csi.GRPC_INTERNAL, msg: why },
+                    }
+                    if info.pid != 0 { csi_reap_pid(info.pid) }
+                    let _ = csi_state_remove_staged(state, volume_id.clone())
+                    csi_remove_quiet(csi_stage_file(cfg.ctrl_dir.clone(), volume_id.clone()))
+                    return ()
+                }
                 match csi_umount_path(staging_target_path.clone()) {
                     .Ok(()) => {}
                     .Err(why) => fail csi.NodeErr { code: csi.GRPC_INTERNAL, msg: why },
@@ -1280,6 +1919,14 @@ priv layer Bs3NodeBackend(move cfg: NodeBackendCfg, move state: std.sync.Shared<
                 csi_release_nbd_dev(state, info.dev_path.clone())
             },
             .None => {
+                if is_rwx {
+                    match csi_umount_rwx(staging_target_path.clone()) {
+                        .Ok(()) => {}
+                        .Err(why) => fail csi.NodeErr { code: csi.GRPC_INTERNAL, msg: why },
+                    }
+                    csi_remove_quiet(csi_stage_file(cfg.ctrl_dir.clone(), volume_id.clone()))
+                    return ()
+                }
                 match csi_umount_path(staging_target_path.clone()) {
                     .Ok(()) => {}
                     .Err(why) => fail csi.NodeErr { code: csi.GRPC_INTERNAL, msg: why },
@@ -1307,6 +1954,13 @@ priv layer Bs3NodeBackend(move cfg: NodeBackendCfg, move state: std.sync.Shared<
         match csi_validate_mount_flags(spec.mount_flags.clone()) {
             .Ok(()) => {},
             .Err(why) => fail csi.NodeErr { code: csi.GRPC_INVALID_ARGUMENT, msg: why },
+        }
+        let is_rwx = match csi_node_rwx_mode(spec.volume_id.clone(), spec.volume_context.clone()) {
+            .Ok(v) => v,
+            .Err(e) => fail e,
+        }
+        if is_rwx && spec.is_block {
+            fail csi.NodeErr { code: csi.GRPC_INVALID_ARGUMENT, msg: "rwx-fuse volumes require mount access type" }
         }
         let meta = match csi_load_staged(state, cfg, spec.volume_id.clone()) {
             .Some(m) => m,
@@ -1355,6 +2009,9 @@ priv layer Bs3NodeBackend(move cfg: NodeBackendCfg, move state: std.sync.Shared<
             .Some(m) => m,
             .None => fail csi.NodeErr { code: csi.GRPC_NOT_FOUND, msg: "volume is not staged on this node" },
         }
+        if csi_is_rwx_volume_id(volume_id.clone()) || meta.driver == RWX_MODE || meta.dev_path == RWX_MODE {
+            return required_bytes
+        }
         if meta.readonly {
             fail csi.NodeErr { code: csi.GRPC_FAILED_PRECONDITION, msg: "cannot expand a read-only staged volume" }
         }
@@ -1394,6 +2051,53 @@ priv layer Bs3NodeBackend(move cfg: NodeBackendCfg, move state: std.sync.Shared<
             }
         }
         capacity
+    }
+
+    fn get_volume_stats(volume_id: str, volume_path: str, staging_target_path: str) -> csi.VolumeStats fails { csi.NodeErr } {
+        if !csi_valid_volume_id(volume_id.clone()) {
+            fail csi.NodeErr { code: csi.GRPC_INVALID_ARGUMENT, msg: "invalid volume_id" }
+        }
+        if !csi_valid_abs_path(volume_path.clone()) {
+            fail csi.NodeErr { code: csi.GRPC_INVALID_ARGUMENT, msg: "volume_path must be an absolute clean path" }
+        }
+        if !staging_target_path.is_empty() && !csi_valid_abs_path(staging_target_path.clone()) {
+            fail csi.NodeErr { code: csi.GRPC_INVALID_ARGUMENT, msg: "staging_target_path must be an absolute clean path" }
+        }
+        let exists = try { std.sys.Fs.exists(volume_path.clone())? } catch { std.sys.IoError { .. } => false }
+        if !exists {
+            fail csi.NodeErr { code: csi.GRPC_NOT_FOUND, msg: "volume_path not found: $volume_path" }
+        }
+        let stats = match csi_statvfs_path(volume_path.clone()) {
+            .Ok(v) => v,
+            .Err(errno) => {
+                if errno == bs3blk.ENOENT {
+                    fail csi.NodeErr { code: csi.GRPC_NOT_FOUND, msg: "volume_path not found: $volume_path" }
+                }
+                fail csi.NodeErr { code: csi.GRPC_INTERNAL, msg: "statvfs failed for $volume_path: errno ${errno}" }
+            },
+        }
+        let bytes_total = stats.0
+        let bytes_avail = stats.1
+        let inodes_total = stats.2
+        let inodes_avail = stats.3
+        let bytes_used = if bytes_total >= bytes_avail { bytes_total - bytes_avail } else { 0 }
+        let usage: Vec<csi.VolumeUsage> = []
+        usage.push(csi.VolumeUsage {
+            available: csi_clamp_i64(bytes_avail),
+            total: csi_clamp_i64(bytes_total),
+            used: csi_clamp_i64(bytes_used),
+            unit: csi.VOLUME_USAGE_UNIT_BYTES,
+        })
+        if inodes_total > 0 {
+            let inodes_used = if inodes_total >= inodes_avail { inodes_total - inodes_avail } else { 0 }
+            usage.push(csi.VolumeUsage {
+                available: csi_clamp_i64(inodes_avail),
+                total: csi_clamp_i64(inodes_total),
+                used: csi_clamp_i64(inodes_used),
+                unit: csi.VOLUME_USAGE_UNIT_INODES,
+            })
+        }
+        csi.VolumeStats { usages: usage }
     }
 }
 
@@ -1798,7 +2502,10 @@ priv fn csi_new_node_state() -> std.sync.Shared<std.sync.Mutex<NodeState>> {
 }
 
 priv fn run_block_csi(o: BlockOpts) -> u8 needs { std.sys.Host, base.Outbound, bs3blk.BootClock, csi.UnixSock, std.sys.Threads, std.tasks.Tasks, std.os.Libc, UnixConnect, WaitPid } fails { BadUsage } {
-    check_flags(o.seen.view_of(), ["mode", "endpoint", "bucket", "node-id", "driver", "ctrl-dir", "max-volumes", "cache-dir", "cache-mb", "cache-gb", "ram-mb", "dirty-mb", "lease-ttl-ms"])?
+    check_flags(o.seen.view_of(), ["mode", "endpoint", "bucket", "node-id", "driver", "ctrl-dir", "max-volumes", "cache-dir", "cache-mb", "cache-gb", "ram-mb", "dirty-mb", "lease-ttl-ms", "hydrate"])?
+    if o.hydrate && o.cache_dir.is_none() {
+        fail BadUsage { why: "--hydrate requires --cache-dir" }
+    }
     let mode = o.mode ?? "both"
     if mode != "controller" && mode != "node" && mode != "both" {
         fail BadUsage { why: "--mode must be controller, node or both" }
@@ -1863,9 +2570,14 @@ priv fn run_block_csi(o: BlockOpts) -> u8 needs { std.sys.Host, base.Outbound, b
     }
     let timeout_ms = o.timeout_ms ?? 30_000
     let now = now_wall_ms_cli()?
-    let _ = match build_volume_opts(o, timeout_ms, now) {
-        .Ok(v) => v,
-        .Err(why) => fail BadUsage { why },
+    match build_volume_opts(o, timeout_ms, now) {
+        .Ok(_) => {}
+        .Err(why) => {
+            let cache_dir_only = o.hydrate && o.cache_dir.is_some() && o.cache_mb.is_none() && o.cache_gb.is_none() && why == "--cache-dir requires --cache-mb or --cache-gb"
+            if !cache_dir_only {
+                fail BadUsage { why }
+            }
+        },
     }
     let _ = build_store_cfg(o, bucket.clone(), 30_000)?
     let env_entries = csi_build_env_entries(o.access.clone(), o.secret.clone())
@@ -1911,6 +2623,7 @@ priv fn run_block_csi(o: BlockOpts) -> u8 needs { std.sys.Host, base.Outbound, b
             cache_dir: o.cache_dir.clone(),
             cache_mb: o.cache_mb,
             cache_gb: o.cache_gb,
+            hydrate: o.hydrate,
             env_entries: env_entries.clone(),
         }
         if mode == "node" {
