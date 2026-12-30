@@ -1777,6 +1777,7 @@ pub fn serve_unix_stoppable(
                 }
             }
         }
+        std.sync.Shared.with(stop) { a => a.store(true, .Release) }
         for _ in 0..worker_count {
             let _ = std.sync.Channel.send(conns, -1)
         }

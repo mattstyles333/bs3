@@ -336,6 +336,8 @@ priv fn cosi_iam_failure(action: str, r: CosiReply) -> csi.CosiErr {
     let msg = cosi_response_message(r.text.clone())
     let grpc_code = if code == "DeleteConflict" {
         csi.GRPC_FAILED_PRECONDITION
+    } else if code == "ConcurrentModification" {
+        csi.GRPC_ABORTED
     } else {
         cosi_status_to_grpc(r.status)
     }
@@ -393,6 +395,26 @@ priv fn cosi_reconcile_access_keys(
         }
     }
     Result.Ok(())
+}
+
+priv fn cosi_ensure_no_attached_or_groups(
+    cfg: CosiConfig,
+    user: str,
+    allow_missing: bool,
+) needs { base.Outbound, std.sys.Clock } fails { csi.CosiErr } {
+    for action in ["ListAttachedUserPolicies", "ListGroupsForUser"] {
+        let r = cosi_iam_call(cfg, action, [("UserName", user.clone())])?
+        if allow_missing && cosi_is_no_such_entity(r) { return }
+        if r.status != 200 { fail cosi_iam_failure(action, r) }
+        let members = cosi_xml_all(r.text.clone(), "<member>", "</member>")
+        let truncated = cosi_xml_between(r.text.clone(), "<IsTruncated>", "</IsTruncated>") == "true"
+        if !members.is_empty() || truncated {
+            fail csi.CosiErr {
+                code: csi.GRPC_FAILED_PRECONDITION,
+                msg: "account has attached policies or group memberships; refusing to modify",
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -455,7 +477,8 @@ priv fn cosi_policy_name(bucket_id: str) -> str {
     if full.len() <= 64 { return full }
     let digest = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(bucket_id)))
     let keep = 64 - 12 - 1 - 8
-    "cosi-bucket-${bucket_id[..keep]}-${digest[..8]}"
+    let cut = bucket_id.floor_char_boundary(keep)
+    "cosi-bucket-${bucket_id[..cut]}-${digest[..8]}"
 }
 
 priv fn cosi_policy_doc(bucket_id: str, read_only: bool) -> str {
@@ -545,6 +568,7 @@ priv fn cosi_grant_bucket_access_locked(
                 }
             }
         }
+        cosi_ensure_no_attached_or_groups(cfg, user.clone(), false)?
     }
     let lk = cosi_iam_call(cfg, "ListAccessKeys", [("UserName", user.clone())])?
     if lk.status != 200 { fail cosi_iam_failure("ListAccessKeys", lk) }
@@ -597,7 +621,18 @@ priv fn cosi_grant_bucket_access_locked(
         },
     }
     if ck.status != 200 {
-        fail cosi_iam_failure("CreateAccessKey", ck)
+        let ambiguous = ck.status >= 500
+        let failure = cosi_iam_failure("CreateAccessKey", ck)
+        if ambiguous {
+            match cosi_reconcile_access_keys(cfg, user.clone()) {
+                .Ok(()) => fail failure,
+                .Err(re) => fail csi.CosiErr {
+                    code: failure.code,
+                    msg: "${failure.msg}; access key cleanup failed: ${re.msg}",
+                },
+            }
+        }
+        fail failure
     }
     let access_key_id = cosi_xml_between(ck.text.clone(), "<AccessKeyId>", "</AccessKeyId>")
     let access_secret_key = cosi_xml_between(ck.text.clone(), "<SecretAccessKey>", "</SecretAccessKey>")
@@ -673,6 +708,7 @@ priv fn cosi_revoke_bucket_access_locked(
             return
         }
         if lp.status != 200 { fail cosi_iam_failure("ListUserPolicies", lp) }
+        cosi_ensure_no_attached_or_groups(cfg, account_id.clone(), true)?
         let policies = cosi_xml_all(lp.text, "<member>", "</member>")
         let lk = cosi_iam_call(cfg, "ListAccessKeys", [("UserName", account_id.clone())])?
         if cosi_is_no_such_entity(lk) {
@@ -698,6 +734,7 @@ priv fn cosi_revoke_bucket_access_locked(
         return
     }
     if lp.status != 200 { fail cosi_iam_failure("ListUserPolicies", lp) }
+    cosi_ensure_no_attached_or_groups(cfg, account_id.clone(), true)?
     let policies = cosi_xml_all(lp.text, "<member>", "</member>")
     let has_other = false
     for p in policies {
@@ -743,6 +780,9 @@ priv fn cosi_revoke_bucket_access(
     bucket_id: str,
     account_id: str,
 ) needs { base.Outbound, std.sys.Clock } fails { csi.CosiErr } {
+    if !cosi_valid_s3_segment(bucket_id) {
+        fail csi.CosiErr { code: csi.GRPC_INVALID_ARGUMENT, msg: "invalid bucket id" }
+    }
     if !account_id.starts_with("cosi-") {
         fail csi.CosiErr {
             code: csi.GRPC_INVALID_ARGUMENT,
