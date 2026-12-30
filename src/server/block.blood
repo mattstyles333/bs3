@@ -79,6 +79,7 @@ priv struct BlockOpts {
     help: bool,
     words: Vec<str>,
     seen: Vec<str>,
+    dup_flag: Option<str>,
 }
 
 priv fn blank_opts() -> BlockOpts {
@@ -146,6 +147,28 @@ priv fn blank_opts() -> BlockOpts {
         help: false,
         words: [],
         seen: [],
+        dup_flag: .None,
+    }
+}
+
+priv fn note_flag(mut o: BlockOpts, name: str) {
+    let normalized = if name == "readonly" {
+        "read-only"
+    } else if name == "ctrl" {
+        "ctrl-sock"
+    } else {
+        name
+    }
+    if o.dup_flag.is_none() && o.seen.contains(normalized) {
+        o.dup_flag = .Some(normalized.clone())
+    }
+    o.seen.push(normalized.clone())
+}
+
+priv fn reject_duplicate_flags(o: BlockOpts) -> () fails { BadUsage } {
+    match o.dup_flag.clone() {
+        .Some(n) => fail BadUsage { why: "duplicate option --$n" },
+        .None => (),
     }
 }
 
@@ -322,7 +345,7 @@ priv fn parse_opts(args: [str]) -> BlockOpts fails { BadUsage } {
             } else {
                 o.confirm_prior_gc_stopped = true
             }
-            o.seen.push(if name == "readonly" { "read-only" } else { name })
+            note_flag(mut o, name.clone())
             continue
         }
         if !is_value_flag(name) {
@@ -521,7 +544,7 @@ priv fn parse_opts(args: [str]) -> BlockOpts fails { BadUsage } {
         } else {
             fail BadUsage { why: "unknown option --$name" }
         }
-        o.seen.push(if name == "ctrl" { "ctrl-sock" } else { name })
+        note_flag(mut o, name.clone())
     }
     o
 }
@@ -2361,6 +2384,7 @@ priv fn dispatch(o: BlockOpts) -> u8 needs { bs3blk.BlkSlots, std.sys.Host, base
             if w.len() != 3 {
                 fail BadUsage { why: "usage: bs3 block snapshot prune <bucket>/<vol> [--keep-last N] [--keep-hourly N] [--keep-daily N] [--keep-weekly N] [--dry-run]" }
             }
+            reject_duplicate_flags(o)?
             check_flags(o.seen.view_of(), ["keep-last", "keep-hourly", "keep-daily", "keep-weekly", "dry-run"])?
             let t = parse_target(w[2].clone())?
             bucket = t.bucket.clone()
@@ -2381,6 +2405,7 @@ priv fn dispatch(o: BlockOpts) -> u8 needs { bs3blk.BlkSlots, std.sys.Host, base
             if w.len() != 3 {
                 fail BadUsage { why: "usage: bs3 block backup create <bucket>/<vol> --snapshot <snap> --backup-id <id> --target-bucket <bucket> [--target-server <url>] [--target-prefix <p>] [--target-region <r>]" }
             }
+            reject_duplicate_flags(o)?
             check_flags(o.seen.view_of(), ["snapshot", "backup-id", "target-server", "target-bucket", "target-prefix", "target-region"])?
             let t = parse_target(w[2].clone())?
             bucket = t.bucket.clone()
@@ -2399,6 +2424,7 @@ priv fn dispatch(o: BlockOpts) -> u8 needs { bs3blk.BlkSlots, std.sys.Host, base
             if w.len() != 3 && w.len() != 4 {
                 fail BadUsage { why: "usage: bs3 block backup list <bucket> [vol]" }
             }
+            reject_duplicate_flags(o)?
             check_flags(o.seen.view_of(), [])?
             bucket = parse_bucket(w[2].clone())?
             if w.len() == 4 {
@@ -2410,6 +2436,7 @@ priv fn dispatch(o: BlockOpts) -> u8 needs { bs3blk.BlkSlots, std.sys.Host, base
             if w.len() != 4 {
                 fail BadUsage { why: "usage: bs3 block backup rm <bucket>/<vol> <backup-id>" }
             }
+            reject_duplicate_flags(o)?
             check_flags(o.seen.view_of(), [])?
             let t = parse_target(w[2].clone())?
             bucket = t.bucket.clone()
@@ -2424,6 +2451,7 @@ priv fn dispatch(o: BlockOpts) -> u8 needs { bs3blk.BlkSlots, std.sys.Host, base
         if w.len() != 4 {
             fail BadUsage { why: "usage: bs3 block restore <src-bucket>/<src-vol> <backup-id> <dst-bucket>/<dst-vol> [--target-server <url>] [--target-prefix <p>] [--target-region <r>]" }
         }
+        reject_duplicate_flags(o)?
         check_flags(o.seen.view_of(), ["target-server", "target-prefix", "target-region"])?
         let src = parse_target(w[1].clone())?
         backup_id = w[2].clone()
@@ -2643,10 +2671,12 @@ priv fn dispatch(o: BlockOpts) -> u8 needs { bs3blk.BlkSlots, std.sys.Host, base
         let stats = bs3blk.backup_volume(store, target_store, vol.clone(), snap_name, bid, now_wall_ms_cli()?, timeout_ms)?
         ok = say(backup_stats_output(stats, json))
     } else if op == "backup_list" {
+        let _ = now_wall_ms_cli()?
         let backups = bs3blk.list_backups(store, vol.clone(), timeout_ms)?
         let text = if json { backups_json(backups.view_of()) } else { backups_table(backups.view_of()) }
         ok = say(text)
     } else if op == "backup_rm" {
+        let _ = now_wall_ms_cli()?
         let _ = bs3blk.delete_backup(store, vol.clone(), backup_id.clone(), timeout_ms)?
         ok = say(backup_removed_output(bucket.clone(), vol.clone(), backup_id.clone(), json))
     } else if op == "restore" {
@@ -2764,7 +2794,7 @@ Common options (before or after the command):
   --secret KEY         secret key (default: BS3_SECRET_KEY, S0_SECRET_KEY, AWS_SECRET_ACCESS_KEY, MINIO_ROOT_PASSWORD)
   --region REGION      signing region (default: BS3_REGION, AWS_REGION, or us-east-1)
   --prefix PREFIX      metadata key prefix (default: _bs3blk/)
-  --timeout-ms MS      deadline in milliseconds (default: 30000; gc/backup/restore: 300000)
+  --timeout-ms MS      deadline in milliseconds (default: 30000; gc, backup create and restore: 300000)
   --json               machine-readable JSON output
   --plain-http         allow plain http to a non-loopback server
   -h, --help           show this help

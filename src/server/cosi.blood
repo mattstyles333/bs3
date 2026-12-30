@@ -18,6 +18,12 @@ priv struct CosiConfig {
     r#region: str
     driver_name: str
     public_endpoint: str
+    iam_mu: std.sync.Shared<std.sync.Mutex<()>>
+}
+
+priv fn CosiConfig.close(move c: CosiConfig) {
+    let CosiConfig { iam_mu, .. } = move c
+    std.sync.Shared.release_mutex(move iam_mu)
 }
 
 priv struct CosiCli {
@@ -51,6 +57,7 @@ priv fn cosi_cfg_clone(c: CosiConfig) -> CosiConfig {
         r#region: c.r#region.clone(),
         driver_name: c.driver_name.clone(),
         public_endpoint: c.public_endpoint.clone(),
+        iam_mu: std.sync.Shared.share(c.iam_mu),
     }
 }
 
@@ -69,7 +76,7 @@ priv fn clear_cosi_slots() needs { bs3blk.BlkSlots, std.sys.Clock } {
         while tries < 2_000 {
             match std.hot.try_box_into_inner<CosiConfig>(raw) {
                 .Some(back) => {
-                    let _ = back
+                    CosiConfig.close(move back)
                     break
                 },
                 .None => {
@@ -89,7 +96,7 @@ priv fn publish_cosi_config(cfg: CosiConfig) -> bool needs { bs3blk.BlkSlots, st
         match std.hot.try_box_new_shared_with_key<CosiConfig>(move h, key) {
             .Ok(raw) => bs3blk.BlkSlots.store(COSI_SLOT_BASE + i.to_u32(), raw),
             .Err(back) => {
-                let _ = back
+                CosiConfig.close(move back)
                 clear_cosi_slots()
                 return false
             },
@@ -323,8 +330,13 @@ priv fn cosi_status_to_grpc(status: u32) -> u32 {
 priv fn cosi_iam_failure(action: str, r: CosiReply) -> csi.CosiErr {
     let code = cosi_response_code(r.text.clone())
     let msg = cosi_response_message(r.text.clone())
+    let grpc_code = if code == "DeleteConflict" {
+        csi.GRPC_FAILED_PRECONDITION
+    } else {
+        cosi_status_to_grpc(r.status)
+    }
     csi.CosiErr {
-        code: cosi_status_to_grpc(r.status),
+        code: grpc_code,
         msg: "$action failed: ${cosi_err_detail(code, msg, r.status)}",
     }
 }
@@ -373,18 +385,19 @@ priv fn cosi_param_value(params: Vec<(str, str)>, key: str) -> str {
     ""
 }
 
-priv fn cosi_user_name(raw: str) -> str {
-    let base = std.bytes.Bytes.with_capacity(45)
+priv fn cosi_user_name(bucket_id: str, raw: str) -> str {
+    let base = std.bytes.Bytes.with_capacity(42)
     for i in 0..raw.len() {
-        if base.len() >= 45 { break }
+        if base.len() >= 42 { break }
         let c = raw.byte(i)
         let ok = std.text.is_ascii_alnum(c) || c == '_' || c == '.' || c == '@' || c == '-' || c == '+' || c == '=' || c == ','
         base.push_byte(if ok { c } else { '_' })
     }
     let text = std.text.from_utf8_lossy(base.view_of()).clone()
     let stem = if text.is_empty() { "user" } else { text }
-    let digest = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(raw)))
-    "cosi-${stem}-${digest[..8]}"
+    let key = "${bucket_id.len()}:${bucket_id}:${raw}"
+    let digest = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(key)))
+    "cosi-${stem}-${digest[..16]}"
 }
 
 priv fn cosi_policy_name(bucket_id: str) -> str {
@@ -455,36 +468,42 @@ priv fn cosi_ensure_bucket(cfg: CosiConfig, bucket_id: str) needs { base.Outboun
     fail csi.CosiErr { code: cosi_status_to_grpc(r.status), msg: "head bucket failed with status ${r.status}" }
 }
 
-priv fn cosi_cleanup_new_user(cfg: CosiConfig, user: str, policy: str) needs { base.Outbound, std.sys.Clock } {
-    let keys: Vec<str> = try {
-        let r = cosi_iam_call(cfg, "ListAccessKeys", [("UserName", user.clone())])?
-        if r.status == 200 { cosi_xml_all(r.text, "<AccessKeyId>", "</AccessKeyId>") } else { [] }
-    } catch { csi.CosiErr { .. } => [] }
-    for i in 0..keys.len() {
-        cosi_iam_best_effort(cfg, "DeleteAccessKey", [("UserName", user.clone()), ("AccessKeyId", keys[i].clone())])
+priv fn cosi_grant_rollback(
+    cfg: CosiConfig,
+    created_user: bool,
+    user: str,
+    policy: str,
+    policy_put: bool,
+    new_key: Option<str>,
+) needs { base.Outbound, std.sys.Clock } {
+    match new_key {
+        .Some(k) => cosi_iam_best_effort(cfg, "DeleteAccessKey", [("UserName", user.clone()), ("AccessKeyId", k.clone())]),
+        .None => (),
     }
-    cosi_iam_best_effort(cfg, "DeleteUserPolicy", [("UserName", user.clone()), ("PolicyName", policy.clone())])
+    if !created_user { return }
+    if policy_put {
+        cosi_iam_best_effort(cfg, "DeleteUserPolicy", [("UserName", user.clone()), ("PolicyName", policy.clone())])
+    }
     cosi_iam_best_effort(cfg, "DeleteUser", [("UserName", user.clone())])
 }
 
-priv fn cosi_grant_bucket_access(
+priv fn cosi_grant_bucket_access_locked(
     cfg: CosiConfig,
     bucket_id: str,
     name: str,
-    parameters: Vec<(str, str)>,
+    read_only: bool,
 ) -> csi.CosiAccessGrant needs { base.Outbound, std.sys.Clock } fails { csi.CosiErr } {
     cosi_ensure_bucket(cfg, bucket_id)?
-    let user = cosi_user_name(name)
+    let user = cosi_user_name(bucket_id, name)
     let policy = cosi_policy_name(bucket_id)
     let cu = cosi_iam_call(cfg, "CreateUser", [("UserName", user.clone())])?
-    let created = cu.status == 200
-    if !created {
+    let created_user = cu.status == 200
+    if !created_user {
         let code = cosi_response_code(cu.text.clone())
         if !(cu.status == 409 && code == "EntityAlreadyExists") {
             fail cosi_iam_failure("CreateUser", cu)
         }
     }
-    let read_only = cosi_param_value(parameters.clone(), "accessMode") == "ReadOnly"
     let doc = cosi_policy_doc(bucket_id, read_only)
     let pp_res: Result<CosiReply, csi.CosiErr> = try {
         Result.Ok(cosi_iam_call(cfg, "PutUserPolicy", [
@@ -496,33 +515,60 @@ priv fn cosi_grant_bucket_access(
     let pp = match pp_res {
         .Ok(r) => r,
         .Err(e) => {
-            if created { cosi_cleanup_new_user(cfg, user.clone(), policy.clone()) }
+            if created_user { cosi_grant_rollback(cfg, created_user, user.clone(), policy.clone(), false, .None) }
             fail e
         },
     }
     if pp.status != 200 {
-        if created { cosi_cleanup_new_user(cfg, user.clone(), policy.clone()) }
+        if created_user { cosi_grant_rollback(cfg, created_user, user.clone(), policy.clone(), false, .None) }
         fail cosi_iam_failure("PutUserPolicy", pp)
     }
+    let lk_res: Result<CosiReply, csi.CosiErr> = try {
+        Result.Ok(cosi_iam_call(cfg, "ListAccessKeys", [("UserName", user.clone())])?)
+    } catch { e => Result.Err(e) }
+    let lk = match lk_res {
+        .Ok(r) => r,
+        .Err(e) => {
+            if created_user { cosi_grant_rollback(cfg, created_user, user.clone(), policy.clone(), true, .None) }
+            fail e
+        },
+    }
+    if lk.status != 200 {
+        if created_user { cosi_grant_rollback(cfg, created_user, user.clone(), policy.clone(), true, .None) }
+        fail cosi_iam_failure("ListAccessKeys", lk)
+    }
+    let prior_keys = cosi_xml_all(lk.text, "<AccessKeyId>", "</AccessKeyId>")
     let ck_res: Result<CosiReply, csi.CosiErr> = try {
         Result.Ok(cosi_iam_call(cfg, "CreateAccessKey", [("UserName", user.clone())])?)
     } catch { e => Result.Err(e) }
     let ck = match ck_res {
         .Ok(r) => r,
         .Err(e) => {
-            if created { cosi_cleanup_new_user(cfg, user.clone(), policy.clone()) }
+            if created_user { cosi_grant_rollback(cfg, created_user, user.clone(), policy.clone(), true, .None) }
             fail e
         },
     }
     if ck.status != 200 {
-        if created { cosi_cleanup_new_user(cfg, user.clone(), policy.clone()) }
+        if created_user { cosi_grant_rollback(cfg, created_user, user.clone(), policy.clone(), true, .None) }
         fail cosi_iam_failure("CreateAccessKey", ck)
     }
     let access_key_id = cosi_xml_between(ck.text.clone(), "<AccessKeyId>", "</AccessKeyId>")
     let access_secret_key = cosi_xml_between(ck.text.clone(), "<SecretAccessKey>", "</SecretAccessKey>")
     if access_key_id.is_empty() || access_secret_key.is_empty() {
-        if created { cosi_cleanup_new_user(cfg, user.clone(), policy.clone()) }
+        let stray: Option<str> = if access_key_id.is_empty() { .None } else { .Some(access_key_id.clone()) }
+        if created_user || stray.is_some() {
+            cosi_grant_rollback(cfg, created_user, user.clone(), policy.clone(), true, stray)
+        }
         fail csi.CosiErr { code: csi.GRPC_INTERNAL, msg: "CreateAccessKey response is missing credentials" }
+    }
+    for i in 0..prior_keys.len() {
+        let old_key = prior_keys[i].clone()
+        if old_key != access_key_id {
+            cosi_iam_best_effort(cfg, "DeleteAccessKey", [
+                ("UserName", user.clone()),
+                ("AccessKeyId", old_key),
+            ])
+        }
     }
     csi.CosiAccessGrant {
         account_id: user,
@@ -534,11 +580,68 @@ priv fn cosi_grant_bucket_access(
     }
 }
 
-priv fn cosi_revoke_bucket_access(
+priv fn cosi_grant_bucket_access(
+    cfg: CosiConfig,
+    bucket_id: str,
+    name: str,
+    parameters: Vec<(str, str)>,
+) -> csi.CosiAccessGrant needs { base.Outbound, std.sys.Clock } fails { csi.CosiErr } {
+    let mode = cosi_param_value(parameters, "accessMode")
+    let read_only = if mode.is_empty() || mode == "ReadWrite" {
+        false
+    } else if mode == "ReadOnly" {
+        true
+    } else {
+        fail csi.CosiErr {
+            code: csi.GRPC_INVALID_ARGUMENT,
+            msg: "unsupported accessMode; expected ReadWrite or ReadOnly",
+        }
+    }
+    std.sync.Shared.with_mutex(cfg.iam_mu) { mut _u =>
+        cosi_grant_bucket_access_locked(cfg, bucket_id, name, read_only)?
+    }
+}
+
+priv fn cosi_revoke_bucket_access_locked(
     cfg: CosiConfig,
     bucket_id: str,
     account_id: str,
 ) needs { base.Outbound, std.sys.Clock } fails { csi.CosiErr } {
+    let policy = cosi_policy_name(bucket_id)
+    let gp = cosi_iam_call(cfg, "GetUserPolicy", [
+        ("UserName", account_id.clone()),
+        ("PolicyName", policy.clone()),
+    ])?
+    if gp.status == 404 && cosi_response_code(gp.text.clone()) == "NoSuchEntity" {
+        let gu = cosi_iam_call(cfg, "GetUser", [("UserName", account_id.clone())])?
+        if gu.status == 404 && cosi_response_code(gu.text.clone()) == "NoSuchEntity" {
+            return
+        }
+        if gu.status != 200 {
+            fail cosi_iam_failure("GetUser", gu)
+        }
+        fail csi.CosiErr {
+            code: csi.GRPC_FAILED_PRECONDITION,
+            msg: "account is not associated with bucket policy $policy",
+        }
+    }
+    if gp.status != 200 { fail cosi_iam_failure("GetUserPolicy", gp) }
+    let dp = cosi_iam_call(cfg, "DeleteUserPolicy", [
+        ("UserName", account_id.clone()),
+        ("PolicyName", policy.clone()),
+    ])?
+    if dp.status != 200 && !(dp.status == 404 && cosi_response_code(dp.text.clone()) == "NoSuchEntity") {
+        fail cosi_iam_failure("DeleteUserPolicy", dp)
+    }
+    let lp = cosi_iam_call(cfg, "ListUserPolicies", [("UserName", account_id.clone())])?
+    if lp.status == 404 && cosi_response_code(lp.text.clone()) == "NoSuchEntity" {
+        return
+    }
+    if lp.status != 200 { fail cosi_iam_failure("ListUserPolicies", lp) }
+    let remaining = cosi_xml_all(lp.text, "<member>", "</member>")
+    if !remaining.is_empty() {
+        return
+    }
     let list = cosi_iam_call(cfg, "ListAccessKeys", [("UserName", account_id.clone())])?
     if list.status == 404 && cosi_response_code(list.text.clone()) == "NoSuchEntity" {
         return
@@ -554,14 +657,6 @@ priv fn cosi_revoke_bucket_access(
             fail cosi_iam_failure("DeleteAccessKey", dk)
         }
     }
-    let policy = cosi_policy_name(bucket_id)
-    let dp = cosi_iam_call(cfg, "DeleteUserPolicy", [
-        ("UserName", account_id.clone()),
-        ("PolicyName", policy.clone()),
-    ])?
-    if dp.status != 200 && !(dp.status == 404 && cosi_response_code(dp.text.clone()) == "NoSuchEntity") {
-        fail cosi_iam_failure("DeleteUserPolicy", dp)
-    }
     let du = cosi_iam_call(cfg, "DeleteUser", [("UserName", account_id.clone())])?
     if du.status != 200 && !(du.status == 404 && cosi_response_code(du.text.clone()) == "NoSuchEntity") {
         fail cosi_iam_failure("DeleteUser", du)
@@ -569,10 +664,30 @@ priv fn cosi_revoke_bucket_access(
     ()
 }
 
+priv fn cosi_revoke_bucket_access(
+    cfg: CosiConfig,
+    bucket_id: str,
+    account_id: str,
+) needs { base.Outbound, std.sys.Clock } fails { csi.CosiErr } {
+    if !account_id.starts_with("cosi-") {
+        fail csi.CosiErr {
+            code: csi.GRPC_INVALID_ARGUMENT,
+            msg: "invalid COSI account id",
+        }
+    }
+    std.sync.Shared.with_mutex(cfg.iam_mu) { mut _u =>
+        cosi_revoke_bucket_access_locked(cfg, bucket_id, account_id)?
+    }
+}
+
 priv layer Bs3CosiBackend: csi.CosiBackend needs { bs3blk.BlkSlots, base.Outbound, std.sys.Clock } {
     fn driver_name() -> str {
         match cosi_config_from_slots() {
-            .Some(c) => c.driver_name,
+            .Some(c) => {
+                let v = c.driver_name.clone()
+                CosiConfig.close(move c)
+                v
+            },
             .None => csi.COSI_DRIVER_NAME,
         }
     }
@@ -580,23 +695,27 @@ priv layer Bs3CosiBackend: csi.CosiBackend needs { bs3blk.BlkSlots, base.Outboun
     fn create_bucket(name: str, parameters: Vec<(str, str)>) -> csi.CosiBucketInfo fails { csi.CosiErr } {
         let _ = parameters
         let cfg = cosi_cfg_required()?
+        defer CosiConfig.close(move cfg)
         cosi_create_bucket(cfg, name)?
     }
 
     fn delete_bucket(bucket_id: str, delete_context: Vec<(str, str)>) fails { csi.CosiErr } {
         let _ = delete_context
         let cfg = cosi_cfg_required()?
+        defer CosiConfig.close(move cfg)
         cosi_delete_bucket(cfg, bucket_id)?
     }
 
     fn grant_bucket_access(bucket_id: str, name: str, parameters: Vec<(str, str)>) -> csi.CosiAccessGrant fails { csi.CosiErr } {
         let cfg = cosi_cfg_required()?
+        defer CosiConfig.close(move cfg)
         cosi_grant_bucket_access(cfg, bucket_id, name, parameters)?
     }
 
     fn revoke_bucket_access(bucket_id: str, account_id: str, revoke_context: Vec<(str, str)>) fails { csi.CosiErr } {
         let _ = revoke_context
         let cfg = cosi_cfg_required()?
+        defer CosiConfig.close(move cfg)
         cosi_revoke_bucket_access(cfg, bucket_id, account_id)?
     }
 }
@@ -789,6 +908,7 @@ priv fn cosi_plan(o: CosiCli) -> (str, CosiConfig, u64) needs { std.sys.Env } fa
         r#region: region_value,
         driver_name,
         public_endpoint,
+        iam_mu: std.sync.Shared.new_mutex<()>(()),
     }
     (sock_path, cfg, workers)
 }
@@ -826,6 +946,7 @@ priv fn run_cosi(args: [str]) -> u8 needs { bs3blk.BlkSlots, std.sys.Host, base.
             fail cosi_usage_error("cosi takes no positional arguments")
         }
         let (sock_path, cfg, workers) = cosi_plan(o)?
+        defer CosiConfig.close(move cfg)
         match csi_ensure_dir(csi_parent_dir(sock_path.clone())) {
             .Ok(()) => {}
             .Err(why) => {

@@ -781,6 +781,44 @@ struct SockReader {
     filled: u64
 }
 
+struct ReadWait {
+    poll: std.sys.Poller
+    events: Vec<std.sys.PollEvent>
+}
+
+priv fn ReadWait.new(fd: i32) -> Option<ReadWait> needs { std.sys.Poll } {
+    match try std.sys.Poll.open() {
+        .Ok(poll) => match try std.sys.Poll.register(mut poll, fd, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable)) {
+            .Ok(_) => .Some(ReadWait { poll: poll, events: [] }),
+            .Err(_) => {
+                let _ = try std.sys.Poll.close(mut poll)
+                .None
+            },
+        },
+        .Err(_) => .None,
+    }
+}
+
+priv fn ReadWait.close(mut w: ReadWait) needs { std.sys.Poll } {
+    let _ = try std.sys.Poll.close(mut w.poll)
+}
+
+priv fn ReadWait.wait_readable(mut w: ReadWait, stop: Option<std.sync.Shared<std.sync.Atomic<bool>>>) -> bool needs { std.sys.Poll } {
+    loop {
+        if stop is .Some(flag) {
+            if (std.sync.Shared.with(flag) { a => a.load(.Acquire) }) {
+                return false
+            }
+        }
+        w.events.clear()
+        let waited = try std.sys.Poll.wait(mut w.poll, mut w.events, .Some(50_000_000))
+        match waited {
+            .Ok(n) => if n > 0 { return true },
+            .Err(_) => return false,
+        }
+    }
+}
+
 priv fn SockReader.new(fd: i32) -> SockReader {
     SockReader {
         fd: fd,
@@ -790,7 +828,12 @@ priv fn SockReader.new(fd: i32) -> SockReader {
     }
 }
 
-priv fn SockReader.read_exact(mut r: SockReader, n: u64) -> Option<Vec<u8>> needs { UnixSock } {
+priv fn SockReader.read_exact(
+    mut r: SockReader,
+    n: u64,
+    mut wait: ReadWait,
+    stop: Option<std.sync.Shared<std.sync.Atomic<bool>>>,
+) -> Option<Vec<u8>> needs { UnixSock, std.sys.Poll } {
     let out = std.bytes.Bytes.with_capacity(n)
     let rem = n
     loop {
@@ -805,6 +848,9 @@ priv fn SockReader.read_exact(mut r: SockReader, n: u64) -> Option<Vec<u8>> need
             r.pos += take
             rem -= take
             continue()
+        }
+        if !wait.wait_readable(stop) {
+            return .None
         }
         r.pos = 0
         r.filled = 0
@@ -1108,8 +1154,12 @@ priv fn finalize_header_block(
     }
 }
 
-priv fn check_preface(mut r: SockReader) -> bool needs { UnixSock } {
-    let got = r.read_exact(24)
+priv fn check_preface(
+    mut r: SockReader,
+    mut wait: ReadWait,
+    stop: Option<std.sync.Shared<std.sync.Atomic<bool>>>,
+) -> bool needs { UnixSock, std.sys.Poll } {
+    let got = r.read_exact(24, mut wait, stop)
     if got is .Some(bytes) {
         if bytes.len() != 24 {
             return false
@@ -1125,15 +1175,33 @@ priv fn check_preface(mut r: SockReader) -> bool needs { UnixSock } {
 }
 
 /// Serves a single accepted HTTP/2 (h2c) gRPC connection using default config.
-pub fn serve_conn(fd: i32) needs { GrpcHandler, UnixSock } {
+pub fn serve_conn(fd: i32) needs { GrpcHandler, UnixSock, std.sys.Poll } {
     serve_conn_with(fd, H2Config.default())
 }
 
 /// Serves a single accepted HTTP/2 (h2c) gRPC connection until close or GOAWAY.
-pub fn serve_conn_with(fd: i32, cfg: H2Config) needs { GrpcHandler, UnixSock } {
+pub fn serve_conn_with(fd: i32, cfg: H2Config) needs { GrpcHandler, UnixSock, std.sys.Poll } {
+    let none: Option<std.sync.Shared<std.sync.Atomic<bool>>> = .None
+    serve_conn_inner(fd, cfg, none)
+    match move none {
+        .Some(s) => std.sync.Shared.release_atomic(move s),
+        .None => (),
+    }
+}
+
+priv fn serve_conn_inner(
+    fd: i32,
+    cfg: H2Config,
+    stop: Option<std.sync.Shared<std.sync.Atomic<bool>>>,
+) needs { GrpcHandler, UnixSock, std.sys.Poll } {
     let server_max_frame_size = clamp_max_frame_size(cfg.max_frame_size)
+    let wait = match ReadWait.new(fd) {
+        .Some(w) => w,
+        .None => return,
+    }
+    defer ReadWait.close(mut wait)
     let r = SockReader.new(fd)
-    if !check_preface(mut r) {
+    if !check_preface(mut r, mut wait, stop) {
         return
     }
     if !send_server_settings(fd, cfg, server_max_frame_size) {
@@ -1157,7 +1225,7 @@ pub fn serve_conn_with(fd: i32, cfg: H2Config) needs { GrpcHandler, UnixSock } {
     let cont_buf = std.bytes.Bytes.new()
 
     loop {
-        let hdr_opt = r.read_exact(H2_HEADER_LEN)
+        let hdr_opt = r.read_exact(H2_HEADER_LEN, mut wait, stop)
         if hdr_opt is .None {
             return
         }
@@ -1174,7 +1242,7 @@ pub fn serve_conn_with(fd: i32, cfg: H2Config) needs { GrpcHandler, UnixSock } {
         }
 
         let payload_vec: Vec<u8> = if length > 0 {
-            match r.read_exact(length.to_u64()) {
+            match r.read_exact(length.to_u64(), mut wait, stop) {
                 .Some(p) => p,
                 .None => return,
             }
@@ -1571,12 +1639,12 @@ priv fn is_transient_accept_errno(code: i32) -> bool {
 }
 
 /// Binds a Unix domain socket and serves HTTP/2 (h2c) unary gRPC requests using default config.
-pub fn serve_unix(sock_path: str) -> u8 needs { GrpcHandler, UnixSock, std.tasks.Tasks, std.sys.Stdio } {
+pub fn serve_unix(sock_path: str) -> u8 needs { GrpcHandler, UnixSock, std.tasks.Tasks, std.sys.Stdio, std.sys.Poll } {
     serve_unix_with(sock_path, H2Config.default())
 }
 
 /// Binds a Unix domain socket and serves concurrent HTTP/2 (h2c) unary gRPC connections.
-pub fn serve_unix_with(sock_path: str, cfg: H2Config) -> u8 needs { GrpcHandler, UnixSock, std.tasks.Tasks, std.sys.Stdio } {
+pub fn serve_unix_with(sock_path: str, cfg: H2Config) -> u8 needs { GrpcHandler, UnixSock, std.tasks.Tasks, std.sys.Stdio, std.sys.Poll } {
     let path_bytes = std.bytes.of_str(sock_path)
     let path_view = path_bytes.view_of()
     let listen_fd = match try UnixSock.listen(path_view, path_view.len(), cfg.sock_mode) {
@@ -1649,7 +1717,7 @@ pub fn serve_unix_stoppable(
     sock_path: str,
     cfg: H2Config,
     stop: std.sync.Shared<std.sync.Atomic<bool>>,
-) -> u8 needs { GrpcHandler, UnixSock, std.tasks.Tasks, std.sys.Stdio } {
+) -> u8 needs { GrpcHandler, UnixSock, std.tasks.Tasks, std.sys.Stdio, std.sys.Poll } {
     let path_bytes = std.bytes.of_str(sock_path)
     let path_view = path_bytes.view_of()
     let listen_fd = match try UnixSock.listen(path_view, path_view.len(), cfg.sock_mode) {
@@ -1671,7 +1739,16 @@ pub fn serve_unix_stoppable(
                             if cfd < 0 {
                                 break
                             }
-                            serve_conn_with(cfd, cfg)
+                            if csi_stop_requested(stop) {
+                                close_quiet(cfd)
+                                break
+                            }
+                            let stop_opt: Option<std.sync.Shared<std.sync.Atomic<bool>>> = .Some(std.sync.Shared.share(stop))
+                            serve_conn_inner(cfd, cfg, stop_opt)
+                            match move stop_opt {
+                                .Some(s) => std.sync.Shared.release_atomic(move s),
+                                .None => (),
+                            }
                             close_quiet(cfd)
                         }
                         .Err(_) => break,
