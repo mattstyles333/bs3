@@ -1,0 +1,1106 @@
+namespace bs3blk
+
+/// Result of a conditional or unconditional GET.
+pub enum GetOutcome {
+    Found { body: Vec<u8>, etag: str }
+    NotFound
+}
+
+/// Result of a HEAD.
+pub enum HeadOutcome {
+    Found { size: u64, etag: str }
+    NotFound
+}
+
+/// Result of a conditional PUT. `Uncertain` means the server may or may not have committed.
+pub enum PutOutcome {
+    Created { etag: str }
+    PreconditionFailed
+    Rejected { status: u32, errno: i32, msg: str }
+    Uncertain { msg: str }
+}
+
+/// Result of a conditional DELETE. `Uncertain` means the server may or may not have deleted.
+pub enum DeleteOutcome {
+    Deleted
+    NotFound
+    PreconditionFailed
+    Rejected { status: u32, errno: i32, msg: str }
+    Uncertain { msg: str }
+}
+
+/// One object listed below the store prefix, with the prefix removed from `rel_key`.
+pub struct ListEntry {
+    pub rel_key: str
+    pub size: u64
+    pub etag: str
+}
+
+const EVALID: i32 = EINVAL
+
+/// Strips surrounding quotes from an ETag and rejects weak, empty, comma, control, or quote-bearing values.
+pub fn bare_etag(raw: str) -> str fails { BlkErr } {
+    let t = raw.trim()
+    if t.is_empty() { fail BlkErr { errno: EVALID, msg: "empty ETag" } }
+    if t.starts_with("W/") || t.starts_with("w/") { fail BlkErr { errno: EVALID, msg: "weak ETag" } }
+    let open = t.starts_with("\"")
+    let close = t.ends_with("\"")
+    if open != close || t.len() == 1 { fail BlkErr { errno: EVALID, msg: "malformed ETag" } }
+    let bare = if open { t[1..(t.len() - 1)].clone() } else { t.clone() }
+    if bare.is_empty() || bare == "*" { fail BlkErr { errno: EVALID, msg: "invalid ETag" } }
+    for i in 0..bare.len() {
+        let c = bare.byte(i)
+        if c < 33 || c == 127 || c == ',' || c == '"' {
+            fail BlkErr { errno: EVALID, msg: "invalid ETag" }
+        }
+    }
+    bare
+}
+
+priv fn validate_if_match(raw: str) -> str fails { BlkErr } {
+    if raw.is_empty() { fail BlkErr { errno: EVALID, msg: "empty if_match" } }
+    if raw.starts_with("W/") || raw.starts_with("w/") { fail BlkErr { errno: EVALID, msg: "weak if_match" } }
+    if raw == "*" { fail BlkErr { errno: EVALID, msg: "if_match needs a strong ETag" } }
+    for i in 0..raw.len() {
+        let c = raw.byte(i)
+        if c < 33 || c == 127 || c == ',' || c == '"' {
+            fail BlkErr { errno: EVALID, msg: "invalid if_match" }
+        }
+    }
+    raw.clone()
+}
+
+/// Validates an object key relative to the store prefix.
+pub fn validate_rel_key(key: str) fails { BlkErr } {
+    if key.is_empty() { fail BlkErr { errno: EVALID, msg: "empty object key" } }
+    if key.starts_with("/") { fail BlkErr { errno: EVALID, msg: "object key can't start with /" } }
+    for i in 0..key.len() {
+        let c = key.byte(i)
+        if c < 32 || c == 127 { fail BlkErr { errno: EVALID, msg: "object key contains a control character" } }
+    }
+    for part in key.split("/") {
+        if part == "." || part == ".." { fail BlkErr { errno: EVALID, msg: "object key can't contain . or .. segments" } }
+    }
+}
+
+/// Validates a list prefix relative to the store prefix. Empty lists the whole store prefix.
+pub fn validate_rel_prefix(prefix: str) fails { BlkErr } {
+    if prefix.is_empty() { return }
+    if prefix.starts_with("/") { fail BlkErr { errno: EVALID, msg: "list prefix can't start with /" } }
+    for i in 0..prefix.len() {
+        let c = prefix.byte(i)
+        if c < 32 || c == 127 { fail BlkErr { errno: EVALID, msg: "list prefix contains a control character" } }
+    }
+    for part in prefix.split("/") {
+        if part == "." || part == ".." { fail BlkErr { errno: EVALID, msg: "list prefix can't contain . or .. segments" } }
+    }
+}
+
+/// The SigV4 signing key for one UTC day, derived once and forked per request.
+struct SignCache { day: str, key: std.crypto.HmacSha256 }
+
+/// Conditional S3 client with bounded deadlines for one bucket and prefix.
+pub struct Store {
+    url: str
+    host: str
+    tls: bool
+    bucket: str
+    prefix: str
+    keys: auth.Keys
+    signer: std.sync.Mutex<SignCache>
+}
+
+pub fn Store.new(cfg: StoreConfig) -> Store {
+    let tls = cfg.server.starts_with("https://")
+    let host = cfg.server[if tls { 8 } else { 7 }..].clone()
+    Store {
+        url: cfg.server.clone(),
+        host,
+        tls,
+        bucket: cfg.bucket.clone(),
+        prefix: cfg.prefix.clone(),
+        keys: auth.Keys {
+            access: cfg.access.clone(),
+            secret: cfg.secret.clone(),
+            token: cfg.session_token.clone(),
+            aws_region: cfg.r#region.clone(),
+        },
+        signer: std.sync.Mutex.new(SignCache { day: "", key: std.crypto.HmacSha256.new([]) }),
+    }
+}
+
+pub fn Store.close(move s: Store) {
+    let Store { url: _, host: _, tls: _, bucket: _, prefix: _, keys: _, signer } = move s
+    let _ = std.sync.Mutex.into_inner(move signer)
+}
+
+priv fn wall_ms() -> u64 needs { std.sys.Clock } { (std.sys.Clock.wall().ns / 1_000_000).to_u64() }
+
+/// Percent-encodes everything except unreserved bytes, and `/` when it separates a path.
+priv fn percent_encode(s: str, slashes: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let hex = "0123456789ABCDEF"
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if std.text.is_ascii_alnum(c) || c == '-' || c == '.' || c == '_' || c == '~' || (slashes && c == '/') {
+            out.push_byte(c)
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex.byte((c >> 4).to_u64()))
+            out.push_byte(hex.byte((c & 15).to_u64()))
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn query_string(args: Vec<(str, str)>) -> str {
+    let out = ""
+    for a in args {
+        if !out.is_empty() { out.push("&") }
+        out.push(percent_encode(a.0, false))
+        out.push("=")
+        out.push(percent_encode(a.1, false))
+    }
+    out
+}
+
+const UNSIGNED: str = "UNSIGNED-PAYLOAD"
+
+priv fn Store.signing_key(s: Store, day: str) -> std.crypto.HmacSha256 {
+    s.signer.with { mut c =>
+        if c.day != day {
+            let k = std.crypto.hmac_sha256("AWS4${s.keys.secret}", day)
+            let k = std.crypto.hmac_sha256(k, s.keys.aws_region)
+            let k = std.crypto.hmac_sha256(k, "s3")
+            c.key = std.crypto.HmacSha256.new(std.crypto.hmac_sha256(k, "aws4_request"))
+            c.day = day.clone()
+        }
+        c.key.fork()
+    }
+}
+
+priv fn push_squeezed(mut out: std.bytes.Bytes, s: str) {
+    let any = false
+    let gap = false
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == ' ' || c == '\t' { gap = any; continue }
+        if gap { out.push_byte(' '); gap = false }
+        any = true
+        out.push_byte(c)
+    }
+}
+
+/// Adds SigV4 headers to `head` with an unsigned payload, in the same shape `bs3fs` sends.
+priv fn Store.sign(s: Store, mut head: base.Head, args: Vec<(str, str)>, stamp: str) {
+    head.headers.push(("x-amz-date", stamp.clone()))
+    head.headers.push(("x-amz-content-sha256", UNSIGNED))
+    if !s.keys.token.is_empty() { head.headers.push(("x-amz-security-token", s.keys.token.clone())) }
+    let signed: Vec<(str, u64)> = Vec.with_capacity(head.headers.len())
+    for i in 0..head.headers.len() {
+        let name = head.headers[i].0.clone()
+        if name == "host" || name == "content-type" || name == "content-md5" || name.starts_with("x-amz-") {
+            signed.push((name, i))
+        }
+    }
+    signed.sort()
+    let canon = std.bytes.Bytes.with_capacity(512)
+    canon.push_str(head.method)
+    canon.push_byte('\n')
+    canon.push_str(head.path)
+    canon.push_byte('\n')
+    let pairs: Vec<(str, str)> = []
+    for a in args { pairs.push((percent_encode(a.0, false), percent_encode(a.1, false))) }
+    pairs.sort()
+    for i in 0..pairs.len() {
+        if i > 0 { canon.push_byte('&') }
+        canon.push_str(pairs[i].0)
+        canon.push_byte('=')
+        canon.push_str(pairs[i].1)
+    }
+    canon.push_byte('\n')
+    let names = std.bytes.Bytes.with_capacity(96)
+    let i: u64 = 0
+    while i < signed.len() {
+        let name = signed[i].0.clone()
+        if !names.is_empty() { names.push_byte(';') }
+        names.push_str(name)
+        canon.push_str(name)
+        canon.push_byte(':')
+        let many = false
+        while i < signed.len() && signed[i].0 == name {
+            if many { canon.push_byte(',') }
+            many = true
+            push_squeezed(mut canon, head.headers[signed[i].1].1)
+            i += 1
+        }
+        canon.push_byte('\n')
+    }
+    let names = names.to_str() ?? ""
+    canon.push_byte('\n')
+    canon.push_str(names)
+    canon.push_byte('\n')
+    canon.push_str(UNSIGNED)
+    let day = stamp[..8].clone()
+    let scope = "$day/${s.keys.aws_region}/s3/aws4_request"
+    let text = std.bytes.Bytes.with_capacity(192)
+    text.push_str("AWS4-HMAC-SHA256\n")
+    text.push_str(stamp)
+    text.push_byte('\n')
+    text.push_str(scope)
+    text.push_byte('\n')
+    text.push_str(std.enc.hex_32(std.crypto.sha256(canon.view_of())))
+    let key = s.signing_key(day)
+    key.update(text.view_of())
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("AWS4-HMAC-SHA256 Credential=")
+    out.push_str(s.keys.access)
+    out.push_byte('/')
+    out.push_str(scope)
+    out.push_str(",SignedHeaders=")
+    out.push_str(names)
+    out.push_str(",Signature=")
+    out.push_str(std.enc.hex_32(key.finish()))
+    head.headers.push(("authorization", out.to_str() ?? ""))
+}
+
+priv fn Store.bucket_path(s: Store) -> str {
+    "/${percent_encode(s.bucket, false)}"
+}
+
+priv fn Store.object_path(s: Store, key: str) -> str {
+    "/${percent_encode(s.bucket, false)}/${percent_encode(key, true)}"
+}
+
+priv fn build_call(s: Store, method: str, path: str, args: Vec<(str, str)>, extra: Vec<(str, str)>, move body: Vec<u8>, timeout_ms: u64) -> base.HttpCall needs { std.sys.Clock } {
+    let headers: Vec<(str, str)> = Vec.with_capacity(extra.len() + 5)
+    headers.push(("host", s.host.clone()))
+    for h in extra { headers.push(h.clone()) }
+    let head = base.Head {
+        method: method.clone(),
+        path: path.clone(),
+        query: query_string(args),
+        headers,
+        length: .Some(body.len()),
+        peer: "",
+        tls: s.tls,
+    }
+    s.sign(mut head, args, auth.stamp_text(wall_ms()))
+    let url = "${s.url}${head.path}"
+    if !head.query.is_empty() {
+        url.push("?")
+        url.push(head.query)
+    }
+    base.HttpCall { url, head, body, timeout_ms }
+}
+
+priv fn header_of(headers: Vec<(str, str)>, name: str) -> str {
+    for h in headers {
+        if std.text.ascii_lower_str(h.0) == name { return h.1.clone() }
+    }
+    ""
+}
+
+priv fn status_errno(status: u32) -> i32 {
+    if status == 404 { ENOENT }
+    else if status == 400 { EINVAL }
+    else if status == 409 { EEXIST }
+    else { EIO }
+}
+
+/// Fetches an object and its strong ETag.
+pub fn Store.get(s: Store, rel_key: str, timeout_ms: u64) -> GetOutcome needs { base.Outbound, std.sys.Clock } fails { BlkErr } {
+    validate_rel_key(rel_key)?
+    let key = "${s.prefix}${rel_key}"
+    let call = build_call(s, "GET", s.object_path(key), [], [], [], timeout_ms)
+    let r = try { base.Outbound.call(call)? } catch {
+        base.Unreachable { why } => fail BlkErr { errno: EIO, msg: why }
+    }
+    let base.HttpReply { status, headers, body } = move r
+    if status == 404 { return .NotFound }
+    if status != 200 {
+        fail BlkErr { errno: status_errno(status), msg: "GET failed with status $status" }
+    }
+    if body.len() > MAX_RESP_BYTES {
+        fail BlkErr { errno: EIO, msg: "GET response is too large" }
+    }
+    let raw = header_of(headers, "etag")
+    let etag = try { bare_etag(raw)? } catch {
+        BlkErr { .. } => fail BlkErr { errno: EIO, msg: "missing or invalid ETag in GET response" }
+    }
+    .Found { body, etag }
+}
+
+/// Fetches an object's size and strong ETag without the body.
+pub fn Store.head(s: Store, rel_key: str, timeout_ms: u64) -> HeadOutcome needs { base.Outbound, std.sys.Clock } fails { BlkErr } {
+    validate_rel_key(rel_key)?
+    let key = "${s.prefix}${rel_key}"
+    let call = build_call(s, "HEAD", s.object_path(key), [], [], [], timeout_ms)
+    let r = try { base.Outbound.call(call)? } catch {
+        base.Unreachable { why } => fail BlkErr { errno: EIO, msg: why }
+    }
+    let base.HttpReply { status, headers, body: _ } = move r
+    if status == 404 { return .NotFound }
+    if status != 200 {
+        fail BlkErr { errno: status_errno(status), msg: "HEAD failed with status $status" }
+    }
+    let size_raw = header_of(headers, "content-length")
+    if size_raw.is_empty() { fail BlkErr { errno: EIO, msg: "missing content-length in HEAD response" } }
+    let size = std.num.parse_u64(size_raw.trim()) catch {
+        _ => fail BlkErr { errno: EIO, msg: "invalid content-length in HEAD response" }
+    }
+    let etag_raw = header_of(headers, "etag")
+    let etag = try { bare_etag(etag_raw)? } catch {
+        BlkErr { .. } => fail BlkErr { errno: EIO, msg: "missing or invalid ETag in HEAD response" }
+    }
+    .Found { size, etag }
+}
+
+priv fn put_result(r: base.HttpReply) -> PutOutcome {
+    let status = r.status
+    if status == 200 || status == 201 {
+        let raw = header_of(r.headers, "etag")
+        if raw.is_empty() { return .Uncertain { msg: "missing ETag in PUT response" } }
+        let etag = try { bare_etag(raw)? } catch {
+            BlkErr { .. } => return .Uncertain { msg: "invalid ETag in PUT response" }
+        }
+        return .Created { etag }
+    }
+    if status == 412 { return .PreconditionFailed }
+    if status >= 400 && status < 500 && status != 408 && status != 429 {
+        return .Rejected { status, errno: status_errno(status), msg: "server rejected PUT with status $status" }
+    }
+    .Uncertain { msg: "server replied with status $status" }
+}
+
+priv fn delete_result(r: base.HttpReply) -> DeleteOutcome {
+    let status = r.status
+    if status == 200 || status == 204 { return .Deleted }
+    if status == 404 { return .NotFound }
+    if status == 412 { return .PreconditionFailed }
+    if status >= 400 && status < 500 && status != 408 && status != 429 {
+        return .Rejected { status, errno: status_errno(status), msg: "server rejected DELETE with status $status" }
+    }
+    .Uncertain { msg: "server replied with status $status" }
+}
+
+/// Creates an object only if absent (`If-None-Match: *`), with zero automatic retry.
+pub fn Store.put_if_none_match(s: Store, rel_key: str, move body: Vec<u8>, timeout_ms: u64) -> PutOutcome needs { base.Outbound, std.sys.Clock } fails { BlkErr } {
+    validate_rel_key(rel_key)?
+    let key = "${s.prefix}${rel_key}"
+    let extra: Vec<(str, str)> = [("if-none-match", "*")]
+    let call = build_call(s, "PUT", s.object_path(key), [], extra, move body, timeout_ms)
+    let r = try { base.Outbound.call(call)? } catch {
+        base.Unreachable { why } => return .Uncertain { msg: why }
+    }
+    put_result(r)
+}
+
+/// Replaces an object only if its current strong ETag matches, with zero automatic retry.
+pub fn Store.put_if_match(s: Store, rel_key: str, if_match: str, move body: Vec<u8>, timeout_ms: u64) -> PutOutcome needs { base.Outbound, std.sys.Clock } fails { BlkErr } {
+    validate_rel_key(rel_key)?
+    let bare = validate_if_match(if_match)?
+    let quoted = "\"$bare\""
+    let key = "${s.prefix}${rel_key}"
+    let extra: Vec<(str, str)> = [("if-match", quoted)]
+    let call = build_call(s, "PUT", s.object_path(key), [], extra, move body, timeout_ms)
+    let r = try { base.Outbound.call(call)? } catch {
+        base.Unreachable { why } => return .Uncertain { msg: why }
+    }
+    put_result(r)
+}
+
+/// Deletes an object only if its current strong ETag matches, with zero automatic retry.
+pub fn Store.delete_if_match(s: Store, rel_key: str, if_match: str, timeout_ms: u64) -> DeleteOutcome needs { base.Outbound, std.sys.Clock } fails { BlkErr } {
+    validate_rel_key(rel_key)?
+    let bare = validate_if_match(if_match)?
+    let quoted = "\"$bare\""
+    let key = "${s.prefix}${rel_key}"
+    let extra: Vec<(str, str)> = [("if-match", quoted)]
+    let call = build_call(s, "DELETE", s.object_path(key), [], extra, [], timeout_ms)
+    let r = try { base.Outbound.call(call)? } catch {
+        base.Unreachable { why } => return .Uncertain { msg: why }
+    }
+    delete_result(r)
+}
+
+/// One page of `ListObjectsV2` under the store prefix.
+pub fn Store.list_page(s: Store, rel_prefix: str, continuation_token: str, max_keys: u64, timeout_ms: u64) -> (Vec<ListEntry>, Option<str>) needs { base.Outbound, std.sys.Clock } fails { BlkErr } {
+    validate_rel_prefix(rel_prefix)?
+    let full_prefix = "${s.prefix}${rel_prefix}"
+    let args: Vec<(str, str)> = [("list-type", "2"), ("prefix", full_prefix), ("max-keys", "$max_keys")]
+    if !continuation_token.is_empty() { args.push(("continuation-token", continuation_token.clone())) }
+    let call = build_call(s, "GET", s.bucket_path(), args, [], [], timeout_ms)
+    let r = try { base.Outbound.call(call)? } catch {
+        base.Unreachable { why } => fail BlkErr { errno: EIO, msg: why }
+    }
+    let base.HttpReply { status, headers: _, body } = move r
+    if status != 200 { fail BlkErr { errno: EIO, msg: "LIST failed with status $status" } }
+    let doc = try { bucket.read(body)? } catch {
+        std.Malformed { .. } => fail BlkErr { errno: EIO, msg: "malformed ListObjectsV2 XML" }
+    }
+    if doc.name != "ListBucketResult" {
+        fail BlkErr { errno: EIO, msg: "unexpected ListObjectsV2 root element" }
+    }
+    let items: Vec<ListEntry> = []
+    for n in doc.kids {
+        if n.name != "Contents" { continue }
+        let .Some(key) = n.get_text("Key") else {
+            fail BlkErr { errno: EIO, msg: "list entry missing Key" }
+        }
+        if !key.starts_with(s.prefix) {
+            fail BlkErr { errno: EIO, msg: "list entry key outside store prefix" }
+        }
+        let start = s.prefix.len()
+        if key.len() <= start {
+            fail BlkErr { errno: EIO, msg: "list entry has empty relative key" }
+        }
+        let rel_key = key[start..].clone()
+        try { validate_rel_key(rel_key)? } catch {
+            BlkErr { .. } => fail BlkErr { errno: EIO, msg: "list entry has invalid relative key" }
+        }
+        let .Some(size_text) = n.get_text("Size") else {
+            fail BlkErr { errno: EIO, msg: "list entry missing Size" }
+        }
+        let size = std.num.parse_u64(size_text.trim()) catch {
+            _ => fail BlkErr { errno: EIO, msg: "list entry has invalid Size" }
+        }
+        let .Some(etag_text) = n.get_text("ETag") else {
+            fail BlkErr { errno: EIO, msg: "list entry missing ETag" }
+        }
+        let etag = try { bare_etag(etag_text)? } catch {
+            BlkErr { .. } => fail BlkErr { errno: EIO, msg: "list entry has invalid ETag" }
+        }
+        items.push(ListEntry { rel_key, size, etag })
+    }
+    let .Some(truncated_text) = doc.get_text("IsTruncated") else {
+        fail BlkErr { errno: EIO, msg: "list response missing IsTruncated" }
+    }
+    let truncated = truncated_text.trim()
+    let next: Option<str> = if truncated == "true" {
+        let .Some(token) = doc.get_text("NextContinuationToken") else {
+            fail BlkErr { errno: EIO, msg: "truncated list response missing NextContinuationToken" }
+        }
+        if token.is_empty() {
+            fail BlkErr { errno: EIO, msg: "truncated list response has empty NextContinuationToken" }
+        }
+        .Some(token)
+    } else if truncated == "false" {
+        .None
+    } else {
+        fail BlkErr { errno: EIO, msg: "list response has invalid IsTruncated" }
+    }
+    (items, next)
+}
+
+/// Lists every entry below `rel_prefix` under one total `CLOCK_BOOTTIME` deadline.
+pub fn Store.list_all(s: Store, rel_prefix: str, timeout_ms: u64) -> Vec<ListEntry> needs { base.Outbound, bs3blk.BootClock, std.sys.Clock } fails { BlkErr } {
+    validate_rel_prefix(rel_prefix)?
+    if timeout_ms == 0 { fail BlkErr { errno: EINVAL, msg: "timeout_ms must be positive" } }
+    let start = boottime_ms()?
+    if timeout_ms > std.u64.MAX - start { fail BlkErr { errno: EINVAL, msg: "timeout overflow" } }
+    let deadline = start + timeout_ms
+    let out: Vec<ListEntry> = []
+    let seen: Set<str> = Set.new()
+    let token = ""
+    loop {
+        let now = boottime_ms()?
+        if now >= deadline { fail BlkErr { errno: EIO, msg: "list deadline exceeded" } }
+        let rem = deadline - now
+        let (page, next) = s.list_page(rel_prefix, token, 1000, rem)?
+        for item in page { out.push(item.clone()) }
+        match next {
+            .None => break,
+            .Some(tok) => {
+                if seen.contains(tok) {
+                    fail BlkErr { errno: EIO, msg: "repeated continuation token" }
+                }
+                seen.insert(tok.clone())
+                token = tok
+            }
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Bounded-deadline HTTP transport.
+// ---------------------------------------------------------------------------
+
+const IDLE_MAX: u64 = 32
+const IDLE_FOR_MS: u64 = 20_000
+const HEAD_MAX: u64 = 65_536
+const HEAD_READ: u64 = 8_192
+const RECV: u64 = 262_144
+const BODY_READ: u64 = 1_048_576
+
+/// A non-blocking HTTP/1.1 connection owned by the bounded pool.
+struct Conn { fd: i32, poll: std.sys.Poller, used_ms: u64 }
+
+struct Pool { idle: Map<str, Vec<Conn>>, addrs: Map<str, std.sys.SocketAddr> }
+
+/// Why an exchange failed. `early` when no byte of an answer had come.
+struct Broken { why: str, early: bool }
+
+priv fn gone(why: str) -> Broken { Broken { why: why.clone(), early: false } }
+
+priv fn now_boot_ms() -> u64 needs { bs3blk.BootClock } fails { Broken } {
+    try { boottime_ms()? } catch {
+        BlkErr { .. } => fail Broken { why: "clock failed", early: false }
+    }
+}
+
+priv fn rem_budget(deadline_ms: u64) -> u64 needs { bs3blk.BootClock } fails { Broken } {
+    let now = now_boot_ms()?
+    if now >= deadline_ms { fail Broken { why: "the deadline passed", early: false } }
+    deadline_ms - now
+}
+
+priv fn wait_ns(ms: u64) -> u64 {
+    let capped = std.num.min(ms, 86_400_000)
+    capped * 1_000_000
+}
+
+priv fn timespec_of_ms(ms: u64) -> std.os.Timespec {
+    let capped = std.num.min(ms, 86_400_000)
+    std.os.Timespec { sec: (capped / 1000).to_i64(), nsec: ((capped % 1000) * 1_000_000).to_i64() }
+}
+
+priv fn close_poll(mut p: std.sys.Poller) needs { std.sys.Poll } {
+    let _ = match try std.sys.Poll.close(mut p) {
+        .Ok(_) => ()
+        .Err(_) => ()
+    }
+}
+
+priv fn Conn.drop(move c: Conn) needs { std.sys.Net, std.sys.Poll } {
+    let Conn { fd, poll, used_ms: _ } = c
+    let p = poll
+    close_poll(mut p)
+    std.sys.Net.close_quiet(move std.os.from_raw(fd))
+}
+
+priv fn Conn.ready(mut c: Conn, ns: u64) -> bool needs { std.sys.Poll } fails { std.sys.IoError } {
+    let events: Vec<std.sys.PollEvent> = []
+    std.sys.Poll.wait(mut c.poll, mut events, .Some(ns))? > 0
+}
+
+priv fn Conn.more(mut c: Conn, mut into: std.bytes.Bytes, max: u64, deadline_ms: u64) -> u64 needs { bs3blk.BootClock, std.sys.Net, std.sys.Poll } fails { Broken } {
+    loop {
+        let _ = rem_budget(deadline_ms)?
+        let f = std.os.from_raw(c.fd)
+        let got = try std.sys.Net.recv_upto(f, mut into, max)
+        let _ = std.os.into_raw(move f)
+        match got {
+            .Ok(n) => return n,
+            .Err(e) => if !(e.kind is .WouldBlock) {
+                fail Broken { why: "the connection broke", early: false }
+            },
+        }
+        let rem = rem_budget(deadline_ms)?
+        let ready = try { c.ready(wait_ns(rem))? } catch {
+            std.sys.IoError { .. } => fail Broken { why: "the connection broke", early: false }
+        }
+        if !ready { fail Broken { why: "no answer in time", early: false } }
+    }
+}
+
+priv fn Conn.drained(mut c: Conn, timeout_ms: u64) -> () needs { std.sys.Poll } fails { Broken } {
+    try { std.sys.Poll.modify(mut c.poll, c.fd, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Writable))? } catch {
+        std.sys.IoError { .. } => fail Broken { why: "the connection broke", early: false }
+    }
+    let ready = try { c.ready(wait_ns(timeout_ms))? } catch {
+        std.sys.IoError { .. } => fail Broken { why: "the connection broke", early: false }
+    }
+    try { std.sys.Poll.modify(mut c.poll, c.fd, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))? } catch {
+        std.sys.IoError { .. } => fail Broken { why: "the connection broke", early: false }
+    }
+    if !ready { fail Broken { why: "send timed out", early: false } }
+}
+
+priv fn Conn.send(mut c: Conn, head: [u8], body: [u8], deadline_ms: u64) -> () needs { bs3blk.BootClock, std.sys.Net, std.sys.Poll } fails { Broken } {
+    let total = head.len() + body.len()
+    let at: u64 = 0
+    while at < total {
+        let _ = rem_budget(deadline_ms)?
+        let f = std.os.from_raw(c.fd)
+        let done = if at < head.len() {
+            try std.sys.Net.send_vectored2(f, head[at..], body)
+        } else {
+            try std.sys.Net.send_vectored2(f, body[at - head.len()..], [])
+        }
+        let _ = std.os.into_raw(move f)
+        match done {
+            .Ok(n) => {
+                if n == 0 { fail Broken { why: "can't send", early: true } }
+                at += n
+            }
+            .Err(e) => {
+                if !(e.kind is .WouldBlock) { fail Broken { why: "can't send", early: true } }
+                let rem = rem_budget(deadline_ms)?
+                c.drained(rem)?
+            }
+        }
+    }
+}
+
+struct Target { name: str, port: u16, path: str }
+
+/// Splits `http://host[:port]/path?query` into connect target and request target.
+priv fn target(url: str) -> Target fails { Broken } {
+    let rest = url[7..].clone()
+    let slash = rest.find("/") ?? rest.len()
+    let host = rest[..slash].clone()
+    let path = if slash == rest.len() { "/" } else { rest[slash..].clone() }
+    let colon = host.len()
+    let i = host.len()
+    while i > 0 {
+        i -= 1
+        if host.byte(i) == ']' { break }
+        if host.byte(i) == ':' { colon = i; break }
+    }
+    let port = if colon < host.len() { (std.num.parse_u64(host[colon + 1..]) ?? 80).to_u32() } else { 80 }
+    let name = host[..colon].clone()
+    if name.starts_with("[") && name.ends_with("]") { name = name[1..name.len() - 1].clone() }
+    if name.is_empty() || port == 0 || port > 65_535 { fail gone("the server's address is no good") }
+    Target { name, port: port.to_u16(), path }
+}
+
+priv fn dial(addr: std.sys.SocketAddr, deadline_ms: u64) -> Conn needs { bs3blk.BootClock, std.sys.Net, std.sys.Poll } fails { Broken } {
+    let rem = rem_budget(deadline_ms)?
+    let poll = match try std.sys.Poll.open() {
+        .Ok(p) => p,
+        .Err(_) => fail gone("can't poll"),
+    }
+    let .Ok(fd) = try std.sys.Net.connect(addr, .Some(timespec_of_ms(rem))) else {
+        close_poll(mut poll)
+        fail gone("can't connect")
+    }
+    let after = try { now_boot_ms()? } catch {
+        Broken { .. } => 0
+    }
+    if after == 0 || after >= deadline_ms {
+        close_poll(mut poll)
+        std.sys.Net.close_quiet(move fd)
+        fail gone("the deadline passed")
+    }
+    if (try std.sys.Net.set_nonblocking(fd, true)) is .Err(_) {
+        close_poll(mut poll)
+        std.sys.Net.close_quiet(move fd)
+        fail gone("can't connect")
+    }
+    let raw = std.os.into_raw(move fd)
+    let c = Conn { fd: raw, poll: move poll, used_ms: 0 }
+    if (try std.sys.Poll.register(mut c.poll, raw, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))) is .Err(_) {
+        Conn.drop(move c)
+        fail gone("can't poll")
+    }
+    c
+}
+
+/// Where the headers end, past the blank line.
+priv fn head_end(b: [u8]) -> Option<u64> {
+    let i: u64 = 3
+    while i < b.len() {
+        if b[i] == '\n' && b[i - 1] == '\r' && b[i - 2] == '\n' && b[i - 3] == '\r' { return .Some(i + 1) }
+        i += 1
+    }
+    .None
+}
+
+priv fn parse_status(tok: str) -> u32 fails { Broken } {
+    if tok.len() != 3 { fail Broken { why: "not an HTTP answer", early: false } }
+    let n: u32 = 0
+    for i in 0..3 {
+        let c = tok.byte(i)
+        if c < '0' || c > '9' { fail Broken { why: "not an HTTP answer", early: false } }
+        n = n * 10 + (c - '0').to_u32()
+    }
+    if n < 100 || n > 599 { fail Broken { why: "not an HTTP answer", early: false } }
+    n
+}
+
+/// One line of a chunked body, without its ending CRLF.
+priv fn chunk_line(mut c: Conn, mut rest: std.bytes.Bytes, deadline_ms: u64) -> str needs { bs3blk.BootClock, std.sys.Net, std.sys.Poll } fails { Broken } {
+    loop {
+        let b = rest.view_of()
+        let i: u64 = 0
+        while i < b.len() && b[i] != '\n' { i += 1 }
+        if i < b.len() {
+            if i > HEAD_MAX { fail gone("a bad chunk line") }
+            let text = std.text.from_utf8_lossy(b[..i]).trim().clone()
+            rest.consume(i + 1)
+            return text
+        }
+        if rest.len() >= HEAD_MAX { fail gone("a bad chunk line") }
+        let want = std.num.min(HEAD_READ, HEAD_MAX - rest.len())
+        let k = try { c.more(mut rest, want, deadline_ms)? } catch {
+            Broken { why, .. } => fail Broken { why, early: false }
+        }
+        if k == 0 { fail gone("the answer ended early") }
+    }
+}
+
+priv fn read_chunked(mut c: Conn, mut rest: std.bytes.Bytes, deadline_ms: u64) -> Vec<u8> needs { bs3blk.BootClock, std.sys.Net, std.sys.Poll } fails { Broken } {
+    let out: Vec<u8> = []
+    loop {
+        let size_line = chunk_line(mut c, mut rest, deadline_ms)?
+        let semi = size_line.find(";") ?? size_line.len()
+        let digits = size_line[..semi].trim().clone()
+        if digits.is_empty() || digits.len() > 8 { fail gone("a bad chunk") }
+        let n: u64 = 0
+        for i in 0..digits.len() {
+            let d = digits.byte(i)
+            let v = if d >= '0' && d <= '9' { d - '0' } else if d >= 'a' && d <= 'f' { d - 'a' + 10 } else if d >= 'A' && d <= 'F' { d - 'A' + 10 } else { fail gone("a bad chunk") }
+            n = n * 16 + v.to_u64()
+        }
+        if n == 0 {
+            let trailer_bytes: u64 = 0
+            loop {
+                let t = chunk_line(mut c, mut rest, deadline_ms)?
+                if t.is_empty() { break }
+                trailer_bytes += t.len() + 2
+                if trailer_bytes > HEAD_MAX { fail gone("the trailers are too large") }
+            }
+            return out
+        }
+        if n > MAX_RESP_BYTES { fail gone("the answer is too large") }
+        if out.len() > MAX_RESP_BYTES - n { fail gone("the answer is too large") }
+        while rest.len() < n + 2 {
+            let need = n + 2 - rest.len()
+            let want = std.num.min(need, RECV)
+            let k = try { c.more(mut rest, want, deadline_ms)? } catch {
+                Broken { why, .. } => fail Broken { why, early: false }
+            }
+            if k == 0 { fail gone("the answer ended early") }
+        }
+        if rest.view_of()[n] != '\r' || rest.view_of()[n + 1] != '\n' { fail gone("a bad chunk") }
+        out.push_bytes(rest.view_of()[..n])
+        rest.consume(n + 2)
+    }
+}
+
+/// Sends one request on `c` and reads its reply, bounded by `deadline_ms`.
+/// The bool says whether the connection can be kept for another request.
+priv fn exchange(mut c: Conn, request: [u8], body: [u8], head_only: bool, deadline_ms: u64) -> (base.HttpReply, bool) needs { bs3blk.BootClock, std.sys.Net, std.sys.Poll } fails { Broken } {
+    try { c.send(request, body, deadline_ms)? } catch {
+        Broken { why, .. } => fail Broken { why, early: true }
+    }
+    let got = std.bytes.Bytes.with_capacity(4096)
+    loop {
+        let end: u64 = 0
+        loop {
+            match head_end(got.view_of()) {
+                .Some(at) => {
+                    if at > HEAD_MAX { fail Broken { why: "the headers are too large", early: got.is_empty() } }
+                    end = at
+                    break
+                }
+                .None => {
+                    if got.len() >= HEAD_MAX { fail Broken { why: "the headers are too large", early: got.is_empty() } }
+                    let want = std.num.min(HEAD_READ, HEAD_MAX - got.len())
+                    let n = try { c.more(mut got, want, deadline_ms)? } catch {
+                        Broken { why, .. } => fail Broken { why, early: got.is_empty() }
+                    }
+                    if n == 0 { fail Broken { why: "the server closed the connection", early: got.is_empty() } }
+                }
+            }
+        }
+        let text = std.text.from_utf8_lossy(got.view_of()[..end])
+        let lines = text.split("\r\n")
+        let http11 = lines[0].starts_with("HTTP/1.1 ")
+        let http10 = lines[0].starts_with("HTTP/1.0 ")
+        if !http11 && !http10 { fail Broken { why: "not an HTTP answer", early: false } }
+        let first = lines[0].split(" ")
+        if first.len() < 2 { fail Broken { why: "not an HTTP answer", early: false } }
+        let status = parse_status(first[1])?
+        let headers: Vec<(str, str)> = []
+        for i in 1..lines.len() {
+            let row = lines[i]
+            if row.is_empty() { continue }
+            let colon = row.find(":") ?? (fail Broken { why: "a bad header", early: false })
+            let raw_name = row[..colon].clone()
+            if raw_name.is_empty() { fail Broken { why: "a bad header", early: false } }
+            let name = std.text.ascii_lower_str(raw_name).clone()
+            let value = row[colon + 1..].trim().clone()
+            headers.push((name, value))
+        }
+        got.consume(end)
+        if status < 200 { continue }
+        let length: Option<u64> = .None
+        let te_present = false
+        let chunked = false
+        let keep = !http10
+        let saw_close = false
+        let saw_keep = false
+        for h in headers {
+            if h.0 == "content-length" {
+                let n = std.num.parse_u64(h.1.trim()) catch {
+                    _ => fail Broken { why: "a bad length", early: false }
+                }
+                if length is .Some(prev) {
+                    if prev != n { fail Broken { why: "conflicting content-length", early: false } }
+                } else {
+                    length = .Some(n)
+                }
+            } else if h.0 == "transfer-encoding" {
+                te_present = true
+                if std.text.ascii_lower_str(h.1).contains("chunked") { chunked = true }
+            } else if h.0 == "connection" {
+                for tok in std.text.ascii_lower_str(h.1).split(",") {
+                    let t = tok.trim()
+                    if t == "close" { saw_close = true }
+                    if t == "keep-alive" { saw_keep = true }
+                }
+            }
+        }
+        if saw_close { keep = false } else if http10 && saw_keep { keep = true }
+        if te_present && length.is_some() {
+            fail Broken { why: "both transfer-encoding and content-length", early: false }
+        }
+        if head_only || status == 204 || status == 304 {
+            return (base.HttpReply { status, headers, body: [] }, keep && got.is_empty())
+        }
+        if chunked {
+            let out = try { read_chunked(mut c, mut got, deadline_ms)? } catch {
+                Broken { why, .. } => fail Broken { why, early: false }
+            }
+            return (base.HttpReply { status, headers, body: move out }, keep && got.is_empty())
+        }
+        if length is .Some(n) {
+            if n > MAX_RESP_BYTES { fail Broken { why: "the answer is too large", early: false } }
+            let out = std.bytes.Bytes.with_capacity(n)
+            let take = std.num.min(n, got.len())
+            out.push_bytes(got.view_of()[..take])
+            got.consume(take)
+            while out.len() < n {
+                let want = std.num.min(n - out.len(), BODY_READ)
+                let k = try { c.more(mut out, want, deadline_ms)? } catch {
+                    Broken { why, .. } => fail Broken { why, early: false }
+                }
+                if k == 0 { fail Broken { why: "the answer ended early", early: false } }
+            }
+            let leftover = !got.is_empty()
+            return (base.HttpReply { status, headers, body: std.bytes.Bytes.into_vec(move out) }, keep && !leftover)
+        }
+        if te_present { keep = false }
+        while true {
+            if got.len() > MAX_RESP_BYTES { fail Broken { why: "the answer is too large", early: false } }
+            let k = try { c.more(mut got, RECV, deadline_ms)? } catch {
+                Broken { why, .. } => fail Broken { why, early: false }
+            }
+            if k == 0 { break }
+        }
+        if got.len() > MAX_RESP_BYTES { fail Broken { why: "the answer is too large", early: false } }
+        return (base.HttpReply { status, headers, body: std.bytes.Bytes.into_vec(move got) }, false)
+    }
+}
+
+priv fn request_head(c: base.HttpCall, path: str) -> std.bytes.Bytes fails { Broken } {
+    let out = std.bytes.Bytes.with_capacity(1024)
+    out.push_str(c.head.method)
+    out.push_byte(' ')
+    out.push_str(path)
+    out.push_str(" HTTP/1.1\r\n")
+    for h in c.head.headers {
+        if h.0.contains("\r") || h.0.contains("\n") || h.1.contains("\r") || h.1.contains("\n") {
+            fail gone("a header can't be sent")
+        }
+        out.push_str(h.0)
+        out.push_str(": ")
+        out.push_str(h.1)
+        out.push_str("\r\n")
+    }
+    if !c.body.is_empty() || c.head.method == "PUT" || c.head.method == "POST" {
+        out.push_str("content-length: ")
+        out.push_u64(c.body.len())
+        out.push_str("\r\n")
+    }
+    out.push_str("\r\n")
+    out
+}
+
+priv fn has_header(headers: Vec<(str, str)>, name: str) -> bool {
+    for h in headers {
+        if std.text.ascii_lower_str(h.0) == name { return true }
+    }
+    false
+}
+
+priv fn pop_idle(pool: std.sync.Mutex<Pool>, key: str) -> Option<Conn> {
+    pool.with { mut p =>
+        match p.idle.shift_remove(key.clone()) {
+            .Some(list) => {
+                let got = (try list.pop()).ok()
+                if !list.is_empty() { p.idle.insert(key.clone(), move list) }
+                got
+            }
+            .None => Option.None,
+        }
+    }
+}
+
+priv fn return_idle(pool: std.sync.Mutex<Pool>, key: str, move conn: Conn) -> Option<Conn> {
+    pool.with { mut p =>
+        match p.idle.shift_remove(key.clone()) {
+            .Some(list) => {
+                if list.len() < IDLE_MAX {
+                    list.push(move conn)
+                    p.idle.insert(key.clone(), move list)
+                    Option.None
+                } else {
+                    p.idle.insert(key.clone(), move list)
+                    Option.Some(move conn)
+                }
+            }
+            .None => {
+                let list: Vec<Conn> = []
+                list.push(move conn)
+                p.idle.insert(key.clone(), move list)
+                Option.None
+            }
+        }
+    }
+}
+
+/// An idle connection that is still quiet, newest first. A readable one was closed by the server.
+priv fn take_idle(pool: std.sync.Mutex<Pool>, key: str, now: u64) -> Option<Conn> needs { std.sys.Net, std.sys.Poll } {
+    loop {
+        let .Some(conn) = pop_idle(pool, key) else { return .None }
+        let stale = now > conn.used_ms + IDLE_FOR_MS || (conn.ready(0) catch { std.sys.IoError { .. } => true })
+        if !stale { return .Some(move conn) }
+        Conn.drop(move conn)
+    }
+}
+
+priv fn address(pool: std.sync.Mutex<Pool>, t: Target) -> std.sys.SocketAddr needs { std.sys.Dns } fails { Broken } {
+    let key = "${t.name}:${t.port}"
+    let cached = pool.with { mut p => p.addrs.lookup(key) }
+    if cached is .Some(a) { return a }
+    let a = if (try std.sys.SocketAddr.parse_ip(t.name, t.port)) is .Ok(x) { x } else {
+        try {
+            let found = std.sys.SocketAddr.from_dns(std.sys.Dns.resolve(t.name)?, t.port)?
+            found.get_cloned(0) ?? (fail gone("the server's name has no address"))
+        } catch {
+            Broken { why, early } => fail Broken { why, early }
+            _ => fail gone("can't resolve the server's name"),
+        }
+    }
+    pool.with { mut p => p.addrs.insert(key.clone(), a) }
+    a
+}
+
+priv fn budget_left(deadline_ms: u64) -> bool needs { bs3blk.BootClock } {
+    let now = try { now_boot_ms()? } catch {
+        Broken { .. } => 0
+    }
+    now > 0 && now < deadline_ms
+}
+
+priv fn pooled(pool: std.sync.Mutex<Pool>, c: base.HttpCall, deadline_ms: u64) -> base.HttpReply needs { bs3blk.BootClock, std.sys.Net, std.sys.Poll, std.sys.Dns } fails { base.Unreachable } {
+    try {
+        let t = target(c.url)?
+        let request = request_head(c, t.path)?
+        let head_only = c.head.method == "HEAD"
+        // Never retry a request that may write or carries a write precondition.
+        let condition = has_header(c.head.headers, "if-match") || has_header(c.head.headers, "if-none-match")
+        let can_retry = (c.head.method == "GET" || c.head.method == "HEAD") && !condition
+        let target_key = "${t.name}:${t.port}"
+        let reuse = take_idle(pool, target_key.clone(), now_boot_ms()?)
+        loop {
+            let fresh = reuse.is_none()
+            let conn = match reuse.take() {
+                .Some(x) => x,
+                .None => {
+                    let addr = address(pool, t)?
+                    let dialed = try dial(addr, deadline_ms)
+                    match dialed {
+                        .Ok(x) => x,
+                        .Err(e) => {
+                            pool.with { mut p => p.addrs.clear() }
+                            fail e
+                        }
+                    }
+                }
+            }
+            let done = try exchange(mut conn, request.view_of(), c.body, head_only, deadline_ms)
+            match done {
+                .Ok((reply, keep)) => {
+                    if keep {
+                        conn.used_ms = now_boot_ms()?
+                        let over = return_idle(pool, target_key.clone(), move conn)
+                        if over is .Some(x) { Conn.drop(move x) }
+                    } else {
+                        Conn.drop(move conn)
+                    }
+                    return reply
+                }
+                .Err(e) => {
+                    Conn.drop(move conn)
+                    if !fresh && can_retry && e.early && budget_left(deadline_ms) { continue }
+                    fail e
+                }
+            }
+        }
+    } catch {
+        Broken { why, .. } => fail base.Unreachable { why }
+    }
+}
+
+priv fn call_https(c: base.HttpCall, deadline_ms: u64) -> base.HttpReply needs { bs3blk.BootClock, http.Client } fails { base.Unreachable } {
+    let rem = try { rem_budget(deadline_ms)? } catch {
+        Broken { why, .. } => fail base.Unreachable { why }
+    }
+    let method = match c.head.method {
+        "GET" => http.Method.Get,
+        "HEAD" => http.Method.Head,
+        "PUT" => http.Method.Put,
+        "POST" => http.Method.Post,
+        "DELETE" => http.Method.Delete,
+        _ => fail base.Unreachable { why: "unknown method" },
+    }
+    try {
+        let r = http.ClientRequest.new(method, c.url).with_max_response_bytes(MAX_RESP_BYTES)
+            .with_timeout(http.ClientTimeout { connect_ms: std.num.min(rem, 10_000), headers_ms: rem, total_ms: rem, idle_ms: rem })
+        for h in c.head.headers {
+            if h.0 != "host" { r = (move r).with_added_header(h.0, h.1)? }
+        }
+        if !c.body.is_empty() || method == http.Method.Put || method == http.Method.Post {
+            r = (move r).with_bytes_body(c.body.clone())
+        }
+        let a = http.Client.execute(r)?
+        let headers: Vec<(str, str)> = []
+        for h in a.headers.entries() {
+            headers.push((std.text.ascii_lower_str(h.name).clone(), std.text.from_utf8_lossy(h.value.view_of())))
+        }
+        let status = a.status.to_u32()
+        let http.ClientResponse { body, .. } = move a
+        base.HttpReply { status, headers, body: move body }
+    } catch {
+        http.ClientError.Request { kind, .. } => fail base.Unreachable { why: "$kind" },
+        http.ClientError.Response { kind, .. } => fail base.Unreachable { why: "$kind" },
+        _ => fail base.Unreachable { why: "a header can't be sent" },
+    }
+}
+
+/// What `bs3blk` talks through: a bounded-deadline keep-alive pool for `http://`,
+/// and `http.Client` with the same total `CLOCK_BOOTTIME` budget for `https://`.
+pub layer Outbound.Bounded: base.Outbound needs { bs3blk.BootClock, http.Client, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock } {
+    let pool: std.sync.Mutex<Pool> = std.sync.Mutex.new(Pool { idle: Map.new(), addrs: Map.new() })
+
+    fn call(c: base.HttpCall) -> base.HttpReply fails { base.Unreachable } {
+        if c.timeout_ms == 0 { fail base.Unreachable { why: "timeout_ms must be positive" } }
+        let now = try { boottime_ms()? } catch {
+            BlkErr { .. } => fail base.Unreachable { why: "clock failed" }
+        }
+        if c.timeout_ms > std.u64.MAX - now { fail base.Unreachable { why: "timeout overflow" } }
+        let deadline_ms = now + c.timeout_ms
+        if c.url.starts_with("http://") {
+            pooled(pool, c, deadline_ms)?
+        } else if c.url.starts_with("https://") {
+            call_https(c, deadline_ms)?
+        } else {
+            fail base.Unreachable { why: "unsupported URL scheme" }
+        }
+    }
+}
