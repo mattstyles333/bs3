@@ -32,7 +32,7 @@ priv fn signing(name: str) -> bool {
 priv fn split_path(h: base.Head, domain: str) -> (str, str) {
     let from: u64 = if h.path.starts_with("/") { 1 } else { 0 }
     if !domain.is_empty() {
-        let host = std.text.ascii_lower_str(h.header("host") ?? "")
+        let host = std.text.ascii_lower_str((h.header_view("host") ?? "").to_owned())
         let end = std.text.rfind(host, ":") ?? host.len()
         let name = cut(host, 0, end)
         if name.ends_with(".$domain") { return (cut(name, 0, name.len() - domain.len() - 1), cut(h.path, from, h.path.len())) }
@@ -278,9 +278,26 @@ priv fn read_request(h: base.Head, domain: str) -> Result<(base.S3Req, Option<ba
     let sub = ""
     let kept: Vec<(str, str)> = []
     let vid: Option<str> = .None
+    let extra: Vec<(str, str)> = []
+    // Duplicate names found once through sorted indices, with the same first-error order as an input scan.
+    let order: Vec<u64> = Vec.with_capacity(args.len())
+    for i in 0..args.len() { order.push(i) }
+    order.sort_by { a, b => std.text.cmp(args[a].0, args[b].0) }
+    let dup_before: Vec<bool> = Vec.filled(args.len(), false)
+    let k: u64 = 0
+    while k < order.len() {
+        let end = k + 1
+        while end < order.len() && args[order[end]].0 == args[order[k]].0 { end += 1 }
+        if end - k > 1 {
+            let first: u64 = std.u64.MAX
+            for j in k..end { if order[j] < first { first = order[j] } }
+            for j in k..end { if order[j] != first { dup_before[order[j]] = true } }
+        }
+        k = end
+    }
     for i in 0..args.len() {
         let name = args[i].0.clone()
-        for j in 0..i { if args[j].0 == name { return .Err(refuse("InvalidArgument", "The argument $name came twice.")) } }
+        if dup_before[i] { return .Err(refuse("InvalidArgument", "The argument $name came twice.")) }
         if name == "x-id" { continue }
         if signing(name) { kept.push(args[i].clone()); continue }
         let low = std.text.ascii_lower_str(name)
@@ -289,10 +306,10 @@ priv fn read_request(h: base.Head, domain: str) -> Result<(base.S3Req, Option<ba
             if low.starts_with("x-amz-checksum-") && low != "x-amz-checksum-mode" && low != "x-amz-checksum-algorithm" && low != "x-amz-checksum-type" {
                 return .Err(refuse("NotImplemented", "Send $low as a header."))
             }
-            if auth.seen(best(better, h), low).is_some() { return .Err(refuse("InvalidArgument", "$low came as a header and in the query.")) }
-            let more = std.mem.replace(mut better, .None) ?? h.clone()
-            more.headers.push((low, args[i].1.clone()))
-            better = .Some(move more)
+            let clash = auth.seen(best(better, h), low).is_some()
+            if !clash { for e in extra { if e.0 == low { clash = true } } }
+            if clash { return .Err(refuse("InvalidArgument", "$low came as a header and in the query.")) }
+            extra.push((low, args[i].1.clone()))
             continue
         }
         if listed(SETTINGS, name) || listed(CHOICES, name) {
@@ -304,6 +321,11 @@ priv fn read_request(h: base.Head, domain: str) -> Result<(base.S3Req, Option<ba
             vid = .Some(args[i].1.clone())
         }
         kept.push(args[i].clone())
+    }
+    if !extra.is_empty() {
+        let more = std.mem.replace(mut better, .None) ?? h.clone()
+        for e in extra { more.headers.push(e.clone()) }
+        better = .Some(move more)
     }
     let .Some(op) = choose(h.method, !bucket.is_empty(), !key.is_empty(), sub, best(better, h)) else {
         let known = h.method is "GET" | "HEAD" | "PUT" | "POST" | "DELETE"

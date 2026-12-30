@@ -14,8 +14,17 @@ pub struct Head {
     pub tls: bool
 }
 pub fn Head.header(h: Head, name: str) -> Option<str> {
-    for x in h.headers { if x.0 == name { return .Some(x.1.clone()) } }
+    if h.header_view(name) is .Some(v) { return .Some(v.to_owned()) }
     .None
+}
+/// The first header of this name, borrowed from the request head.
+pub fn Head.header_view(h: Head, name: str) -> Option<view str> from { h } {
+    for x in h.headers { if x.0 == name { return .Some(x.1) } }
+    .None
+}
+pub fn Head.has_header(h: Head, name: str) -> bool {
+    for x in h.headers { if x.0 == name { return true } }
+    false
 }
 
 /// Two decimal digits of a number below 100.
