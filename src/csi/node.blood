@@ -1,5 +1,10 @@
 namespace csi
 
+priv const NODE_GRPC_OUT_OF_RANGE: u32 = 11
+priv const NODE_MIN_VOLUME_BYTES: i64 = 65_536
+priv const NODE_MAX_VOLUME_BYTES: i64 = 70_368_744_177_664
+priv const NODE_CAPACITY_ALIGN_BYTES: i64 = 4_096
+
 // Kubernetes CSI v1.9 `csi.v1.Node` gRPC service handlers.
 // Enforces the block-plan safety invariant: automated `NodeStageVolume` always
 // requests takeover waiting without force-fencing (`wait_takeover = !readonly`,
@@ -100,6 +105,23 @@ pub fn validate_abs_path(p: str) -> bool {
     true
 }
 
+/// Returns true when a non-empty filesystem type contains only `[a-zA-Z0-9._-]` and is not `.` or `..`.
+priv fn node_is_safe_fs_type(s: str) -> bool {
+    if s == "." || s == ".." {
+        return false
+    }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let is_alpha = (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+        let is_digit = b >= 48 && b <= 57
+        let is_punct = b == 46 || b == 95 || b == 45
+        if !is_alpha && !is_digit && !is_punct {
+            return false
+        }
+    }
+    true
+}
+
 /// Validates a CSI `VolumeCapability` and returns `(is_readonly, is_block, fs_type, mount_flags)`.
 pub fn validate_node_capability(cap: VolumeCapability) -> Result<(bool, bool, str, Vec<str>), str> {
     let is_readonly = match cap.access_mode {
@@ -118,6 +140,9 @@ pub fn validate_node_capability(cap: VolumeCapability) -> Result<(bool, bool, st
         .Mount { mount } => {
             if node_has_control_byte(mount.fs_type) {
                 return .Err("mount fs_type contains a control character")
+            }
+            if !mount.fs_type.is_empty() && !node_is_safe_fs_type(mount.fs_type) {
+                return .Err("mount fs_type contains invalid characters")
             }
             let flags: Vec<str> = Vec.with_capacity(mount.mount_flags.len())
             for i in 0..mount.mount_flags.len() {
@@ -180,6 +205,9 @@ priv fn node_get_info(cfg: NodeConfig, req: [u8]) -> GrpcReply {
     }
     if cfg.node_id.is_empty() {
         return GrpcReply.err(GRPC_INTERNAL, "node_id is not configured")
+    }
+    if cfg.max_volumes_per_node < 0 {
+        return GrpcReply.err(GRPC_INTERNAL, "max_volumes_per_node must be non-negative")
     }
     let body = encode_node_get_info_response(NodeGetInfoResponse {
         node_id: cfg.node_id.clone(),
@@ -358,8 +386,27 @@ priv fn node_expand_volume(req: [u8]) -> GrpcReply needs { NodeBackend } {
         if cr.required_bytes > 0 && cr.limit_bytes > 0 && cr.required_bytes > cr.limit_bytes {
             return GrpcReply.err(GRPC_INVALID_ARGUMENT, "capacity_range required_bytes exceeds limit_bytes")
         }
-        required_bytes = cr.required_bytes
+        if cr.required_bytes > NODE_MAX_VOLUME_BYTES {
+            return GrpcReply.err(NODE_GRPC_OUT_OF_RANGE, "required_bytes exceeds maximum volume size")
+        }
         limit_bytes = cr.limit_bytes
+        if cr.required_bytes > 0 {
+            let rem = cr.required_bytes % NODE_CAPACITY_ALIGN_BYTES
+            let aligned = if rem == 0 {
+                cr.required_bytes
+            } else {
+                cr.required_bytes + (NODE_CAPACITY_ALIGN_BYTES - rem)
+            }
+            if aligned > NODE_MAX_VOLUME_BYTES {
+                return GrpcReply.err(NODE_GRPC_OUT_OF_RANGE, "aligned required_bytes exceeds maximum volume size")
+            }
+            if cr.limit_bytes > 0 && aligned > cr.limit_bytes {
+                return GrpcReply.err(NODE_GRPC_OUT_OF_RANGE, "aligned required_bytes exceeds limit_bytes")
+            }
+            required_bytes = aligned
+        } else if cr.limit_bytes > 0 && cr.limit_bytes < NODE_MIN_VOLUME_BYTES {
+            return GrpcReply.err(NODE_GRPC_OUT_OF_RANGE, "limit_bytes below minimum volume size")
+        }
     }
     let is_block = if r.volume_capability is .Some(cap) {
         match validate_node_capability(cap) {
