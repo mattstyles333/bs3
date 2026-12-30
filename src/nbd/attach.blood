@@ -1,0 +1,156 @@
+namespace nbd
+
+/// Error returned by NBD ioctl, socket, and protocol operations.
+@derive(std.Show)
+pub struct NbdErr {
+    pub errno: i32
+    pub why: str
+}
+
+/// Raw C FFI bindings to `c/nbd_ioctl.c`.
+pub shareable extern service NbdSys {
+    fn abi_check() -> i32 = "bs3_nbd_abi_check"
+    fn last_errno() -> i32 = "bs3_nbd_last_errno"
+    fn socketpair(@ptr mut out_fds: [u8], len: u64) -> i32 = "bs3_nbd_socketpair"
+    fn open_dev(@ptr path: [u8], path_len: u64) -> i32 = "bs3_nbd_open_dev"
+    fn configure(dev_fd: i32, blksize: u32, size_bytes: u64, nbd_flags: u32, timeout_s: u32) -> i32 = "bs3_nbd_configure"
+    fn add_sock(dev_fd: i32, kernel_sock_fd: i32) -> i32 = "bs3_nbd_add_sock"
+    fn do_it(dev_fd: i32) -> i32 = "bs3_nbd_do_it"
+    fn set_size(dev_fd: i32, blksize: u32, size_bytes: u64) -> i32 = "bs3_nbd_set_size"
+    fn disconnect(dev_fd: i32) -> i32 = "bs3_nbd_disconnect"
+    fn close_fd(fd: i32) -> i32 = "bs3_nbd_close_fd"
+    fn sock_send_all(fd: i32, @ptr src: [u8], len: u64) -> i32 = "bs3_nbd_sock_send_all"
+    fn sock_recv_some(fd: i32, @ptr mut dst: [u8], len: u64) -> i64 = "bs3_nbd_sock_recv_some"
+}
+
+fn last_err(why: str) -> NbdErr needs { NbdSys } {
+    let code = NbdSys.last_errno()
+    NbdErr {
+        errno: if code > 0 { code } else { 5 },
+        why: why.clone(),
+    }
+}
+
+/// Verifies Linux `<linux/nbd.h>` ioctl and flag constants at runtime. Returns `0` on success.
+pub fn abi_check() -> i32 needs { NbdSys } {
+    NbdSys.abi_check()
+}
+
+/// Opaque linear handle owning a `/dev/nbdX` file descriptor.
+pub linear struct NbdDev {
+    priv fd: i32
+}
+
+/// Opaque linear handle owning one end of an `AF_UNIX` `SOCK_STREAM` socketpair.
+pub linear struct NbdSock {
+    priv fd: i32
+}
+
+/// Creates a connected `(kernel_sock, server_sock)` socketpair (`AF_UNIX`, `SOCK_STREAM | SOCK_CLOEXEC`).
+pub fn socketpair() -> (NbdSock, NbdSock) needs { NbdSys } fails { NbdErr } {
+    let buf = std.bytes.Bytes.zeroed(8)
+    let buf_mut = buf.slice_mut(0, 8)
+    let rc = NbdSys.socketpair(mut buf_mut, 8)
+    if rc < 0 {
+        fail last_err("nbd socketpair failed")
+    }
+    let k_fd = std.bytes.load_i32_le(buf.view_of(), 0)
+    let s_fd = std.bytes.load_i32_le(buf.view_of(), 4)
+    if k_fd < 0 || s_fd < 0 {
+        if k_fd >= 0 {
+            let _ = NbdSys.close_fd(k_fd)
+        }
+        if s_fd >= 0 {
+            let _ = NbdSys.close_fd(s_fd)
+        }
+        fail NbdErr { errno: 5, why: "nbd socketpair returned invalid fd" }
+    }
+    (NbdSock { fd: k_fd }, NbdSock { fd: s_fd })
+}
+
+/// Opens `/dev/nbdX` with `O_RDWR | O_CLOEXEC`.
+pub fn NbdDev.open(path: str) -> NbdDev needs { NbdSys } fails { NbdErr } {
+    let bytes = std.bytes.of_str(path)
+    let rc = NbdSys.open_dev(bytes.view_of(), bytes.len())
+    if rc < 0 {
+        fail last_err("nbd open_dev failed")
+    }
+    NbdDev { fd: rc }
+}
+
+/// Validates geometry/flags and configures the kernel NBD device (`NBD_CLEAR_SOCK`,
+/// `NBD_SET_BLKSIZE`, `NBD_SET_SIZE_BLOCKS`, `NBD_SET_FLAGS`, optional `NBD_SET_TIMEOUT` and `BLKROSET`).
+pub fn NbdDev.configure(dev: NbdDev, blksize: u32, size_bytes: u64, nbd_flags: u32, timeout_s: u32) needs { NbdSys } fails { NbdErr } {
+    if NbdSys.configure(dev.fd, blksize, size_bytes, nbd_flags, timeout_s) < 0 {
+        fail last_err("nbd configure failed")
+    }
+}
+
+/// Attaches the kernel-end socket fd to the NBD device via `NBD_SET_SOCK`.
+/// On success, closes the userspace copy of `sock` (the kernel holds its own `fget()` reference)
+/// so the server side observes EOF cleanly on disconnect. On failure, returns `sock` intact.
+pub fn NbdDev.add_sock(dev: NbdDev, move sock: NbdSock) -> Result<(), (NbdSock, NbdErr)> needs { NbdSys } {
+    let rc = NbdSys.add_sock(dev.fd, sock.fd)
+    if rc < 0 {
+        let err = last_err("nbd add_sock failed")
+        return .Err((move sock, err))
+    }
+    let NbdSock { fd } = move sock
+    if fd >= 0 {
+        let _ = NbdSys.close_fd(fd)
+    }
+    .Ok(())
+}
+
+/// Blocks inside kernel `NBD_DO_IT` until the device is disconnected or signaled.
+pub fn NbdDev.do_it(dev: NbdDev) needs { NbdSys } fails { NbdErr } {
+    if NbdSys.do_it(dev.fd) < 0 {
+        fail last_err("nbd do_it failed")
+    }
+}
+
+/// Updates the kernel device size via `NBD_SET_SIZE_BLOCKS` (online grow).
+pub fn NbdDev.set_size(dev: NbdDev, blksize: u32, size_bytes: u64) needs { NbdSys } fails { NbdErr } {
+    if NbdSys.set_size(dev.fd, blksize, size_bytes) < 0 {
+        fail last_err("nbd set_size failed")
+    }
+}
+
+/// Requests kernel disconnect and clears the queue and socket bindings.
+pub fn NbdDev.disconnect(dev: NbdDev) needs { NbdSys } fails { NbdErr } {
+    if NbdSys.disconnect(dev.fd) < 0 {
+        fail last_err("nbd disconnect failed")
+    }
+}
+
+/// Consumes and closes the linear `NbdDev` handle.
+pub fn NbdDev.close(move dev: NbdDev) needs { NbdSys } {
+    let NbdDev { fd } = move dev
+    if fd >= 0 {
+        let _ = NbdSys.close_fd(fd)
+    }
+}
+
+/// Writes all bytes in `src` to the socket with `MSG_NOSIGNAL`.
+pub fn NbdSock.send_all(sock: NbdSock, src: [u8]) needs { NbdSys } fails { NbdErr } {
+    if NbdSys.sock_send_all(sock.fd, src, src.len()) < 0 {
+        fail last_err("nbd socket send_all failed")
+    }
+}
+
+/// Reads up to `dst.len()` bytes from the socket. Returns `0` on EOF.
+pub fn NbdSock.recv_some(sock: NbdSock, mut dst: [u8]) -> u64 needs { NbdSys } fails { NbdErr } {
+    let n = NbdSys.sock_recv_some(sock.fd, mut dst, dst.len())
+    if n < 0 {
+        fail last_err("nbd socket recv_some failed")
+    }
+    n.to_u64()
+}
+
+/// Consumes and closes the linear `NbdSock` handle.
+pub fn NbdSock.close(move sock: NbdSock) needs { NbdSys } {
+    let NbdSock { fd } = move sock
+    if fd >= 0 {
+        let _ = NbdSys.close_fd(fd)
+    }
+}
