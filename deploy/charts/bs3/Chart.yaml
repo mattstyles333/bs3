@@ -1,0 +1,19 @@
+apiVersion: v2
+name: bs3
+description: S3-compatible object store with CSI block volumes, RWX FUSE mounts, COSI buckets, and k3s maintenance.
+type: application
+version: 0.5.0
+appVersion: "0.5.0"
+keywords:
+  - s3
+  - csi
+  - cosi
+  - fuse
+  - k3s
+  - block-storage
+  - object-storage
+home: https://github.com/mattstyles333/bs3
+sources:
+  - https://github.com/mattstyles333/bs3
+maintainers:
+  - name: Matt Styles

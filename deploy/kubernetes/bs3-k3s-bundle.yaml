@@ -1,0 +1,864 @@
+# BS3 single-apply Kubernetes / k3s bundle.
+#
+# Apply with:
+#   kubectl apply -f deploy/kubernetes/bs3-k3s-bundle.yaml
+#
+# BEFORE PRODUCTION: replace the placeholder values in the `bs3-credentials`
+# Secret below (or create your own Secret named `bs3-credentials` with keys
+# `user`, `password`, `keys`, `bootstrap`, `token` and remove the placeholder
+# document). Back up `keys` away from the cluster: losing it loses users'
+# sealed secrets.
+#
+# Create the `bs3-block` bucket before CSI provisioning or GC runs (for example
+# `aws s3 mb s3://bs3-block --endpoint-url http://<host>:9000`).
+#
+# Inside the pod `bs3 server` listens on loopback 127.0.0.1:9000 behind the
+# bundled Caddy proxy (plain HTTP on :9080). The Service maps port 9000 ->
+# targetPort http (:9080), so clients still use `bs3.bs3.svc.cluster.local:9000`.
+# Blood's server-side TLS is unaudited and is NEVER exposed. Terminate TLS at
+# your Ingress / Caddy / edge proxy; do not publish port 9000 directly to
+# untrusted networks.
+#
+# CSI node prerequisite: each k3s node needs the `nbd` or `ublk` kernel support
+# (`--driver auto` prefers ublk when /dev/ublk-control exists). The shared
+# node-local NVMe cache is hostPath `/var/lib/bs3-cache`; point it at an NVMe
+# mount for best performance. RWX-FUSE volumes are deferred until RWX-FUSE CSI
+# lands (the `bs3-fs` StorageClass below is commented out).
+#
+# The VolumeSnapshotClass needs the snapshot.storage.k8s.io CRDs; drop that
+# document if your cluster does not have them.
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: bs3
+  labels:
+    app.kubernetes.io/name: bs3
+---
+# PLACEHOLDER SECRET — replace before production use.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: bs3-credentials
+  namespace: bs3
+  labels:
+    app: bs3
+    app.kubernetes.io/component: s3
+type: Opaque
+stringData:
+  user: bs3admin
+  password: CHANGE_ME_BEFORE_APPLY
+  keys: |
+    s0-keys 1
+    s0 1 raw MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=
+  bootstrap: CHANGE_ME_BOOTSTRAP_SECRET_32_CHARS
+  token: CHANGE_ME_METRICS_TOKEN
+---
+# ---------------------------------------------------------------------------
+# BS3 S3 server (single machine; for 3+ nodes use the Helm chart s3.replicas=3)
+# ---------------------------------------------------------------------------
+apiVersion: v1
+kind: Service
+metadata:
+  name: bs3
+  namespace: bs3
+  labels:
+    app: bs3
+    app.kubernetes.io/component: s3
+spec:
+  selector:
+    app: bs3
+    app.kubernetes.io/component: s3
+  ports:
+    - name: http
+      port: 9000
+      targetPort: http
+      protocol: TCP
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: bs3-caddy
+  namespace: bs3
+  labels:
+    app: bs3
+    app.kubernetes.io/component: s3
+data:
+  Caddyfile: |
+    {
+      auto_https off
+      admin off
+    }
+    :9080 {
+      reverse_proxy 127.0.0.1:9000 {
+        # The signature covers the request, so the proxy must not change it.
+        flush_interval -1
+        transport http {
+          compression off
+        }
+      }
+    }
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: bs3
+  namespace: bs3
+  labels:
+    app: bs3
+    app.kubernetes.io/component: s3
+spec:
+  serviceName: bs3
+  replicas: 1
+  selector:
+    matchLabels:
+      app: bs3
+      app.kubernetes.io/component: s3
+  template:
+    metadata:
+      labels:
+        app: bs3
+        app.kubernetes.io/component: s3
+    spec:
+      terminationGracePeriodSeconds: 60
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: bs3
+          image: ghcr.io/mattstyles333/bs3:v0.5.0
+          imagePullPolicy: IfNotPresent
+          # Image entrypoint s0-entrypoint starts the bundled Caddy proxy on
+          # :9080 and `bs3 server --proxy 127.0.0.1`, keeping bs3 on loopback.
+          command:
+            - s0-entrypoint
+          args:
+            - server
+            - --data
+            - /data
+            - --listen
+            - 127.0.0.1:9000
+          env:
+            - name: S0_NAME
+              value: bs3.bs3.svc.cluster.local
+            - name: BS3_CADDYFILE
+              value: /etc/bs3-caddy/Caddyfile
+            # s0-entrypoint copies this key file to /dev/shm with mode 0600
+            # (mounted secrets are group-readable and bs3 refuses those).
+            - name: S0_KEYS_FILE
+              value: /run/secrets/bs3/keys
+            - name: MINIO_ROOT_USER
+              valueFrom:
+                secretKeyRef:
+                  name: bs3-credentials
+                  key: user
+            - name: MINIO_ROOT_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: bs3-credentials
+                  key: password
+            # s0-entrypoint maps BS3_METRICS_TOKEN onto S0_METRICS_TOKEN for bs3 server.
+            - name: BS3_METRICS_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: bs3-credentials
+                  key: token
+                  optional: true
+          ports:
+            - name: http
+              containerPort: 9080
+              protocol: TCP
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          startupProbe:
+            httpGet:
+              path: /bs3/health/live
+              port: http
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 120
+          readinessProbe:
+            httpGet:
+              path: /bs3/health/ready
+              port: http
+            periodSeconds: 5
+            timeoutSeconds: 3
+          livenessProbe:
+            httpGet:
+              path: /bs3/health/live
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 3
+          resources:
+            requests:
+              cpu: 500m
+              memory: 1Gi
+            limits:
+              memory: 4Gi
+          volumeMounts:
+            - name: data
+              mountPath: /data
+            - name: proxy
+              mountPath: /var/lib/s0
+            - name: caddy-config
+              mountPath: /etc/bs3-caddy
+              readOnly: true
+            - name: credentials
+              mountPath: /run/secrets/bs3
+              readOnly: true
+      volumes:
+        - name: credentials
+          secret:
+            secretName: bs3-credentials
+            defaultMode: 0440
+        - name: caddy-config
+          configMap:
+            name: bs3-caddy
+        - name: proxy
+          emptyDir: {}
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: [ReadWriteOnce]
+        resources:
+          requests:
+            storage: 50Gi
+---
+# ---------------------------------------------------------------------------
+# BS3 CSI driver RBAC and CSIDriver (driver: block.bs3.io)
+# ---------------------------------------------------------------------------
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: bs3-csi-controller-sa
+  namespace: bs3
+  labels:
+    app: bs3-csi
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: bs3-csi-node-sa
+  namespace: bs3
+  labels:
+    app: bs3-csi
+# The node plugin and registrar talk to kubelet over Unix sockets and never call the Kubernetes API.
+automountServiceAccountToken: false
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: bs3-csi-controller-role
+  labels:
+    app: bs3-csi
+rules:
+  # external-provisioner
+  - apiGroups: [""]
+    resources: [persistentvolumes]
+    verbs: [get, list, watch, create, delete, patch]
+  - apiGroups: [""]
+    resources: [persistentvolumeclaims]
+    verbs: [get, list, watch, update, patch]
+  - apiGroups: [""]
+    resources: [persistentvolumeclaims/status]
+    verbs: [update, patch]
+  - apiGroups: [""]
+    resources: [nodes]
+    verbs: [get, list, watch]
+  # csi-resizer
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [get, list, watch]
+  - apiGroups: [""]
+    resources: [events]
+    verbs: [list, watch, create, update, patch]
+  - apiGroups: [storage.k8s.io]
+    resources: [storageclasses]
+    verbs: [get, list, watch]
+  - apiGroups: [storage.k8s.io]
+    resources: [csinodes]
+    verbs: [get, list, watch, create, update, patch]
+  # external-attacher
+  - apiGroups: [storage.k8s.io]
+    resources: [volumeattachments]
+    verbs: [get, list, watch, create, update, patch, delete]
+  - apiGroups: [storage.k8s.io]
+    resources: [volumeattachments/status]
+    verbs: [patch, update]
+  # external-snapshotter
+  - apiGroups: [snapshot.storage.k8s.io]
+    resources: [volumesnapshots]
+    verbs: [get, list, watch, update, patch]
+  - apiGroups: [snapshot.storage.k8s.io]
+    resources: [volumesnapshots/status]
+    verbs: [update, patch]
+  - apiGroups: [snapshot.storage.k8s.io]
+    resources: [volumesnapshotcontents]
+    verbs: [get, list, watch, create, update, patch, delete]
+  - apiGroups: [snapshot.storage.k8s.io]
+    resources: [volumesnapshotcontents/status]
+    verbs: [update, patch]
+  - apiGroups: [snapshot.storage.k8s.io]
+    resources: [volumesnapshotclasses]
+    verbs: [get, list, watch]
+  # leader election for all controller sidecars
+  - apiGroups: [coordination.k8s.io]
+    resources: [leases]
+    verbs: [get, list, watch, create, update, patch, delete]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: bs3-csi-controller-binding
+  labels:
+    app: bs3-csi
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: bs3-csi-controller-role
+subjects:
+  - kind: ServiceAccount
+    name: bs3-csi-controller-sa
+    namespace: bs3
+---
+apiVersion: storage.k8s.io/v1
+kind: CSIDriver
+metadata:
+  name: block.bs3.io
+  labels:
+    app: bs3-csi
+spec:
+  attachRequired: true
+  podInfoOnMount: false
+  fsGroupPolicy: File
+  volumeLifecycleModes: [Persistent]
+---
+# ---------------------------------------------------------------------------
+# CSI Controller (Deployment)
+# ---------------------------------------------------------------------------
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: bs3-csi-controller
+  namespace: bs3
+  labels:
+    app: bs3-csi
+    app.kubernetes.io/component: controller
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: bs3-csi
+      app.kubernetes.io/component: controller
+  template:
+    metadata:
+      labels:
+        app: bs3-csi
+        app.kubernetes.io/component: controller
+    spec:
+      serviceAccountName: bs3-csi-controller-sa
+      automountServiceAccountToken: true
+      terminationGracePeriodSeconds: 30
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: bs3-csi
+          image: ghcr.io/mattstyles333/bs3:v0.5.0
+          imagePullPolicy: IfNotPresent
+          command:
+            - bs3
+            - block
+            - csi
+            - --mode
+            - controller
+            - --endpoint
+            - unix:///csi/csi.sock
+            # Plain HTTP inside the cluster; TLS ends at Caddy / Ingress.
+            - --plain-http
+            - --prefix
+            - _bs3blk/
+          env:
+            - name: BS3_SERVER
+              value: http://bs3.bs3.svc.cluster.local:9000
+            - name: BS3_BUCKET
+              value: bs3-block
+            - name: BS3_PREFIX
+              value: _bs3blk/
+            - name: BS3_ACCESS_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: bs3-credentials
+                  key: user
+            - name: BS3_SECRET_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: bs3-credentials
+                  key: password
+            - name: BS3_REGION
+              value: us-east-1
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 9808
+            initialDelaySeconds: 10
+            timeoutSeconds: 3
+            periodSeconds: 10
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              memory: 256Mi
+          volumeMounts:
+            - name: socket-dir
+              mountPath: /csi
+        - name: csi-provisioner
+          image: registry.k8s.io/sig-storage/csi-provisioner:v5.2.0
+          imagePullPolicy: IfNotPresent
+          args:
+            - --csi-address=/csi/csi.sock
+            - --leader-election=true
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+          volumeMounts:
+            - name: socket-dir
+              mountPath: /csi
+        - name: csi-attacher
+          image: registry.k8s.io/sig-storage/csi-attacher:v4.7.0
+          imagePullPolicy: IfNotPresent
+          args:
+            - --csi-address=/csi/csi.sock
+            - --leader-election=true
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+          volumeMounts:
+            - name: socket-dir
+              mountPath: /csi
+        - name: csi-resizer
+          image: registry.k8s.io/sig-storage/csi-resizer:v1.12.0
+          imagePullPolicy: IfNotPresent
+          args:
+            - --csi-address=/csi/csi.sock
+            - --leader-election=true
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+          volumeMounts:
+            - name: socket-dir
+              mountPath: /csi
+        - name: csi-snapshotter
+          image: registry.k8s.io/sig-storage/csi-snapshotter:v8.2.0
+          imagePullPolicy: IfNotPresent
+          args:
+            - --csi-address=/csi/csi.sock
+            - --leader-election=true
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+          volumeMounts:
+            - name: socket-dir
+              mountPath: /csi
+        - name: liveness-probe
+          image: registry.k8s.io/sig-storage/livenessprobe:v2.12.0
+          imagePullPolicy: IfNotPresent
+          args:
+            - --csi-address=/csi/csi.sock
+            - --http-endpoint=:9808
+          ports:
+            - name: healthz
+              containerPort: 9808
+              protocol: TCP
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+          volumeMounts:
+            - name: socket-dir
+              mountPath: /csi
+      volumes:
+        - name: socket-dir
+          emptyDir: {}
+---
+# ---------------------------------------------------------------------------
+# CSI Node (DaemonSet): privileged for /dev/nbd*, /dev/ublk-control, /dev/fuse
+# and kubelet mount propagation. NodeStage waits for takeover and NEVER forces
+# fencing (`--wait-takeover`, never `--force-fenced`; src/csi/node.blood).
+# ---------------------------------------------------------------------------
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: bs3-csi-node
+  namespace: bs3
+  labels:
+    app: bs3-csi
+    app.kubernetes.io/component: node
+spec:
+  selector:
+    matchLabels:
+      app: bs3-csi
+      app.kubernetes.io/component: node
+  updateStrategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 1
+  template:
+    metadata:
+      labels:
+        app: bs3-csi
+        app.kubernetes.io/component: node
+    spec:
+      serviceAccountName: bs3-csi-node-sa
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 60
+      enableServiceLinks: false
+      tolerations:
+        - operator: Exists
+      containers:
+        - name: bs3-csi
+          image: ghcr.io/mattstyles333/bs3:v0.5.0
+          imagePullPolicy: IfNotPresent
+          command:
+            - bs3
+            - block
+            - csi
+            - --mode
+            - node
+            - --node-id
+            - $(KUBE_NODE_NAME)
+            - --endpoint
+            - unix:///csi/csi.sock
+            - --driver
+            - auto
+            - --ctrl-dir
+            - /run/bs3-csi
+            - --max-volumes
+            - "64"
+            # Plain HTTP inside the cluster; TLS ends at Caddy / Ingress.
+            - --plain-http
+            - --prefix
+            - _bs3blk/
+            - --ram-mb
+            - "64"
+            - --dirty-mb
+            - "64"
+            - --lease-ttl-ms
+            - "30000"
+            - --cache-dir
+            - /var/lib/bs3-cache
+            - --cache-mb
+            - "4096"
+          env:
+            - name: KUBE_NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+            - name: BS3_SERVER
+              value: http://bs3.bs3.svc.cluster.local:9000
+            - name: BS3_BUCKET
+              value: bs3-block
+            - name: BS3_PREFIX
+              value: _bs3blk/
+            - name: BS3_ACCESS_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: bs3-credentials
+                  key: user
+            - name: BS3_SECRET_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: bs3-credentials
+                  key: password
+            - name: BS3_REGION
+              value: us-east-1
+          securityContext:
+            privileged: true
+            runAsUser: 0
+            runAsGroup: 0
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 9808
+            initialDelaySeconds: 10
+            timeoutSeconds: 3
+            periodSeconds: 10
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              memory: 1Gi
+          volumeMounts:
+            - name: plugin-dir
+              mountPath: /csi
+            - name: kubelet-pods
+              mountPath: /var/lib/kubelet/pods
+              mountPropagation: Bidirectional
+            - name: kubelet-csi-plugins
+              mountPath: /var/lib/kubelet/plugins/kubernetes.io/csi
+              mountPropagation: Bidirectional
+            - name: dev
+              mountPath: /dev
+            - name: run-bs3-csi
+              mountPath: /run/bs3-csi
+            # Shared node-local NVMe read cache across RO snapshots & FUSE mounts.
+            - name: nvme-cache
+              mountPath: /var/lib/bs3-cache
+        - name: node-driver-registrar
+          image: registry.k8s.io/sig-storage/csi-node-driver-registrar:v2.12.0
+          imagePullPolicy: IfNotPresent
+          args:
+            - --csi-address=/csi/csi.sock
+            - --kubelet-registration-path=/var/lib/kubelet/plugins/block.bs3.io/csi.sock
+          env:
+            - name: KUBE_NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+          volumeMounts:
+            - name: plugin-dir
+              mountPath: /csi
+            - name: registration-dir
+              mountPath: /registration
+        - name: liveness-probe
+          image: registry.k8s.io/sig-storage/livenessprobe:v2.12.0
+          imagePullPolicy: IfNotPresent
+          args:
+            - --csi-address=/csi/csi.sock
+            - --http-endpoint=:9808
+          ports:
+            - name: healthz
+              containerPort: 9808
+              protocol: TCP
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+          volumeMounts:
+            - name: plugin-dir
+              mountPath: /csi
+      volumes:
+        # Host path kubelet uses to find the driver socket registered by csi-node-driver-registrar.
+        - name: plugin-dir
+          hostPath:
+            path: /var/lib/kubelet/plugins/block.bs3.io
+            type: DirectoryOrCreate
+        - name: registration-dir
+          hostPath:
+            path: /var/lib/kubelet/plugins_registry
+            type: Directory
+        - name: kubelet-pods
+          hostPath:
+            path: /var/lib/kubelet/pods
+            type: Directory
+        - name: kubelet-csi-plugins
+          hostPath:
+            path: /var/lib/kubelet/plugins/kubernetes.io/csi
+            type: DirectoryOrCreate
+        - name: dev
+          hostPath:
+            path: /dev
+            type: Directory
+        - name: run-bs3-csi
+          hostPath:
+            path: /run/bs3-csi
+            type: DirectoryOrCreate
+        - name: nvme-cache
+          hostPath:
+            path: /var/lib/bs3-cache
+            type: DirectoryOrCreate
+---
+# ---------------------------------------------------------------------------
+# StorageClasses and VolumeSnapshotClass
+# ---------------------------------------------------------------------------
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: bs3-block
+  labels:
+    app: bs3-csi
+  annotations:
+    storageclass.kubernetes.io/is-default-class: "false"
+provisioner: block.bs3.io
+allowVolumeExpansion: true
+reclaimPolicy: Delete
+volumeBindingMode: WaitForFirstConsumer
+parameters:
+  chunkKb: "256"
+  csi.storage.k8s.io/fstype: "ext4"
+---
+# RWX-FUSE volumes are deferred until RWX-FUSE CSI lands; uncomment once available.
+# apiVersion: storage.k8s.io/v1
+# kind: StorageClass
+# metadata:
+#   name: bs3-fs
+#   labels:
+#     app: bs3-csi
+# provisioner: block.bs3.io
+# allowVolumeExpansion: true
+# reclaimPolicy: Delete
+# volumeBindingMode: WaitForFirstConsumer
+# parameters:
+#   mode: "rwx-fuse"
+---
+apiVersion: snapshot.storage.k8s.io/v1
+kind: VolumeSnapshotClass
+metadata:
+  name: bs3-block-snap
+  labels:
+    app: bs3-csi
+driver: block.bs3.io
+deletionPolicy: Delete
+---
+# ---------------------------------------------------------------------------
+# Daily coordinated offline mark-and-sweep GC with stale op reconciliation
+# ---------------------------------------------------------------------------
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: bs3-block-gc
+  namespace: bs3
+  labels:
+    app: bs3
+    app.kubernetes.io/component: maintenance
+spec:
+  schedule: "0 3 * * *"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    metadata:
+      labels:
+        app: bs3
+        app.kubernetes.io/component: maintenance
+    spec:
+      backoffLimit: 2
+      template:
+        metadata:
+          labels:
+            app: bs3
+            app.kubernetes.io/component: maintenance
+        spec:
+          automountServiceAccountToken: false
+          restartPolicy: OnFailure
+          enableServiceLinks: false
+          terminationGracePeriodSeconds: 30
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 10001
+            runAsGroup: 10001
+            fsGroup: 10001
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+            - name: block-gc
+              image: ghcr.io/mattstyles333/bs3:v0.5.0
+              imagePullPolicy: IfNotPresent
+              command:
+                - bs3
+                - block
+                - gc
+                - "$(BS3_BUCKET)"
+                - --reconcile-stale
+                - --plain-http
+                - --prefix
+                - _bs3blk/
+              env:
+                - name: BS3_SERVER
+                  value: http://bs3.bs3.svc.cluster.local:9000
+                - name: BS3_BUCKET
+                  value: bs3-block
+                - name: BS3_PREFIX
+                  value: _bs3blk/
+                - name: BS3_ACCESS_KEY
+                  valueFrom:
+                    secretKeyRef:
+                      name: bs3-credentials
+                      key: user
+                - name: BS3_SECRET_KEY
+                  valueFrom:
+                    secretKeyRef:
+                      name: bs3-credentials
+                      key: password
+                - name: BS3_REGION
+                  value: us-east-1
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop: [ALL]
+              resources:
+                requests:
+                  cpu: 50m
+                  memory: 64Mi
+                limits:
+                  memory: 256Mi

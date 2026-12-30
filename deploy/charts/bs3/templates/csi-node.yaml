@@ -1,0 +1,222 @@
+{{- if .Values.csi.enabled }}
+{{- $name := include "bs3.name" . }}
+{{- $fullname := include "bs3.fullname" . }}
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: {{ $fullname }}-csi-node
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "bs3.labels" . | nindent 4 }}
+    app: {{ $name }}-csi
+    app.kubernetes.io/component: node
+spec:
+  selector:
+    matchLabels:
+      {{- include "bs3.selectorLabels" . | nindent 6 }}
+      app: {{ $name }}-csi
+      app.kubernetes.io/component: node
+  updateStrategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 1
+  template:
+    metadata:
+      labels:
+        {{- include "bs3.selectorLabels" . | nindent 8 }}
+        app: {{ $name }}-csi
+        app.kubernetes.io/component: node
+      annotations:
+        {{- with .Values.csi.node.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+        {{- if .Values.csi.metrics.enabled }}
+        prometheus.io/scrape: "true"
+        prometheus.io/port: {{ .Values.csi.metrics.port | quote }}
+        prometheus.io/path: /metrics
+        {{- end }}
+    spec:
+      {{- include "bs3.imagePullSecrets" . | nindent 6 }}
+      serviceAccountName: {{ $fullname }}-csi-node-sa
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 60
+      enableServiceLinks: false
+      {{- with .Values.csi.node.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: bs3-csi
+          image: {{ include "bs3.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command:
+            - bs3
+            - block
+            - csi
+            - --mode
+            - node
+            - --node-id
+            - $(KUBE_NODE_NAME)
+            - --endpoint
+            - unix:///csi/csi.sock
+            - --driver
+            - {{ .Values.csi.driver | quote }}
+            - --ctrl-dir
+            - /run/bs3-csi
+            - --max-volumes
+            - {{ .Values.csi.maxVolumes | quote }}
+            # Plain HTTP inside the cluster; TLS ends at Caddy / Ingress.
+            - --plain-http
+            {{- if .Values.csi.metrics.enabled }}
+            # Loopback-only exporter (src/bs3blk/metrics.blood); opt-in.
+            - {{ printf "--metrics-addr=127.0.0.1:%v" .Values.csi.metrics.port | quote }}
+            {{- end }}
+            {{- if not .Values.csi.existingSecret }}
+            - --prefix
+            - {{ .Values.csi.prefix | quote }}
+            {{- end }}
+            - --ram-mb
+            - {{ .Values.csi.ramMb | quote }}
+            - --dirty-mb
+            - {{ .Values.csi.dirtyMb | quote }}
+            - --lease-ttl-ms
+            - {{ .Values.csi.leaseTtlMs | quote }}
+            {{- if .Values.csi.nvmeCache.enabled }}
+            - --cache-dir
+            - {{ .Values.csi.nvmeCache.hostPath | quote }}
+            - --cache-mb
+            - {{ .Values.csi.nvmeCache.sizeMb | quote }}
+            {{- if .Values.csi.nvmeCache.hydrate }}
+            - --hydrate
+            {{- end }}
+            {{- end }}
+          env:
+            - name: KUBE_NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+            {{- include "bs3.blockEnv" . | nindent 12 }}
+          # Privileged for /dev/nbd* and /dev/ublk-control ioctls, /dev/fuse
+          # mounts, and mounting staged volumes into kubelet's pod/plugin
+          # directories. Host mounts need Bidirectional propagation so mounts
+          # made here are visible to kubelet on the host.
+          #
+          # SAFETY: NodeStage requests takeover waiting (`--wait-takeover`) and
+          # NEVER `--force-fenced` (enforced in src/csi/node.blood).
+          securityContext:
+            privileged: true
+            runAsUser: 0
+            runAsGroup: 0
+          {{- if .Values.csi.metrics.enabled }}
+          ports:
+            - name: metrics
+              containerPort: {{ .Values.csi.metrics.port }}
+              protocol: TCP
+          {{- end }}
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 9808
+            initialDelaySeconds: 10
+            timeoutSeconds: 3
+            periodSeconds: 10
+          resources:
+            {{- toYaml .Values.csi.node.resources | nindent 12 }}
+          volumeMounts:
+            - name: plugin-dir
+              mountPath: /csi
+            - name: kubelet-pods
+              mountPath: /var/lib/kubelet/pods
+              mountPropagation: Bidirectional
+            - name: kubelet-csi-plugins
+              mountPath: /var/lib/kubelet/plugins/kubernetes.io/csi
+              mountPropagation: Bidirectional
+            - name: dev
+              mountPath: /dev
+            - name: run-bs3-csi
+              mountPath: /run/bs3-csi
+            {{- if .Values.csi.nvmeCache.enabled }}
+            # Shared node-local NVMe read cache across RO snapshots & FUSE mounts.
+            - name: nvme-cache
+              mountPath: {{ .Values.csi.nvmeCache.hostPath }}
+            {{- end }}
+        - name: node-driver-registrar
+          image: {{ .Values.csi.sidecars.nodeDriverRegistrar.image }}
+          imagePullPolicy: IfNotPresent
+          args:
+            - --csi-address=/csi/csi.sock
+            - --kubelet-registration-path=/var/lib/kubelet/plugins/{{ .Values.csi.driverName }}/csi.sock
+          env:
+            - name: KUBE_NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+          volumeMounts:
+            - name: plugin-dir
+              mountPath: /csi
+            - name: registration-dir
+              mountPath: /registration
+        - name: liveness-probe
+          image: {{ .Values.csi.sidecars.livenessProbe.image }}
+          imagePullPolicy: IfNotPresent
+          args:
+            - --csi-address=/csi/csi.sock
+            - --http-endpoint=:9808
+          ports:
+            - name: healthz
+              containerPort: 9808
+              protocol: TCP
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+          volumeMounts:
+            - name: plugin-dir
+              mountPath: /csi
+      volumes:
+        # Host path kubelet uses to find the driver socket registered by csi-node-driver-registrar.
+        - name: plugin-dir
+          hostPath:
+            path: /var/lib/kubelet/plugins/{{ .Values.csi.driverName }}
+            type: DirectoryOrCreate
+        - name: registration-dir
+          hostPath:
+            path: /var/lib/kubelet/plugins_registry
+            type: Directory
+        - name: kubelet-pods
+          hostPath:
+            path: /var/lib/kubelet/pods
+            type: Directory
+        - name: kubelet-csi-plugins
+          hostPath:
+            path: /var/lib/kubelet/plugins/kubernetes.io/csi
+            type: DirectoryOrCreate
+        - name: dev
+          hostPath:
+            path: /dev
+            type: Directory
+        - name: run-bs3-csi
+          hostPath:
+            path: /run/bs3-csi
+            type: DirectoryOrCreate
+        {{- if .Values.csi.nvmeCache.enabled }}
+        - name: nvme-cache
+          hostPath:
+            path: {{ .Values.csi.nvmeCache.hostPath }}
+            type: DirectoryOrCreate
+        {{- end }}
+{{- end }}
