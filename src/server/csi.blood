@@ -20,6 +20,7 @@ priv struct NodeBackendCfg {
     cache_dir: Option<str>
     cache_mb: Option<u64>
     cache_gb: Option<u64>
+    env_entries: Vec<str>
 }
 
 /// Calls libc `waitpid(2)` to reap a detached `bs3 block attach` child.
@@ -30,18 +31,18 @@ pub shareable extern service WaitPid {
 priv struct StagedInfo {
     ctrl_sock: str
     dev_path: str
+    staging_target_path: str
     fs_type: str
     is_block: bool
     readonly: bool
+    driver: str
     pid: u32
 }
 
-priv struct StagedMeta {
-    ctrl_sock: str
-    dev_path: str
-    fs_type: str
-    is_block: bool
-    readonly: bool
+priv struct NodeState {
+    staged: Map<str, StagedInfo>
+    staging: Map<str, bool>
+    claimed_nbd: Map<str, bool>
 }
 
 priv fn map_blk_err(e: bs3blk.BlkErr) -> csi.CsiErr {
@@ -164,11 +165,43 @@ priv fn csi_ensure_dir(path: str) -> Result<(), str> needs { std.sys.Fs } {
     }
 }
 
+priv fn csi_strip_trailing_slash(p: str) -> str {
+    if p == "/" { return "/" }
+    let end = p.len()
+    while end > 1 && p.byte(end - 1) == '/' {
+        end -= 1
+    }
+    if end == p.len() { p.clone() } else { p[..end].clone() }
+}
+
+priv fn csi_decode_mountinfo_field(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if b == '\\' && i + 3 < raw.len() {
+            let a = raw.byte(i + 1)
+            let c = raw.byte(i + 2)
+            let d = raw.byte(i + 3)
+            if a >= '0' && a <= '7' && c >= '0' && c <= '7' && d >= '0' && d <= '7' {
+                let val = ((a - '0').to_u64() * 64 + (c - '0').to_u64() * 8 + (d - '0').to_u64()).to_u8()
+                out.push_byte(val)
+                i += 4
+                continue()
+            }
+        }
+        out.push_byte(b)
+        i += 1
+    }
+    std.text.from_utf8_lossy(out.view_of()).clone()
+}
+
 priv fn csi_path_mounted(path: str) -> bool needs { std.sys.Fs } {
-    let text = try { std.sys.Fs.read_text("/proc/self/mountinfo")? } catch { std.sys.IoError { .. } => return false, std.Malformed { .. } => return false }
+    let text = try { std.sys.Fs.read_text("/proc/self/mountinfo")? } catch { std.sys.IoError { .. } => { return false }, std.Malformed { .. } => { return false } }
+    let want = csi_strip_trailing_slash(path)
     for line in text.lines() {
         let parts = line.split(" ")
-        if parts.len() > 4 && parts[4] == path {
+        if parts.len() > 4 && csi_decode_mountinfo_field(parts[4]) == want {
             return true
         }
     }
@@ -197,6 +230,27 @@ priv fn csi_umount_path(path: str) -> Result<(), str> needs { std.sys.Process, s
         }
         .Err(why) => Result.Err(why),
     }
+}
+
+priv fn csi_valid_mount_flag(flag: str) -> bool {
+    if flag.is_empty() { return false }
+    if flag.starts_with("-") { return false }
+    for i in 0..flag.len() {
+        let b = flag.byte(i)
+        if b <= 32 || b == 127 || b == ',' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn csi_validate_mount_flags(flags: Vec<str>) -> Result<(), str> {
+    for i in 0..flags.len() {
+        if !csi_valid_mount_flag(flags[i].clone()) {
+            return .Err("mount_flags contains an invalid flag")
+        }
+    }
+    .Ok(())
 }
 
 priv fn csi_join_flags(flags: Vec<str>, readonly: bool) -> str {
@@ -237,7 +291,7 @@ priv fn csi_mount_block(dev: str, staging: str, readonly: bool) -> Result<(), st
     Result.Ok(())
 }
 
-priv fn csi_mount_bind_tree(staging: str, target: str, is_block: bool, readonly: bool) -> Result<(), str> needs { std.sys.Process, std.sys.Fs } {
+priv fn csi_mount_bind_tree(staging: str, target: str, is_block: bool, flags: Vec<str>, readonly: bool) -> Result<(), str> needs { std.sys.Process, std.sys.Fs } {
     if csi_path_mounted(target) {
         return .Ok(())
     }
@@ -252,7 +306,16 @@ priv fn csi_mount_bind_tree(staging: str, target: str, is_block: bool, readonly:
     } else {
         csi_ensure_dir(target.clone())?
     }
-    let args: Vec<str> = ["--bind", "--", staging.clone(), target.clone()]
+    let args: Vec<str> = []
+    args.push("--bind")
+    let opts = csi_join_flags(flags, readonly)
+    if !opts.is_empty() {
+        args.push("-o")
+        args.push(opts)
+    }
+    args.push("--")
+    args.push(staging.clone())
+    args.push(target.clone())
     csi_run_mount(args)?
     if readonly {
         let ro_args: Vec<str> = ["-o", "remount,bind,ro", "--", target.clone()]
@@ -266,34 +329,97 @@ priv fn csi_safe_fs_type(fs_type: str, is_block: bool) -> bool {
     fs_type == "ext4" || fs_type == "xfs"
 }
 
-priv fn csi_find_ublk_dev() -> Option<str> needs { std.sys.Fs } {
-    let entries = try { std.sys.Fs.list("/dev")? } catch { std.sys.IoError { .. } => return .None }
-    for i in 0..entries.len() {
-        let name = entries[i].name.clone()
-        if name.starts_with("ublkb") {
-            return .Some("/dev/${name}")
+priv fn csi_valid_dev_path(dev: str) -> bool {
+    if dev.contains("..") || csi_has_control_byte(dev.clone()) { return false }
+    dev.starts_with("/dev/ublkb") || dev.starts_with("/dev/nbd")
+}
+
+priv fn csi_exit_desc(status: std.sys.Exit) -> str {
+    match status {
+        .Code { code } => "exit code ${code}",
+        .Signal { number } => "signal ${number}",
+        .Unknown => "unknown status",
+    }
+}
+
+priv fn csi_log_tail(path: str) -> str needs { std.sys.Fs } {
+    if path.is_empty() { return "" }
+    let text = try { std.sys.Fs.read_text(path.clone())? } catch { std.sys.IoError { .. } => { return "" }, std.Malformed { .. } => { return "" } }
+    let t = text.trim().clone()
+    if t.is_empty() { return "" }
+    if t.len() > 400 {
+        let cut = t.floor_char_boundary(t.len() - 400)
+        return ": ${t[cut..t.len()].clone()}"
+    }
+    ": $t"
+}
+
+priv fn csi_status_field(reply: str, key: str) -> Option<str> {
+    let parts = reply.split(" ")
+    for i in 0..parts.len() {
+        if parts[i].starts_with(key.clone()) {
+            return .Some(parts[i][key.len()..].clone())
         }
     }
     .None
 }
 
-priv fn csi_wait_for_attach(driver: str, ctrl_sock: str, mut child: std.sys.IoChild) -> Result<str, str> needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+priv fn csi_dev_basename(dev: str) -> str {
+    let i = dev.rfind("/") catch { std.NotFound { .. } => return dev.clone() }
+    dev[i + 1..dev.len()].clone()
+}
+
+priv fn csi_sysfs_size(dev: str) -> u64 needs { std.sys.Fs } {
+    let base = csi_dev_basename(dev)
+    let path = "/sys/block/${base}/size"
+    let text = try { std.sys.Fs.read_text(path)? } catch { std.sys.IoError { .. } => { return 0 }, std.Malformed { .. } => { return 0 } }
+    std.num.parse_u64(text.trim()) ?? 0
+}
+
+priv fn csi_wait_for_attach(
+    driver: str,
+    ctrl_sock: str,
+    nbd_dev: str,
+    log_path: str,
+    mut child: std.sys.IoChild,
+) -> Result<str, str> needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.os.Libc, UnixConnect } {
     let waited: u64 = 0
     while waited < 60_000 {
-        let exited: Option<std.sys.Exit> = try { child.try_wait()? } catch { std.sys.IoError { .. } => .None }
-        if exited is .Some(_) {
-            return .Err("attach exited before the device became ready")
+        let exited: Option<std.sys.Exit> = try { child.try_wait()? } catch { std.sys.IoError { .. } => .Some(.Unknown) }
+        if exited is .Some(e) {
+            let reason = csi_exit_desc(e)
+            let tail = csi_log_tail(log_path.clone())
+            return .Err("attach exited before the device became ready ($reason)$tail")
         }
         let ctrl_ready = try { std.sys.Fs.exists(ctrl_sock)? } catch { std.sys.IoError { .. } => false }
         if ctrl_ready {
-            if driver == "nbd" {
-                let dev_ready = try { std.sys.Fs.exists("/dev/nbd0")? } catch { std.sys.IoError { .. } => false }
-                if dev_ready { return .Ok("/dev/nbd0") }
-            } else {
-                match csi_find_ublk_dev() {
-                    .Some(dev) => return .Ok(dev),
-                    .None => {},
-                }
+            match ctrl_send_line(ctrl_sock, "STATUS") {
+                .Ok(reply) => {
+                    if reply.starts_with("OK") {
+                        if driver == "nbd" {
+                            let size = match csi_status_field(reply.clone(), "size=") {
+                                .Some(s) => std.num.parse_u64(s.trim()) ?? 0,
+                                .None => 0,
+                            }
+                            let dev_ok = try { std.sys.Fs.exists(nbd_dev)? } catch { std.sys.IoError { .. } => false }
+                            if size > 0 && dev_ok && csi_sysfs_size(nbd_dev) > 0 {
+                                return .Ok(nbd_dev.clone())
+                            }
+                        } else {
+                            match csi_status_field(reply.clone(), "dev=") {
+                                .Some(dev) => {
+                                    let clean = dev.trim().clone()
+                                    if csi_valid_dev_path(clean.clone()) {
+                                        let dev_ok = try { std.sys.Fs.exists(clean.clone())? } catch { std.sys.IoError { .. } => false }
+                                        if dev_ok { return .Ok(clean) }
+                                    }
+                                },
+                                .None => {},
+                            }
+                        }
+                    }
+                },
+                .Err(_) => {},
             }
         }
         std.sys.Clock.sleep(std.time.millis(50))
@@ -310,55 +436,141 @@ priv fn csi_ctrl_status_size(ctrl_sock: str) -> Result<u64, str> needs { UnixCon
     if !reply.starts_with("OK") {
         return .Err("STATUS failed: $reply")
     }
-    let parts = reply.split(" ")
-    for i in 0..parts.len() {
-        if parts[i].starts_with("size=") {
-            let raw = parts[i][5..].clone()
-            let n = std.num.parse_u64(raw) catch {
+    match csi_status_field(reply, "size=") {
+        .Some(raw) => {
+            let n = std.num.parse_u64(raw.trim()) catch {
                 std.Malformed { .. } => return .Err("invalid STATUS size"),
                 std.Overflow { .. } => return .Err("invalid STATUS size"),
             }
-            return .Ok(n)
-        }
+            .Ok(n)
+        },
+        .None => .Err("STATUS reply has no size"),
     }
-    .Err("STATUS reply has no size")
 }
 
-priv fn csi_abort_stage(ctrl_sock: str, move child: std.sys.IoChild) needs { std.sys.Process, std.sys.Fs, std.os.Libc, UnixConnect } {
+priv fn csi_abort_stage(ctrl_sock: str, move child: std.sys.IoChild) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.os.Libc, UnixConnect } {
     let _ = ctrl_send_line(ctrl_sock.clone(), "DETACH")
-    child.abort()
+    let waited: u64 = 0
+    let exited = false
+    while waited < 15_000 && !exited {
+        let st: Option<std.sys.Exit> = try { child.try_wait()? } catch { std.sys.IoError { .. } => .Some(.Unknown) }
+        if st is .Some(_) {
+            exited = true
+        } else {
+            std.sys.Clock.sleep(std.time.millis(50))
+            waited += 50
+        }
+    }
+    if exited {
+        let _ = try { child.close_exit()?; true } catch { std.sys.IoError { .. } => false }
+    } else {
+        child.abort()
+    }
+}
+
+priv fn csi_detach_and_wait(ctrl_sock: str, pid: u32) -> Result<(), str> needs { std.sys.Process, WaitPid, std.sys.Fs, std.sys.Clock, std.os.Libc, UnixConnect } {
+    if !ctrl_sock.is_empty() {
+        let exists = try { std.sys.Fs.exists(ctrl_sock)? } catch { std.sys.IoError { .. } => false }
+        if exists {
+            let _ = ctrl_send_line(ctrl_sock.clone(), "DETACH")
+        }
+    }
+    if ctrl_sock.is_empty() {
+        if pid != 0 { csi_reap_pid(pid) }
+        return .Ok(())
+    }
+    let waited: u64 = 0
+    let reaped = pid == 0
+    while waited < 15_000 {
+        let gone = try { !std.sys.Fs.exists(ctrl_sock)? } catch { std.sys.IoError { .. } => true }
+        if !reaped {
+            let status = std.bytes.Bytes.zeroed(8)
+            let dst = status.slice_mut(0, 8)
+            let res = try { WaitPid.waitpid(pid.to_i32(), mut dst, 1)? } catch { std.os.Errno { .. } => -1 }
+            if res < 0 || res == pid.to_i32() {
+                reaped = true
+            }
+        }
+        if gone && reaped {
+            return .Ok(())
+        }
+        std.sys.Clock.sleep(std.time.millis(50))
+        waited += 50
+    }
+    if !reaped { csi_reap_pid(pid) }
+    .Err("timed out waiting for detach")
 }
 
 priv fn csi_stage_after_spawn(
     cfg: NodeBackendCfg,
     spec: csi.StageSpec,
     ctrl_sock: str,
+    nbd_dev: str,
+    log_path: str,
     move child: std.sys.IoChild,
 ) -> Result<StagedInfo, csi.NodeErr> needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.os.Libc, UnixConnect } {
-    let dev = match csi_wait_for_attach(cfg.driver.clone(), ctrl_sock.clone(), mut child) {
+    let dev = match csi_wait_for_attach(cfg.driver.clone(), ctrl_sock.clone(), nbd_dev.clone(), log_path.clone(), mut child) {
         .Ok(d) => d,
         .Err(why) => {
             csi_abort_stage(ctrl_sock.clone(), move child)
             return .Err(csi.NodeErr { code: csi.GRPC_INTERNAL, msg: why })
         }
     }
+    if !csi_valid_dev_path(dev.clone()) {
+        csi_abort_stage(ctrl_sock.clone(), move child)
+        return .Err(csi.NodeErr { code: csi.GRPC_INTERNAL, msg: "attach returned an invalid device path" })
+    }
     let staging = spec.staging_target_path.clone()
-    if !spec.readonly && !spec.is_block {
-        let blkid_args: Vec<str> = ["--", dev.clone()]
-        let has_fs = match csi_proc_run("blkid", blkid_args) {
-            .Ok(out) => csi_output_ok(out),
-            .Err(_) => false,
-        }
-        if !has_fs {
-            let mkfs_args: Vec<str> = if spec.fs_type == "xfs" { ["-f", "--", dev.clone()] } else { ["-F", "--", dev.clone()] }
-            let mkfs = match csi_proc_run("mkfs.${spec.fs_type}", mkfs_args) {
-                .Ok(out) => csi_output_ok(out),
-                .Err(_) => false,
-            }
-            if !mkfs {
+    if !spec.is_block {
+        let blkid_args: Vec<str> = ["-p", "-o", "value", "-s", "TYPE", "--", dev.clone()]
+        let probe = match csi_proc_run("blkid", blkid_args) {
+            .Ok(out) => out,
+            .Err(why) => {
                 csi_abort_stage(ctrl_sock.clone(), move child)
-                return .Err(csi.NodeErr { code: csi.GRPC_INTERNAL, msg: "mkfs.${spec.fs_type} failed" })
-            }
+                return .Err(csi.NodeErr { code: csi.GRPC_INTERNAL, msg: why })
+            },
+        }
+        let detected: Result<str, csi.NodeErr> = match probe.status {
+            .Code { code } => {
+                if code == 0 {
+                    let t = probe.stdout.trim().clone()
+                    if t.is_empty() {
+                        Result.Err(csi.NodeErr { code: csi.GRPC_FAILED_PRECONDITION, msg: "blkid returned an empty filesystem type" })
+                    } else if t != spec.fs_type {
+                        Result.Err(csi.NodeErr { code: csi.GRPC_FAILED_PRECONDITION, msg: "existing filesystem type $t does not match requested ${spec.fs_type}" })
+                    } else {
+                        Result.Ok(t)
+                    }
+                } else if code == 2 {
+                    if spec.readonly {
+                        Result.Err(csi.NodeErr { code: csi.GRPC_FAILED_PRECONDITION, msg: "read-only staging requires an existing filesystem" })
+                    } else {
+                        Result.Ok("")
+                    }
+                } else {
+                    Result.Err(csi.NodeErr { code: csi.GRPC_INTERNAL, msg: "blkid failed: ${csi_output_text(probe)}" })
+                }
+            },
+            _ => Result.Err(csi.NodeErr { code: csi.GRPC_INTERNAL, msg: "blkid was terminated" }),
+        }
+        match detected {
+            .Ok(found) => {
+                if found.is_empty() {
+                    let mkfs_args: Vec<str> = if spec.fs_type == "xfs" { ["--", dev.clone()] } else { ["-F", "--", dev.clone()] }
+                    let mkfs = match csi_proc_run("mkfs.${spec.fs_type}", mkfs_args) {
+                        .Ok(out) => csi_output_ok(out),
+                        .Err(_) => false,
+                    }
+                    if !mkfs {
+                        csi_abort_stage(ctrl_sock.clone(), move child)
+                        return .Err(csi.NodeErr { code: csi.GRPC_INTERNAL, msg: "mkfs.${spec.fs_type} failed" })
+                    }
+                }
+            },
+            .Err(e) => {
+                csi_abort_stage(ctrl_sock.clone(), move child)
+                return .Err(e)
+            },
         }
     }
     match csi_ensure_dir(csi_parent_dir(staging.clone())) {
@@ -404,34 +616,257 @@ priv fn csi_stage_after_spawn(
             return .Err(csi.NodeErr { code: csi.GRPC_INTERNAL, msg: why })
         }
     }
-    let pid = child.pid()
-    match child.detach() {
-        .Ok(_) => {}
-        .Err(std.sys.IoDetachError { child: c, error: _ }) => { c.abort() },
+    let pid = match child.detach() {
+        .Ok(p) => p,
+        .Err(std.sys.IoDetachError { child: c, error: _ }) => {
+            let _ = csi_umount_path(staging.clone())
+            csi_abort_stage(ctrl_sock.clone(), move c)
+            return .Err(csi.NodeErr { code: csi.GRPC_INTERNAL, msg: "cannot detach attach child" })
+        },
     }
     Result.Ok(StagedInfo {
         ctrl_sock: ctrl_sock.clone(),
         dev_path: dev.clone(),
+        staging_target_path: staging.clone(),
         fs_type: spec.fs_type.clone(),
         is_block: spec.is_block,
         readonly: spec.readonly,
+        driver: cfg.driver.clone(),
         pid,
     })
 }
 
-priv fn csi_staged_meta(metadata: std.sync.Shared<std.sync.Mutex<Map<str, StagedInfo>>>, volume_id: str) -> Option<StagedMeta> {
-    std.sync.Shared.with_mutex(metadata) { m =>
-        match m.get_view(volume_id) {
-            .Some(info) => .Some(StagedMeta {
-                ctrl_sock: info.ctrl_sock.clone(),
-                dev_path: info.dev_path.clone(),
-                fs_type: info.fs_type.clone(),
-                is_block: info.is_block,
-                readonly: info.readonly,
-            }),
-            .None => .None,
+priv fn csi_clone_staged(i: StagedInfo) -> StagedInfo {
+    StagedInfo {
+        ctrl_sock: i.ctrl_sock.clone(),
+        dev_path: i.dev_path.clone(),
+        staging_target_path: i.staging_target_path.clone(),
+        fs_type: i.fs_type.clone(),
+        is_block: i.is_block,
+        readonly: i.readonly,
+        driver: i.driver.clone(),
+        pid: i.pid,
+    }
+}
+
+priv fn csi_stage_file(ctrl_dir: str, volume_id: str) -> str {
+    std.path.join(ctrl_dir, "${volume_id}.stage")
+}
+
+priv fn csi_ctrl_file(ctrl_dir: str, volume_id: str) -> str {
+    std.path.join(ctrl_dir, "${volume_id}.ctrl")
+}
+
+priv fn csi_remove_quiet(path: str) needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn csi_write_stage_meta(ctrl_dir: str, volume_id: str, info: StagedInfo) -> Result<(), str> needs { std.sys.Fs } {
+    let path = csi_stage_file(ctrl_dir.clone(), volume_id.clone())
+    let tmp = "${path}.tmp"
+    let text = "dev_path=${info.dev_path}\nctrl_path=${info.ctrl_sock}\nstaging_target_path=${info.staging_target_path}\nreadonly=${if info.readonly { "1" } else { "0" }}\nfs_type=${info.fs_type}\nis_block=${if info.is_block { "1" } else { "0" }}\ndriver=${info.driver}\n"
+    let wrote = try { std.sys.Fs.write(tmp.clone(), std.bytes.of_str(text.clone()))?; true } catch { std.sys.IoError { .. } => false }
+    if !wrote {
+        csi_remove_quiet(tmp.clone())
+        return .Err("cannot write stage metadata")
+    }
+    let renamed = try { std.sys.Fs.rename(tmp.clone(), path.clone())?; true } catch { std.sys.IoError { .. } => false }
+    if !renamed {
+        csi_remove_quiet(tmp.clone())
+        return .Err("cannot install stage metadata")
+    }
+    .Ok(())
+}
+
+priv fn csi_parse_bool(v: str) -> bool { v.trim() == "1" }
+
+priv fn csi_read_stage_meta(cfg: NodeBackendCfg, volume_id: str) -> Option<StagedInfo> needs { std.sys.Fs } {
+    let path = csi_stage_file(cfg.ctrl_dir.clone(), volume_id.clone())
+    let text = try { std.sys.Fs.read_text(path)? } catch { std.sys.IoError { .. } => { return .None }, std.Malformed { .. } => { return .None } }
+    let dev_path = ""
+    let ctrl_path = ""
+    let staging = ""
+    let readonly = false
+    let fs_type = ""
+    let is_block = false
+    let driver = ""
+    for line in text.lines() {
+        let eq = line.find("=") catch { std.NotFound { .. } => continue }
+        let key = line[..eq].trim().clone()
+        let val = line[eq + 1..].trim().clone()
+        if key == "dev_path" { dev_path = val }
+        else if key == "ctrl_path" { ctrl_path = val }
+        else if key == "staging_target_path" { staging = val }
+        else if key == "readonly" { readonly = csi_parse_bool(val) }
+        else if key == "fs_type" { fs_type = val }
+        else if key == "is_block" { is_block = csi_parse_bool(val) }
+        else if key == "driver" { driver = val }
+    }
+    if dev_path.is_empty() || staging.is_empty() { return .None }
+    let drv = if driver.is_empty() { cfg.driver.clone() } else { driver.clone() }
+    .Some(StagedInfo {
+        ctrl_sock: ctrl_path.clone(),
+        dev_path: dev_path.clone(),
+        staging_target_path: staging.clone(),
+        fs_type: fs_type.clone(),
+        is_block,
+        readonly,
+        driver: drv.clone(),
+        pid: 0,
+    })
+}
+
+priv fn csi_load_staged(state: std.sync.Shared<std.sync.Mutex<NodeState>>, cfg: NodeBackendCfg, volume_id: str) -> Option<StagedInfo> needs { std.sys.Fs } {
+    let existing = std.sync.Shared.with_mutex(state) { m =>
+        match m.staged.get_view(volume_id.clone()) {
+            .Some(i) => Option.Some(csi_clone_staged(i)),
+            .None => Option.None,
         }
     }
+    if existing is .Some(i) { return .Some(i) }
+    let loaded = csi_read_stage_meta(cfg, volume_id.clone())
+    match loaded {
+        .Some(info) => {
+            let to_insert = csi_clone_staged(info)
+            std.sync.Shared.with_mutex(state) { mut m =>
+                if m.staged.get_view(volume_id.clone()).is_none() {
+                    m.staged.insert(volume_id.clone(), to_insert)
+                }
+            }
+            .Some(info)
+        },
+        .None => .None,
+    }
+}
+
+priv fn csi_state_begin_stage(state: std.sync.Shared<std.sync.Mutex<NodeState>>, volume_id: str) -> Result<Option<StagedInfo>, csi.NodeErr> {
+    std.sync.Shared.with_mutex(state) { mut m =>
+        if m.staging.contains(volume_id.clone()) {
+            Result.Err(csi.NodeErr { code: csi.GRPC_ABORTED, msg: "volume stage is already in progress" })
+        } else {
+            match m.staged.get_view(volume_id.clone()) {
+                .Some(i) => Result.Ok(Option.Some(csi_clone_staged(i))),
+                .None => {
+                    m.staging.insert(volume_id.clone(), true)
+                    Result.Ok(Option.None)
+                },
+            }
+        }
+    }
+}
+
+priv fn csi_state_end_stage(state: std.sync.Shared<std.sync.Mutex<NodeState>>, volume_id: str) {
+    std.sync.Shared.with_mutex(state) { mut m =>
+        let _ = m.staging.remove(volume_id.clone())
+    }
+}
+
+priv fn csi_state_insert_staged(state: std.sync.Shared<std.sync.Mutex<NodeState>>, volume_id: str, info: StagedInfo) {
+    std.sync.Shared.with_mutex(state) { mut m =>
+        m.staged.insert(volume_id.clone(), csi_clone_staged(info))
+    }
+}
+
+priv fn csi_state_remove_staged(state: std.sync.Shared<std.sync.Mutex<NodeState>>, volume_id: str) -> Option<StagedInfo> {
+    std.sync.Shared.with_mutex(state) { mut m =>
+        m.staged.shift_remove(volume_id.clone())
+    }
+}
+
+priv fn csi_claim_nbd_dev(state: std.sync.Shared<std.sync.Mutex<NodeState>>) -> Result<str, str> needs { std.sys.Fs } {
+    std.sync.Shared.with_mutex(state) { mut m =>
+        let chosen = ""
+        let x: u64 = 0
+        while x < 64 && chosen.is_empty() {
+            let dev = "/dev/nbd${x}"
+            if !m.claimed_nbd.contains(dev.clone()) {
+                let dev_exists = try { std.sys.Fs.exists(dev.clone())? } catch { std.sys.IoError { .. } => false }
+                if dev_exists {
+                    let base = "nbd${x}"
+                    let pid_path = "/sys/block/${base}/pid"
+                    let pid_exists = try { std.sys.Fs.exists(pid_path)? } catch { std.sys.IoError { .. } => false }
+                    let size_path = "/sys/block/${base}/size"
+                    let size_res: Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read(size_path)
+                    let size_text = match size_res {
+                        .Ok(bytes) => std.text.from_utf8_lossy(bytes.view_of()).clone(),
+                        .Err(_) => "",
+                    }
+                    if !pid_exists && size_text.trim() == "0" {
+                        chosen = dev.clone()
+                        m.claimed_nbd.insert(dev.clone(), true)
+                    }
+                }
+            }
+            x += 1
+        }
+        if chosen.is_empty() {
+            Result.Err("no free /dev/nbd device is available")
+        } else {
+            Result.Ok(chosen)
+        }
+    }
+}
+
+priv fn csi_release_nbd_dev(state: std.sync.Shared<std.sync.Mutex<NodeState>>, dev: str) {
+    if dev.is_empty() { return }
+    std.sync.Shared.with_mutex(state) { mut m =>
+        let _ = m.claimed_nbd.remove(dev.clone())
+    }
+}
+
+priv fn csi_verify_staged(existing: StagedInfo, spec: csi.StageSpec) -> () needs { std.sys.Fs } fails { csi.NodeErr } {
+    if existing.staging_target_path != spec.staging_target_path || existing.readonly != spec.readonly || existing.fs_type != spec.fs_type || existing.is_block != spec.is_block {
+        fail csi.NodeErr { code: csi.GRPC_ALREADY_EXISTS, msg: "volume is already staged with different parameters" }
+    }
+    let mounted = csi_path_mounted(spec.staging_target_path.clone())
+    let dev_ok = csi_valid_dev_path(existing.dev_path.clone()) && (try { std.sys.Fs.exists(existing.dev_path.clone())? } catch { std.sys.IoError { .. } => false })
+    let ctrl_ok = existing.ctrl_sock.is_empty() || (try { std.sys.Fs.exists(existing.ctrl_sock.clone())? } catch { std.sys.IoError { .. } => false })
+    if !mounted || !dev_ok || !ctrl_ok {
+        fail csi.NodeErr { code: csi.GRPC_FAILED_PRECONDITION, msg: "staged volume is no longer healthy" }
+    }
+}
+
+priv fn csi_spawn_stage(
+    cfg: NodeBackendCfg,
+    spec: csi.StageSpec,
+    ctrl_sock: str,
+    log_path: str,
+    nbd_dev: str,
+) -> Result<StagedInfo, csi.NodeErr> needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.os.Libc, UnixConnect } {
+    let program = std.sys.Process.self_path() catch {
+        std.sys.IoError { .. } => { return .Err(csi.NodeErr { code: csi.GRPC_INTERNAL, msg: "cannot locate the bs3 binary" }) },
+    }
+    let cmd = std.sys.command(program.clone())
+    std.sys.arg(mut cmd, "block")
+    std.sys.arg(mut cmd, "attach")
+    std.sys.arg(mut cmd, "${cfg.bucket}/${spec.volume_id}")
+    std.sys.arg(mut cmd, "--driver=${cfg.driver}")
+    std.sys.arg(mut cmd, "--ctrl=${ctrl_sock}")
+    if cfg.driver == "nbd" {
+        std.sys.arg(mut cmd, "--dev=${nbd_dev}")
+    }
+    if spec.readonly {
+        std.sys.arg(mut cmd, "--readonly")
+    } else {
+        std.sys.arg(mut cmd, "--wait-takeover")
+    }
+    if cfg.plain_http { std.sys.arg(mut cmd, "--plain-http") }
+    match cfg.server.clone() { .Some(v) => std.sys.arg(mut cmd, "--server=${v}"), .None => {} }
+    match cfg.r#region.clone() { .Some(v) => std.sys.arg(mut cmd, "--region=${v}"), .None => {} }
+    match cfg.prefix.clone() { .Some(v) => std.sys.arg(mut cmd, "--prefix=${v}"), .None => {} }
+    match cfg.timeout_ms { .Some(v) => std.sys.arg(mut cmd, "--timeout-ms=${v}"), .None => {} }
+    match cfg.lease_ttl_ms { .Some(v) => std.sys.arg(mut cmd, "--lease-ttl-ms=${v}"), .None => {} }
+    match cfg.dirty_mb { .Some(v) => std.sys.arg(mut cmd, "--dirty-mb=${v}"), .None => {} }
+    match cfg.ram_mb { .Some(v) => std.sys.arg(mut cmd, "--ram-mb=${v}"), .None => {} }
+    match cfg.cache_dir.clone() { .Some(v) => std.sys.arg(mut cmd, "--cache-dir=${v}"), .None => {} }
+    match cfg.cache_mb { .Some(v) => std.sys.arg(mut cmd, "--cache-mb=${v}"), .None => {} }
+    match cfg.cache_gb { .Some(v) => std.sys.arg(mut cmd, "--cache-gb=${v}"), .None => {} }
+    cmd.env = .Some(cfg.env_entries.clone())
+    let spawn_opts = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .File { path: log_path.clone(), append: true }, own_group: false, reset_sigpipe: false }
+    let child = std.sys.spawn_io(cmd, spawn_opts) catch {
+        std.sys.IoError { .. } => { return .Err(csi.NodeErr { code: csi.GRPC_INTERNAL, msg: "cannot start bs3 block attach" }) },
+    }
+    csi_stage_after_spawn(cfg, spec, ctrl_sock, nbd_dev, log_path, move child)
 }
 
 priv fn csi_ctrl_create(store: std.sync.Shared<bs3blk.Store>, name: str, capacity: u64, chunk_bytes: u32, now: u64, timeout_ms: u64) -> Result<bs3blk.HeadDoc, bs3blk.BlkErr> needs { base.Outbound, bs3blk.BootClock, std.sys.Clock, std.sys.Random } {
@@ -470,19 +905,60 @@ priv fn csi_release_store(move store: std.sync.Shared<bs3blk.Store>) {
     std.sync.Shared.release_with(move store, { move s => bs3blk.Store.close(move s) })
 }
 
+priv fn csi_clone_source(src: Option<csi.VolumeContentSource>) -> Option<csi.VolumeContentSource> {
+    match src {
+        .None => .None,
+        .Some(v) => match v {
+            .Snapshot { snapshot_id } => .Some(.Snapshot { snapshot_id: snapshot_id.clone() }),
+            .Volume { volume_id } => .Some(.Volume { volume_id: volume_id.clone() }),
+        },
+    }
+}
+
 priv layer Bs3ControllerBackend(move store: std.sync.Shared<bs3blk.Store>, bucket: str, timeout_ms: u64): csi.ControllerBackend needs { base.Outbound, bs3blk.BootClock, std.sys.Clock, std.sys.Random } {
     defer csi_release_store(move store)
     fn create_volume(name: str, capacity_bytes: i64, parameters: Vec<(str, str)>, source: Option<csi.VolumeContentSource>) -> csi.Volume fails { csi.CsiErr } {
+        if !csi_valid_volume_id(name.clone()) {
+            fail csi.CsiErr { code: csi.GRPC_INVALID_ARGUMENT, msg: "invalid volume name" }
+        }
         if capacity_bytes <= 0 {
             fail csi.CsiErr { code: csi.GRPC_INVALID_ARGUMENT, msg: "capacity_bytes must be positive" }
         }
         let capacity = capacity_bytes.to_u64()
-        let chunk_bytes = match csi_chunk_bytes(parameters) {
+        let chunk_bytes = match csi_chunk_bytes(parameters.clone()) {
             .Ok(v) => v,
             .Err(e) => fail e,
         }
+        let chunk_requested = csi_find_param(parameters.clone(), "chunkKb").is_some()
+        let requested_source = csi_clone_source(source)
         let now = try { now_wall_ms()? } catch { bs3blk.BlkErr { msg, .. } => fail csi.CsiErr { code: csi.GRPC_INTERNAL, msg } }
-        let created: Result<bs3blk.HeadDoc, bs3blk.BlkErr> = match source {
+        let info_res: Result<bs3blk.HeadDoc, bs3blk.BlkErr> = csi_ctrl_info(store, name.clone(), timeout_ms)
+        match info_res {
+            .Ok(hd) => {
+                if hd.size_bytes != capacity {
+                    fail csi.CsiErr { code: csi.GRPC_ALREADY_EXISTS, msg: "volume already exists with a different capacity" }
+                }
+                if chunk_requested && hd.chunk_bytes != chunk_bytes {
+                    fail csi.CsiErr { code: csi.GRPC_ALREADY_EXISTS, msg: "volume already exists with a different chunk size" }
+                }
+                let ctx: Vec<(str, str)> = []
+                ctx.push(("bucket", bucket.clone()))
+                ctx.push(("chunk_bytes", "${hd.chunk_bytes}"))
+                return csi.Volume {
+                    capacity_bytes: hd.size_bytes.to_i64(),
+                    volume_id: name.clone(),
+                    volume_context: ctx,
+                    content_source: requested_source,
+                }
+            },
+            .Err(e) => {
+                if e.errno != bs3blk.ENOENT {
+                    fail map_blk_err(e)
+                }
+            },
+        }
+        let src_for_clone = csi_clone_source(requested_source)
+        let created: Result<bs3blk.HeadDoc, bs3blk.BlkErr> = match src_for_clone {
             .None => csi_ctrl_create(store, name.clone(), capacity, chunk_bytes, now, timeout_ms),
             .Some(src) => match src {
                 .Snapshot { snapshot_id } => {
@@ -509,7 +985,13 @@ priv layer Bs3ControllerBackend(move store: std.sync.Shared<bs3blk.Store>, bucke
         match created {
             .Ok(hd) => {
                 let hd_final: Result<bs3blk.HeadDoc, bs3blk.BlkErr> = if hd.size_bytes < capacity {
-                    csi_ctrl_resize(store, name.clone(), capacity, now, timeout_ms)
+                    match csi_ctrl_resize(store, name.clone(), capacity, now, timeout_ms) {
+                        .Ok(v) => Result.Ok(v),
+                        .Err(e) => {
+                            let _ = csi_ctrl_remove(store, name.clone(), now, timeout_ms)
+                            Result.Err(e)
+                        },
+                    }
                 } else {
                     Result.Ok(hd)
                 }
@@ -524,34 +1006,10 @@ priv layer Bs3ControllerBackend(move store: std.sync.Shared<bs3blk.Store>, bucke
                     capacity_bytes: shown.size_bytes.to_i64(),
                     volume_id: name.clone(),
                     volume_context: ctx,
-                    content_source: .None,
+                    content_source: requested_source,
                 }
-            }
-            .Err(e) => {
-                if e.errno == bs3blk.EEXIST {
-                    let info: Result<bs3blk.HeadDoc, bs3blk.BlkErr> = csi_ctrl_info(store, name.clone(), timeout_ms)
-                    match info {
-                        .Ok(hd) => {
-                            if hd.size_bytes >= capacity {
-                                let ctx: Vec<(str, str)> = []
-                                ctx.push(("bucket", bucket.clone()))
-                                ctx.push(("chunk_bytes", "${hd.chunk_bytes}"))
-                                csi.Volume {
-                                    capacity_bytes: hd.size_bytes.to_i64(),
-                                    volume_id: name.clone(),
-                                    volume_context: ctx,
-                                    content_source: .None,
-                                }
-                            } else {
-                                fail csi.CsiErr { code: csi.GRPC_ALREADY_EXISTS, msg: "volume already exists with a different capacity" }
-                            }
-                        }
-                        .Err(be) => fail map_blk_err(be),
-                    }
-                } else {
-                    fail map_blk_err(e)
-                }
-            }
+            },
+            .Err(e) => fail map_blk_err(e),
         }
     }
 
@@ -591,6 +1049,32 @@ priv layer Bs3ControllerBackend(move store: std.sync.Shared<bs3blk.Store>, bucke
     }
 
     fn create_snapshot(source_volume_id: str, name: str, _parameters: Vec<(str, str)>) -> csi.Snapshot fails { csi.CsiErr } {
+        let vols_res: Result<Vec<bs3blk.VolumeSummary>, bs3blk.BlkErr> = std.sync.Shared.with(store) { s =>
+            try { Result.Ok(bs3blk.list_volumes(s, timeout_ms)?) } catch { e => Result.Err(e) }
+        }
+        let vols = match vols_res {
+            .Ok(v) => v,
+            .Err(e) => fail map_blk_err(e),
+        }
+        for vi in 0..vols.len() {
+            let other = vols[vi].name.clone()
+            if other == source_volume_id { continue }
+            let list_res: Result<Vec<bs3blk.SnapDoc>, bs3blk.BlkErr> = std.sync.Shared.with(store) { s =>
+                try { Result.Ok(bs3blk.snapshot_list(s, other.clone(), timeout_ms)?) } catch { e => Result.Err(e) }
+            }
+            match list_res {
+                .Ok(docs) => {
+                    for si in 0..docs.len() {
+                        if docs[si].snap_name == name {
+                            fail csi.CsiErr { code: csi.GRPC_ALREADY_EXISTS, msg: "snapshot already exists for another volume" }
+                        }
+                    }
+                },
+                .Err(e) => {
+                    if e.errno != bs3blk.ENOENT { fail map_blk_err(e) }
+                },
+            }
+        }
         let now = try { now_wall_ms()? } catch { bs3blk.BlkErr { msg, .. } => fail csi.CsiErr { code: csi.GRPC_INTERNAL, msg } }
         let made: Result<bs3blk.SnapDoc, bs3blk.BlkErr> = csi_ctrl_snap_create(store, source_volume_id.clone(), name.clone(), now, timeout_ms)
         match made {
@@ -634,21 +1118,32 @@ priv layer Bs3ControllerBackend(move store: std.sync.Shared<bs3blk.Store>, bucke
     fn delete_snapshot(snapshot_id: str) fails { csi.CsiErr } {
         let parsed = match csi_parse_snapshot_id(snapshot_id) {
             .Ok(p) => p,
-            .Err(why) => fail csi.CsiErr { code: csi.GRPC_INVALID_ARGUMENT, msg: why },
+            .Err(_) => return (),
         }
         let res: Result<(), bs3blk.BlkErr> = try { csi_ctrl_snap_rm(store, parsed.0, parsed.1, now_wall_ms()?, timeout_ms) } catch { e => Result.Err(e) }
         match res {
             .Ok(()) => {}
-            .Err(e) => fail map_blk_err(e),
+            .Err(e) => if e.errno == bs3blk.ENOENT { return () } else { fail map_blk_err(e) },
         }
     }
 
-    fn expand_volume(volume_id: str, required_bytes: i64, _limit_bytes: i64, is_block: bool) -> (i64, bool) fails { csi.CsiErr } {
+    fn expand_volume(volume_id: str, required_bytes: i64, limit_bytes: i64, is_block: bool) -> (i64, bool) fails { csi.CsiErr } {
         if required_bytes <= 0 {
             fail csi.CsiErr { code: csi.GRPC_INVALID_ARGUMENT, msg: "required_bytes must be positive" }
         }
+        if limit_bytes < 0 {
+            fail csi.CsiErr { code: csi.GRPC_INVALID_ARGUMENT, msg: "limit_bytes must not be negative" }
+        }
         let info = match csi_ctrl_info(store, volume_id.clone(), timeout_ms) { .Ok(v) => v, .Err(e) => fail map_blk_err(e) }
         let req = required_bytes.to_u64()
+        let size_ok: Result<u64, bs3blk.BlkErr> = try { Result.Ok(bs3blk.validate_volume_size(req, info.chunk_bytes)?) } catch { e => Result.Err(e) }
+        match size_ok { .Ok(_) => {}, .Err(e) => fail map_blk_err(e) }
+        if limit_bytes > 0 && req > limit_bytes.to_u64() {
+            fail csi.CsiErr { code: csi.GRPC_OUT_OF_RANGE, msg: "requested capacity exceeds limit_bytes" }
+        }
+        if limit_bytes > 0 && info.size_bytes > limit_bytes.to_u64() {
+            fail csi.CsiErr { code: csi.GRPC_OUT_OF_RANGE, msg: "volume capacity already exceeds limit_bytes" }
+        }
         if info.size_bytes >= req {
             return (info.size_bytes.to_i64(), false)
         }
@@ -678,12 +1173,12 @@ priv fn csi_reap_pid(pid: u32) needs { WaitPid, std.sys.Clock, std.sys.Process }
     let _ = try { WaitPid.waitpid(pid.to_i32(), mut dst2, 0)? } catch { std.os.Errno { .. } => -1 }
 }
 
-priv fn csi_release_staged(move staged: std.sync.Shared<std.sync.Mutex<Map<str, StagedInfo>>>) {
-    std.sync.Shared.release_mutex(move staged)
+priv fn csi_release_state(move state: std.sync.Shared<std.sync.Mutex<NodeState>>) {
+    std.sync.Shared.release_mutex(move state)
 }
 
-priv layer Bs3NodeBackend(move cfg: NodeBackendCfg, move staged: std.sync.Shared<std.sync.Mutex<Map<str, StagedInfo>>>): csi.NodeBackend needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.os.Libc, UnixConnect, WaitPid } {
-    defer csi_release_staged(move staged)
+priv layer Bs3NodeBackend(move cfg: NodeBackendCfg, move state: std.sync.Shared<std.sync.Mutex<NodeState>>): csi.NodeBackend needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.os.Libc, UnixConnect, WaitPid } {
+    defer csi_release_state(move state)
     fn stage_volume(spec: csi.StageSpec) fails { csi.NodeErr } {
         if spec.force_fenced {
             fail csi.NodeErr { code: csi.GRPC_INVALID_ARGUMENT, msg: "force_fenced is not permitted for CSI NodeStageVolume" }
@@ -703,57 +1198,61 @@ priv layer Bs3NodeBackend(move cfg: NodeBackendCfg, move staged: std.sync.Shared
         if !csi_safe_fs_type(spec.fs_type.clone(), spec.is_block) {
             fail csi.NodeErr { code: csi.GRPC_INVALID_ARGUMENT, msg: "fs_type must be ext4 or xfs" }
         }
-        for i in 0..spec.mount_flags.len() {
-            if csi_has_control_byte(spec.mount_flags[i].clone()) {
-                fail csi.NodeErr { code: csi.GRPC_INVALID_ARGUMENT, msg: "mount_flags must not contain control characters" }
-            }
+        match csi_validate_mount_flags(spec.mount_flags.clone()) {
+            .Ok(()) => {},
+            .Err(why) => fail csi.NodeErr { code: csi.GRPC_INVALID_ARGUMENT, msg: why },
         }
-        let already = std.sync.Shared.with_mutex(staged) { m => m.index_of_opt(spec.volume_id.clone()).is_some() }
-        if already {
-            return ()
+        let begin = match csi_state_begin_stage(state, spec.volume_id.clone()) {
+            .Ok(v) => v,
+            .Err(e) => fail e,
+        }
+        let proceed = match begin {
+            .Some(existing) => {
+                csi_verify_staged(existing, spec)?;
+                false
+            },
+            .None => true,
+        }
+        if !proceed { return () }
+        defer csi_state_end_stage(state, spec.volume_id.clone())
+        match csi_load_staged(state, cfg, spec.volume_id.clone()) {
+            .Some(existing) => {
+                csi_verify_staged(existing, spec)?;
+                return ()
+            },
+            .None => {},
         }
         match csi_ensure_dir(cfg.ctrl_dir.clone()) {
             .Ok(()) => {}
             .Err(why) => fail csi.NodeErr { code: csi.GRPC_INTERNAL, msg: why },
         }
-        let ctrl_sock = std.path.join(cfg.ctrl_dir.clone(), "${spec.volume_id}.ctrl")
-        let program = try { std.sys.Process.self_path()? } catch { std.sys.IoError { .. } => fail csi.NodeErr { code: csi.GRPC_INTERNAL, msg: "cannot locate the bs3 binary" } }
-        let cmd = std.sys.command(program.clone())
-        std.sys.arg(mut cmd, "block")
-        std.sys.arg(mut cmd, "attach")
-        std.sys.arg(mut cmd, "${cfg.bucket}/${spec.volume_id}")
-        std.sys.arg(mut cmd, "--driver")
-        std.sys.arg(mut cmd, cfg.driver.clone())
-        std.sys.arg(mut cmd, "--ctrl")
-        std.sys.arg(mut cmd, ctrl_sock.clone())
-        if spec.readonly {
-            std.sys.arg(mut cmd, "--readonly")
+        let ctrl_sock = csi_ctrl_file(cfg.ctrl_dir.clone(), spec.volume_id.clone())
+        let log_path = std.path.join(cfg.ctrl_dir.clone(), "${spec.volume_id}.log")
+        let dev = if cfg.driver == "nbd" {
+            match csi_claim_nbd_dev(state) {
+                .Ok(d) => d,
+                .Err(why) => fail csi.NodeErr { code: csi.GRPC_INTERNAL, msg: why },
+            }
         } else {
-            std.sys.arg(mut cmd, "--wait-takeover")
+            ""
         }
-        if cfg.plain_http { std.sys.arg(mut cmd, "--plain-http") }
-        match cfg.server.clone() { .Some(v) => { std.sys.arg(mut cmd, "--server"); std.sys.arg(mut cmd, v) }, .None => {} }
-        match cfg.access.clone() { .Some(v) => { std.sys.arg(mut cmd, "--access"); std.sys.arg(mut cmd, v) }, .None => {} }
-        match cfg.secret.clone() { .Some(v) => { std.sys.arg(mut cmd, "--secret"); std.sys.arg(mut cmd, v) }, .None => {} }
-        match cfg.r#region.clone() { .Some(v) => { std.sys.arg(mut cmd, "--region"); std.sys.arg(mut cmd, v) }, .None => {} }
-        match cfg.prefix.clone() { .Some(v) => { std.sys.arg(mut cmd, "--prefix"); std.sys.arg(mut cmd, v) }, .None => {} }
-        match cfg.timeout_ms { .Some(v) => { std.sys.arg(mut cmd, "--timeout-ms"); std.sys.arg(mut cmd, "${v}") }, .None => {} }
-        match cfg.lease_ttl_ms { .Some(v) => { std.sys.arg(mut cmd, "--lease-ttl-ms"); std.sys.arg(mut cmd, "${v}") }, .None => {} }
-        match cfg.dirty_mb { .Some(v) => { std.sys.arg(mut cmd, "--dirty-mb"); std.sys.arg(mut cmd, "${v}") }, .None => {} }
-        match cfg.ram_mb { .Some(v) => { std.sys.arg(mut cmd, "--ram-mb"); std.sys.arg(mut cmd, "${v}") }, .None => {} }
-        match cfg.cache_dir.clone() { .Some(v) => { std.sys.arg(mut cmd, "--cache-dir"); std.sys.arg(mut cmd, v) }, .None => {} }
-        match cfg.cache_mb { .Some(v) => { std.sys.arg(mut cmd, "--cache-mb"); std.sys.arg(mut cmd, "${v}") }, .None => {} }
-        match cfg.cache_gb { .Some(v) => { std.sys.arg(mut cmd, "--cache-gb"); std.sys.arg(mut cmd, "${v}") }, .None => {} }
-        let spawn_opts = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: false, reset_sigpipe: false }
-        let child = try { std.sys.spawn_io(cmd, spawn_opts)? } catch {
-            std.sys.IoError { .. } => fail csi.NodeErr { code: csi.GRPC_INTERNAL, msg: "cannot start bs3 block attach" },
-        }
-        let info = match csi_stage_after_spawn(cfg, spec, ctrl_sock.clone(), move child) {
+        let info = match csi_spawn_stage(cfg, spec, ctrl_sock.clone(), log_path.clone(), dev.clone()) {
             .Ok(v) => v,
-            .Err(e) => fail e,
+            .Err(e) => {
+                if !dev.is_empty() { csi_release_nbd_dev(state, dev.clone()) }
+                fail e
+            },
         }
-        let vk = spec.volume_id.clone()
-        std.sync.Shared.with_mutex(staged) { mut m => m.insert(move vk, move info) }
+        match csi_write_stage_meta(cfg.ctrl_dir.clone(), spec.volume_id.clone(), info) {
+            .Ok(()) => {}
+            .Err(why) => {
+                let _ = csi_umount_path(info.staging_target_path.clone())
+                let _ = csi_detach_and_wait(info.ctrl_sock.clone(), info.pid)
+                if !dev.is_empty() { csi_release_nbd_dev(state, dev.clone()) }
+                fail csi.NodeErr { code: csi.GRPC_INTERNAL, msg: why }
+            },
+        }
+        csi_state_insert_staged(state, spec.volume_id.clone(), info)
     }
 
     fn unstage_volume(volume_id: str, staging_target_path: str) fails { csi.NodeErr } {
@@ -763,19 +1262,40 @@ priv layer Bs3NodeBackend(move cfg: NodeBackendCfg, move staged: std.sync.Shared
         if !csi_valid_abs_path(staging_target_path.clone()) {
             fail csi.NodeErr { code: csi.GRPC_INVALID_ARGUMENT, msg: "staging_target_path must be an absolute clean path" }
         }
-        let removed: Option<StagedInfo> = std.sync.Shared.with_mutex(staged) { mut m => m.remove(volume_id.clone()) }
-        match csi_umount_path(staging_target_path.clone()) {
-            .Ok(()) => {}
-            .Err(why) => fail csi.NodeErr { code: csi.GRPC_INTERNAL, msg: why },
-        }
-        match move removed {
+        let found = csi_load_staged(state, cfg, volume_id.clone())
+        match found {
             .Some(info) => {
-                if !info.ctrl_sock.is_empty() {
-                    let _ = ctrl_send_line(info.ctrl_sock.clone(), "DETACH")
+                match csi_umount_path(staging_target_path.clone()) {
+                    .Ok(()) => {}
+                    .Err(why) => fail csi.NodeErr { code: csi.GRPC_INTERNAL, msg: why },
                 }
-                csi_reap_pid(info.pid)
-            }
-            .None => {}
+                if !info.ctrl_sock.is_empty() {
+                    match csi_detach_and_wait(info.ctrl_sock.clone(), info.pid) {
+                        .Ok(()) => {}
+                        .Err(why) => fail csi.NodeErr { code: csi.GRPC_INTERNAL, msg: why },
+                    }
+                } else if info.pid != 0 {
+                    csi_reap_pid(info.pid)
+                }
+                let _ = csi_state_remove_staged(state, volume_id.clone())
+                csi_remove_quiet(csi_stage_file(cfg.ctrl_dir.clone(), volume_id.clone()))
+                csi_release_nbd_dev(state, info.dev_path.clone())
+            },
+            .None => {
+                match csi_umount_path(staging_target_path.clone()) {
+                    .Ok(()) => {}
+                    .Err(why) => fail csi.NodeErr { code: csi.GRPC_INTERNAL, msg: why },
+                }
+                let ctrl_path = csi_ctrl_file(cfg.ctrl_dir.clone(), volume_id.clone())
+                let ctrl_exists = try { std.sys.Fs.exists(ctrl_path.clone())? } catch { std.sys.IoError { .. } => false }
+                if ctrl_exists {
+                    match csi_detach_and_wait(ctrl_path.clone(), 0) {
+                        .Ok(()) => {}
+                        .Err(why) => fail csi.NodeErr { code: csi.GRPC_INTERNAL, msg: why },
+                    }
+                }
+                csi_remove_quiet(csi_stage_file(cfg.ctrl_dir.clone(), volume_id.clone()))
+            },
         }
     }
 
@@ -786,16 +1306,22 @@ priv layer Bs3NodeBackend(move cfg: NodeBackendCfg, move staged: std.sync.Shared
         if !csi_valid_abs_path(spec.staging_target_path.clone()) || !csi_valid_abs_path(spec.target_path.clone()) {
             fail csi.NodeErr { code: csi.GRPC_INVALID_ARGUMENT, msg: "staging_target_path and target_path must be absolute clean paths" }
         }
-        for i in 0..spec.mount_flags.len() {
-            if csi_has_control_byte(spec.mount_flags[i].clone()) {
-                fail csi.NodeErr { code: csi.GRPC_INVALID_ARGUMENT, msg: "mount_flags must not contain control characters" }
-            }
+        match csi_validate_mount_flags(spec.mount_flags.clone()) {
+            .Ok(()) => {},
+            .Err(why) => fail csi.NodeErr { code: csi.GRPC_INVALID_ARGUMENT, msg: why },
         }
-        match csi_staged_meta(staged, spec.volume_id.clone()) {
-            .Some(_) => {}
+        let meta = match csi_load_staged(state, cfg, spec.volume_id.clone()) {
+            .Some(m) => m,
             .None => fail csi.NodeErr { code: csi.GRPC_FAILED_PRECONDITION, msg: "volume is not staged on this node" },
         }
-        match csi_mount_bind_tree(spec.staging_target_path.clone(), spec.target_path.clone(), spec.is_block, spec.readonly) {
+        if !spec.readonly && meta.readonly {
+            fail csi.NodeErr { code: csi.GRPC_INVALID_ARGUMENT, msg: "cannot publish a read-only staged volume read-write" }
+        }
+        if meta.staging_target_path != spec.staging_target_path {
+            fail csi.NodeErr { code: csi.GRPC_FAILED_PRECONDITION, msg: "staging_target_path does not match the staged volume" }
+        }
+        let ro = spec.readonly || meta.readonly
+        match csi_mount_bind_tree(spec.staging_target_path.clone(), spec.target_path.clone(), spec.is_block, spec.mount_flags.clone(), ro) {
             .Ok(()) => {}
             .Err(why) => fail csi.NodeErr { code: csi.GRPC_INTERNAL, msg: why },
         }
@@ -827,9 +1353,15 @@ priv layer Bs3NodeBackend(move cfg: NodeBackendCfg, move staged: std.sync.Shared
         if !staging_target_path.is_empty() && !csi_valid_abs_path(staging_target_path.clone()) {
             fail csi.NodeErr { code: csi.GRPC_INVALID_ARGUMENT, msg: "staging_target_path must be an absolute clean path" }
         }
-        let meta = match csi_staged_meta(staged, volume_id.clone()) {
+        let meta = match csi_load_staged(state, cfg, volume_id.clone()) {
             .Some(m) => m,
             .None => fail csi.NodeErr { code: csi.GRPC_NOT_FOUND, msg: "volume is not staged on this node" },
+        }
+        if meta.readonly {
+            fail csi.NodeErr { code: csi.GRPC_FAILED_PRECONDITION, msg: "cannot expand a read-only staged volume" }
+        }
+        if meta.dev_path.is_empty() || !csi_valid_abs_path(meta.dev_path.clone()) {
+            fail csi.NodeErr { code: csi.GRPC_FAILED_PRECONDITION, msg: "staged device path is invalid" }
         }
         let current_bytes = match csi_ctrl_status_size(meta.ctrl_sock.clone()) {
             .Ok(v) => v,
@@ -853,13 +1385,14 @@ priv layer Bs3NodeBackend(move cfg: NodeBackendCfg, move staged: std.sync.Shared
         }
         if !meta.is_block && !is_block {
             let prog = if meta.fs_type == "xfs" { "xfs_growfs" } else { "resize2fs" }
-            let args: Vec<str> = ["--", volume_path.clone()]
+            let target = if meta.fs_type == "xfs" { volume_path.clone() } else { meta.dev_path.clone() }
+            let args: Vec<str> = ["--", target.clone()]
             let ok = match csi_proc_run(prog, args) {
                 .Ok(out) => csi_output_ok(out),
                 .Err(_) => false,
             }
             if !ok {
-                fail csi.NodeErr { code: csi.GRPC_INTERNAL, msg: "$prog failed for $volume_path" }
+                fail csi.NodeErr { code: csi.GRPC_INTERNAL, msg: "$prog failed for $target" }
             }
         }
         capacity
@@ -973,7 +1506,7 @@ priv fn csi_list_volumes(store: std.sync.Shared<bs3blk.Store>, bucket: str, time
     }
     let start = match csi_parse_list_offset(parsed.starting_token.clone()) {
         .Ok(v) => v,
-        .Err(why) => return csi.GrpcReply.err(csi.GRPC_INVALID_ARGUMENT, why),
+        .Err(why) => return csi.GrpcReply.err(csi.GRPC_ABORTED, why),
     }
     let vols_res: Result<Vec<bs3blk.VolumeSummary>, bs3blk.BlkErr> = std.sync.Shared.with(store) { s =>
         try { Result.Ok(bs3blk.list_volumes(s, timeout_ms)?) } catch { e => Result.Err(e) }
@@ -984,6 +1517,9 @@ priv fn csi_list_volumes(store: std.sync.Shared<bs3blk.Store>, bucket: str, time
             let mapped = map_blk_err(e)
             return csi.GrpcReply.err(mapped.code, mapped.msg)
         }
+    }
+    if start > vols.len() {
+        return csi.GrpcReply.err(csi.GRPC_ABORTED, "starting_token is out of range")
     }
     let limit: u64 = if parsed.max_entries > 0 { parsed.max_entries.to_u64() } else { vols.len() }
     let w = csi.PbWriter.with_capacity(256)
@@ -1021,48 +1557,91 @@ priv fn csi_list_snapshots(store: std.sync.Shared<bs3blk.Store>, bucket: str, ti
     }
     let start = match csi_parse_list_offset(parsed.starting_token.clone()) {
         .Ok(v) => v,
-        .Err(why) => return csi.GrpcReply.err(csi.GRPC_INVALID_ARGUMENT, why),
-    }
-    let vols_res: Result<Vec<bs3blk.VolumeSummary>, bs3blk.BlkErr> = std.sync.Shared.with(store) { s =>
-        try { Result.Ok(bs3blk.list_volumes(s, timeout_ms)?) } catch { e => Result.Err(e) }
-    }
-    let vols = match vols_res {
-        .Ok(v) => v,
-        .Err(e) => {
-            let mapped = map_blk_err(e)
-            return csi.GrpcReply.err(mapped.code, mapped.msg)
-        }
+        .Err(why) => return csi.GrpcReply.err(csi.GRPC_ABORTED, why),
     }
     let snaps: Vec<csi.Snapshot> = []
-    for vi in 0..vols.len() {
-        let v = vols[vi]
-        if !parsed.source_volume_id.is_empty() && parsed.source_volume_id != v.name {
-            continue
-        }
-        let list_res: Result<Vec<bs3blk.SnapDoc>, bs3blk.BlkErr> = std.sync.Shared.with(store) { s =>
-            try { Result.Ok(bs3blk.snapshot_list(s, v.name.clone(), timeout_ms)?) } catch { e => Result.Err(e) }
-        }
-        let docs = match list_res {
-            .Ok(d) => d,
-            .Err(e) => {
-                let mapped = map_blk_err(e)
-                return csi.GrpcReply.err(mapped.code, mapped.msg)
+    let direct: Option<(str, str)> = match csi_parse_snapshot_id(parsed.snapshot_id.clone()) {
+        .Ok(pair) => Option.Some(pair),
+        .Err(_) => Option.None,
+    }
+    match direct {
+        .Some(pair) => {
+            let vname = pair.0
+            let sname = pair.1
+            if parsed.source_volume_id.is_empty() || parsed.source_volume_id == vname {
+                let list_res: Result<Vec<bs3blk.SnapDoc>, bs3blk.BlkErr> = std.sync.Shared.with(store) { s =>
+                    try { Result.Ok(bs3blk.snapshot_list(s, vname.clone(), timeout_ms)?) } catch { e => Result.Err(e) }
+                }
+                match list_res {
+                    .Ok(docs) => {
+                        for si in 0..docs.len() {
+                            let sd = docs[si]
+                            if sd.snap_name == sname {
+                                snaps.push(csi.Snapshot {
+                                    size_bytes: sd.size_bytes.to_i64(),
+                                    snapshot_id: "${vname}/${sd.snap_name}",
+                                    source_volume_id: vname.clone(),
+                                    creation_time_s: (sd.created_ms / 1000).to_i64(),
+                                    ready_to_use: true,
+                                })
+                            }
+                        }
+                    },
+                    .Err(e) => {
+                        if e.errno != bs3blk.ENOENT {
+                            let mapped = map_blk_err(e)
+                            return csi.GrpcReply.err(mapped.code, mapped.msg)
+                        }
+                    },
+                }
             }
-        }
-        for si in 0..docs.len() {
-            let sd = docs[si]
-            let sid = "${v.name}/${sd.snap_name}"
-            if !parsed.snapshot_id.is_empty() && parsed.snapshot_id != sid {
-                continue
+        },
+        .None => {
+            let vols_res: Result<Vec<bs3blk.VolumeSummary>, bs3blk.BlkErr> = std.sync.Shared.with(store) { s =>
+                try { Result.Ok(bs3blk.list_volumes(s, timeout_ms)?) } catch { e => Result.Err(e) }
             }
-            snaps.push(csi.Snapshot {
-                size_bytes: sd.size_bytes.to_i64(),
-                snapshot_id: sid,
-                source_volume_id: v.name.clone(),
-                creation_time_s: (sd.created_ms / 1000).to_i64(),
-                ready_to_use: true,
-            })
-        }
+            let vols = match vols_res {
+                .Ok(v) => v,
+                .Err(e) => {
+                    let mapped = map_blk_err(e)
+                    return csi.GrpcReply.err(mapped.code, mapped.msg)
+                }
+            }
+            for vi in 0..vols.len() {
+                let v = vols[vi]
+                if !parsed.source_volume_id.is_empty() && parsed.source_volume_id != v.name {
+                    continue
+                }
+                let list_res: Result<Vec<bs3blk.SnapDoc>, bs3blk.BlkErr> = std.sync.Shared.with(store) { s =>
+                    try { Result.Ok(bs3blk.snapshot_list(s, v.name.clone(), timeout_ms)?) } catch { e => Result.Err(e) }
+                }
+                let docs = match list_res {
+                    .Ok(d) => d,
+                    .Err(e) => {
+                        if e.errno == bs3blk.ENOENT { continue }
+                        let mapped = map_blk_err(e)
+                        return csi.GrpcReply.err(mapped.code, mapped.msg)
+                    },
+                }
+                for si in 0..docs.len() {
+                    let sd = docs[si]
+                    let sid = "${v.name}/${sd.snap_name}"
+                    if !parsed.snapshot_id.is_empty() && parsed.snapshot_id != sid {
+                        continue
+                    }
+                    snaps.push(csi.Snapshot {
+                        size_bytes: sd.size_bytes.to_i64(),
+                        snapshot_id: sid,
+                        source_volume_id: v.name.clone(),
+                        creation_time_s: (sd.created_ms / 1000).to_i64(),
+                        ready_to_use: true,
+                    })
+                }
+            }
+        },
+    }
+    if start > snaps.len() {
+        return csi.GrpcReply.err(csi.GRPC_ABORTED, "starting_token is out of range")
     }
     let limit: u64 = if parsed.max_entries > 0 { parsed.max_entries.to_u64() } else { snaps.len() }
     let w = csi.PbWriter.with_capacity(256)
@@ -1160,6 +1739,66 @@ priv fn csi_valid_node_id(s: str) -> bool {
     true
 }
 
+priv fn csi_signals_close_quiet(move s: std.sys.SignalWatcher) needs { std.sys.Signals } {
+    let _ = try { std.sys.Signals.close(move s)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn csi_build_env_entries(access: Option<str>, secret: Option<str>) -> Vec<str> needs { std.sys.Env } {
+    let entries: Vec<str> = []
+    let have_access = access.is_some()
+    let have_secret = secret.is_some()
+    for pair in std.sys.Env.vars() {
+        let k = pair.0.clone()
+        let v = pair.1.clone()
+        let is_access = k == "BS3_ACCESS_KEY" || k == "S0_ACCESS_KEY" || k == "AWS_ACCESS_KEY_ID" || k == "MINIO_ROOT_USER"
+        let is_secret = k == "BS3_SECRET_KEY" || k == "S0_SECRET_KEY" || k == "AWS_SECRET_ACCESS_KEY" || k == "MINIO_ROOT_PASSWORD"
+        if (have_access && is_access) || (have_secret && is_secret) { continue }
+        if k.is_empty() { continue }
+        entries.push("${k}=${v}")
+    }
+    match access { .Some(v) => entries.push("BS3_ACCESS_KEY=${v}"), .None => {} }
+    match secret { .Some(v) => entries.push("BS3_SECRET_KEY=${v}"), .None => {} }
+    entries
+}
+
+priv fn csi_serve_until_signal(
+    sock_path: str,
+    h2_cfg: csi.H2Config,
+    signals: std.sys.SignalWatcher,
+) -> u8 needs { csi.GrpcHandler, csi.UnixSock, std.tasks.Tasks, std.sys.Signals, std.sys.Stdio, std.sys.Poll } {
+    let stop = std.sync.Shared.new_atomic<bool>(false)
+    let code: u8 = 0
+    scope {
+        let serve_task = fork {
+            csi.serve_unix_stoppable(sock_path.clone(), h2_cfg, stop)
+        }
+        let watching = true
+        while watching {
+            let sig_res: Result<Option<std.sys.Signal>, std.sys.IoError> = try std.sys.Signals.wait(signals, .Some(100_000_000))
+            match sig_res {
+                .Ok(.Some(_)) => { stop_set(stop); watching = false },
+                .Ok(.None) => {},
+                .Err(_) => { stop_set(stop); watching = false },
+            }
+            if std.tasks.Task.is_finished(serve_task) {
+                watching = false
+            }
+        }
+        stop_set(stop)
+        code = std.tasks.Task.join_ok(move serve_task)
+    }
+    std.sync.Shared.release_atomic(move stop)
+    code
+}
+
+priv fn csi_new_node_state() -> std.sync.Shared<std.sync.Mutex<NodeState>> {
+    std.sync.Shared.new_mutex<NodeState>(NodeState {
+        staged: Map.new(),
+        staging: Map.new(),
+        claimed_nbd: Map.new(),
+    })
+}
+
 priv fn run_block_csi(o: BlockOpts) -> u8 needs { std.sys.Host, base.Outbound, bs3blk.BootClock, csi.UnixSock, std.sys.Threads, std.tasks.Tasks, std.os.Libc, UnixConnect, WaitPid } fails { BadUsage } {
     check_flags(o.seen.view_of(), ["mode", "endpoint", "bucket", "node-id", "driver", "ctrl-dir", "max-volumes", "cache-dir", "cache-mb", "cache-gb", "ram-mb", "dirty-mb", "lease-ttl-ms"])?
     let mode = o.mode ?? "both"
@@ -1180,8 +1819,18 @@ priv fn run_block_csi(o: BlockOpts) -> u8 needs { std.sys.Host, base.Outbound, b
     if csi_has_control_byte(sock_path.clone()) {
         fail BadUsage { why: "--endpoint path contains control characters" }
     }
+    if !csi_valid_abs_path(sock_path.clone()) {
+        fail BadUsage { why: "--endpoint path must be an absolute clean path" }
+    }
     if sock_path.len() >= 108 {
         fail BadUsage { why: "--endpoint path is too long" }
+    }
+    match csi_ensure_dir(csi_parent_dir(sock_path.clone())) {
+        .Ok(()) => {}
+        .Err(why) => {
+            std.sys.Stdio.eprintln("bs3: $why")
+            return 1
+        },
     }
     let bucket: str = match o.bucket_flag.clone() {
         .Some(v) => v,
@@ -1220,6 +1869,15 @@ priv fn run_block_csi(o: BlockOpts) -> u8 needs { std.sys.Host, base.Outbound, b
         .Ok(v) => v,
         .Err(why) => fail BadUsage { why },
     }
+    let _ = build_store_cfg(o, bucket.clone(), 30_000)?
+    let env_entries = csi_build_env_entries(o.access.clone(), o.secret.clone())
+    let signals = std.sys.Signals.open([.Int, .Term]) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("bs3: cannot watch for signals")
+            return 1
+        },
+    }
+    defer csi_signals_close_quiet(move signals)
     let id_cfg = csi.IdentityConfig.default(csi.DRIVER_VERSION)
     id_cfg.controller_service = mode != "node"
     id_cfg.online_expansion = true
@@ -1230,13 +1888,13 @@ priv fn run_block_csi(o: BlockOpts) -> u8 needs { std.sys.Host, base.Outbound, b
         max_volumes_per_node: max_volumes.to_i64(),
     }
     let h2_cfg = csi.H2Config.default()
-    if mode == "controller" {
+    let code: u8 = if mode == "controller" {
         let (store, timeout) = build_store(o, bucket.clone(), 30_000)?
         let store_s = std.sync.Shared.new<bs3blk.Store>(store)
         let handler_store = std.sync.Shared.share(store_s)
         provide { Bs3ControllerBackend(move store_s, bucket.clone(), timeout) } {
             provide { Bs3ControllerHandler(id_cfg, move handler_store, bucket.clone(), timeout) } {
-                csi.serve_unix_with(sock_path.clone(), h2_cfg)
+                csi_serve_until_signal(sock_path.clone(), h2_cfg, signals)
             }
         }
     } else {
@@ -1257,26 +1915,28 @@ priv fn run_block_csi(o: BlockOpts) -> u8 needs { std.sys.Host, base.Outbound, b
             cache_dir: o.cache_dir.clone(),
             cache_mb: o.cache_mb,
             cache_gb: o.cache_gb,
+            env_entries: env_entries.clone(),
         }
         if mode == "node" {
-            let staged = std.sync.Shared.new_mutex<Map<str, StagedInfo>>(Map.new())
-            provide { Bs3NodeBackend(move node_cfg_internal, move staged) } {
+            let state = csi_new_node_state()
+            provide { Bs3NodeBackend(move node_cfg_internal, move state) } {
                 provide { csi.NodeService(id_cfg, node_cfg) } {
-                    csi.serve_unix_with(sock_path.clone(), h2_cfg)
+                    csi_serve_until_signal(sock_path.clone(), h2_cfg, signals)
                 }
             }
         } else {
             let (store, timeout) = build_store(o, bucket.clone(), 30_000)?
             let store_s = std.sync.Shared.new<bs3blk.Store>(store)
             let both_store = std.sync.Shared.share(store_s)
-            let staged = std.sync.Shared.new_mutex<Map<str, StagedInfo>>(Map.new())
+            let state = csi_new_node_state()
             provide { Bs3ControllerBackend(move store_s, bucket.clone(), timeout) } {
-                provide { Bs3NodeBackend(move node_cfg_internal, move staged) } {
+                provide { Bs3NodeBackend(move node_cfg_internal, move state) } {
                     provide { BothCsiService(id_cfg, node_cfg, move both_store, bucket.clone(), timeout) } {
-                        csi.serve_unix_with(sock_path.clone(), h2_cfg)
+                        csi_serve_until_signal(sock_path.clone(), h2_cfg, signals)
                     }
                 }
             }
         }
     }
+    code
 }

@@ -105,6 +105,29 @@ pub shareable extern service UnixSock {
     fn close(fd: i32) -> i32 fails { std.os.Errno } = "bs3_csi_close"
 }
 
+/// Waits up to `timeout_ms` for a connection on `listen_fd`, then accepts it.
+/// Fails `EAGAIN` on timeout, matching the C shim.
+pub fn UnixSock.accept_timeout(listen_fd: i32, timeout_ms: i32) -> i32 needs { UnixSock, std.sys.Poll } fails { std.os.Errno } {
+    let poll = std.sys.Poll.open() catch {
+        std.sys.IoError { .. } => fail std.os.Errno { code: 5 },
+    }
+    let reg: Result<(), std.sys.IoError> = try std.sys.Poll.register(mut poll, listen_fd, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))
+    if reg is .Err(_) {
+        let _ = try { std.sys.Poll.close(mut poll)?; true } catch { std.sys.IoError { .. } => false }
+        fail std.os.Errno { code: 5 }
+    }
+    let events: Vec<std.sys.PollEvent> = []
+    let wait_ms = std.num.max(0, timeout_ms).to_u64()
+    let ready = std.sys.Poll.wait(mut poll, mut events, .Some(wait_ms * 1_000_000)) catch {
+        std.sys.IoError { .. } => 0u64
+    }
+    let _ = try { std.sys.Poll.close(mut poll)?; true } catch { std.sys.IoError { .. } => false }
+    if ready == 0 {
+        fail std.os.Errno { code: ERRNO_EAGAIN }
+    }
+    UnixSock.accept(listen_fd)?
+}
+
 /// Server limits and socket settings.
 @derive(Copy)
 pub struct H2Config {
@@ -1619,6 +1642,79 @@ pub fn serve_unix_with(sock_path: str, cfg: H2Config) -> u8 needs { GrpcHandler,
                         continue()
                     }
                     break
+                }
+            }
+        }
+        for _ in 0..worker_count {
+            let _ = std.sync.Channel.send(conns, -1)
+        }
+        std.tasks.Task.join_ok(move pool)
+    }
+    std.sync.Channel.release(move conns)
+    close_quiet(listen_fd)
+    try { let _ = UnixSock.unlink(path_view, path_view.len())? } catch { std.os.Errno { code } => std.sys.Stdio.eprintln("csi: unlink $sock_path: errno $code") }
+    0
+}
+
+priv fn csi_stop_requested(stop: std.sync.Shared<std.sync.Atomic<bool>>) -> bool {
+    std.sync.Shared.with(stop) { a => a.load(.Acquire) }
+}
+
+/// Binds a Unix domain socket and serves concurrent HTTP/2 (h2c) unary gRPC connections
+/// until `stop` is set, polling every 100 ms, then draining workers, closing the listener
+/// and unlinking the socket before returning 0.
+pub fn serve_unix_stoppable(
+    sock_path: str,
+    cfg: H2Config,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+) -> u8 needs { GrpcHandler, UnixSock, std.tasks.Tasks, std.sys.Stdio, std.sys.Poll } {
+    let path_bytes = std.bytes.of_str(sock_path)
+    let path_view = path_bytes.view_of()
+    let listen_fd = match try UnixSock.listen(path_view, path_view.len(), cfg.sock_mode) {
+        .Ok(fd) => fd,
+        .Err(std.os.Errno { code }) => {
+            std.sys.Stdio.eprintln("csi: cannot listen on $sock_path: errno $code")
+            return 1
+        }
+    }
+    let worker_count = std.num.min(std.num.max(cfg.workers, 1), 64)
+    let conns = std.sync.Channel.new<i32>(worker_count * 2)
+    scope {
+        let pool = fork {
+            std.tasks.parallel_for(worker_count) { _w =>
+                loop {
+                    match try std.sync.Channel.recv(conns) {
+                        .Ok(cfd) => {
+                            if cfd < 0 {
+                                break
+                            }
+                            serve_conn_with(cfd, cfg)
+                            close_quiet(cfd)
+                        }
+                        .Err(_) => break,
+                    }
+                }
+            }
+        }
+        let listening = true
+        while listening && !csi_stop_requested(stop) {
+            match try UnixSock.accept_timeout(listen_fd, 100) {
+                .Ok(cfd) => {
+                    if cfd < 0 {
+                        listening = false
+                    } else if std.sync.Channel.send(conns, cfd) is .Err(_) {
+                        close_quiet(cfd)
+                        listening = false
+                    }
+                }
+                .Err(std.os.Errno { code }) => {
+                    if code == ERRNO_EAGAIN || code == 4 {
+                        continue()
+                    }
+                    if is_transient_accept_errno(code) {
+                        continue()
+                    }
+                    listening = false
                 }
             }
         }

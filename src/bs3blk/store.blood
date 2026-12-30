@@ -1494,6 +1494,166 @@ priv fn close_bounded(move pool: std.sync.Mutex<Pool>, move inflight: std.sync.S
     std.sync.Shared.release_atomic(move inflight)
 }
 
+/// Shareable handle to the bounded HTTP connection pool and DNS helper state.
+/// Each clone shares the same pool; `close` releases one handle and joins helper
+/// threads and closes idle connections at the last reference.
+pub struct BoundedPool {
+    pool: std.sync.Shared<std.sync.Mutex<Pool>>,
+    inflight: std.sync.Shared<std.sync.Atomic<u64>>,
+    pending: std.sync.Shared<std.sync.Atomic<u64>>,
+}
+
+pub fn BoundedPool.new() -> BoundedPool {
+    BoundedPool {
+        pool: std.sync.Shared.new_mutex<Pool>(Pool { idle: Map.new(), addrs: Map.new(), dns_threads: Vec.new_linear<std.sys.Thread<()>>() }),
+        inflight: std.sync.Shared.new_atomic<u64>(0),
+        pending: std.sync.Shared.new_atomic<u64>(0),
+    }
+}
+
+pub fn BoundedPool.clone_handle(p: BoundedPool) -> BoundedPool {
+    BoundedPool {
+        pool: std.sync.Shared.share(p.pool),
+        inflight: std.sync.Shared.share(p.inflight),
+        pending: std.sync.Shared.share(p.pending),
+    }
+}
+
+priv fn pool_drop_inner(move p: Pool) needs { std.sys.Net, std.sys.Poll } {
+    let helpers = p.close_idle()
+    helpers.drain_with { move t => { let _ = std.sys.Thread.join(move t) } }
+}
+
+pub fn BoundedPool.close(move p: BoundedPool) needs { std.sys.Net, std.sys.Poll } {
+    let BoundedPool { pool, inflight, pending } = move p
+    std.sync.Shared.release_mutex_with(move pool, { move inner => pool_drop_inner(move inner) })
+    std.sync.Shared.release_atomic(move pending)
+    std.sync.Shared.release_atomic(move inflight)
+}
+
+/// Publishes a cloned handle of `p` in a process-wide shared hot box and returns its handle.
+pub fn BoundedPool.box_handle(p: BoundedPool) -> u64 needs { std.sys.Net, std.sys.Poll } {
+    match std.hot.try_box_new_shared<BoundedPool>(BoundedPool.clone_handle(p)) {
+        .Ok(h) => h,
+        .Err(back) => {
+            BoundedPool.close(move back)
+            0
+        },
+    }
+}
+
+/// Takes the hot-box handle back and releases its cloned pool handle.
+pub fn BoundedPool.unbox_close(handle: u64) needs { std.sys.Net, std.sys.Poll } {
+    if handle == 0 { return }
+    let back = std.hot.box_take<BoundedPool>(handle)
+    BoundedPool.close(move back)
+}
+
+/// Clones the shared pool behind a hot-box handle.
+pub fn BoundedPool.from_box(handle: u64) -> Option<BoundedPool> {
+    if handle == 0 { return .None }
+    let tries: u64 = 0
+    while tries < 1_000_000 {
+        match std.hot.try_with_box<BoundedPool, BoundedPool>(handle, { p => BoundedPool.clone_handle(p) }) {
+            .Some(c) => return .Some(move c),
+            .None => tries += 1,
+        }
+    }
+    .None
+}
+
+/// Runs one HTTP exchange over this shared pool.
+pub fn BoundedPool.call(p: BoundedPool, c: base.HttpCall) -> base.HttpReply needs { bs3blk.BootClock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, tls.Tls, std.sys.Threads, std.os.Libc } fails { base.Unreachable } {
+    outbound_call_shared(p, c)?
+}
+
+priv fn pop_idle_shared(pool: std.sync.Shared<std.sync.Mutex<Pool>>, key: str) -> Option<Conn> needs { std.sys.Net, std.sys.Poll } {
+    std.sync.Shared.with_mutex(pool) { mut p =>
+        let got: Option<Conn> = .None
+        if p.idle.index_of_str_opt(key) is .Some(idx) {
+            got = (try p.idle.pop_at(idx)).ok()
+            let empty = p.idle.values_view_mut()[idx].is_empty()
+            if empty && p.idle.len() > MAX_IDLE_TARGETS {
+                match p.idle.shift_remove(key.clone()) {
+                    .Some(list) => list.drain_with { move c => Conn.drop(move c) },
+                    .None => (),
+                }
+            }
+        }
+        got
+    }
+}
+
+priv fn return_idle_shared(pool: std.sync.Shared<std.sync.Mutex<Pool>>, key: str, move conn: Conn) -> Option<Conn> needs { std.sys.Net, std.sys.Poll } {
+    std.sync.Shared.with_mutex(pool) { mut p =>
+        let out: Option<Conn> = .None
+        match p.idle.index_of_str_opt(key) {
+            .Some(idx) => {
+                let lists = p.idle.values_view_mut()
+                if lists[idx].len() < IDLE_MAX {
+                    lists[idx].push(move conn)
+                } else {
+                    out = .Some(move conn)
+                }
+            },
+            .None => {
+                if p.idle.len() >= MAX_IDLE_TARGETS {
+                    let keys = p.idle.keys()
+                    for k in keys {
+                        if p.idle.index_of_str_opt(k) is .Some(idx) {
+                            let empty = p.idle.values_view()[idx].is_empty()
+                            if empty {
+                                match p.idle.shift_remove(k) {
+                                    .Some(list) => list.drain_with { move c => Conn.drop(move c) },
+                                    .None => (),
+                                }
+                            }
+                        }
+                    }
+                }
+                if p.idle.len() >= MAX_IDLE_TARGETS {
+                    out = .Some(move conn)
+                } else {
+                    let idx = p.idle.ensure_str(key, [])
+                    let lists = p.idle.values_view_mut()
+                    lists[idx].push(move conn)
+                }
+            },
+        }
+        out
+    }
+}
+
+priv fn take_idle_shared(pool: std.sync.Shared<std.sync.Mutex<Pool>>, key: str, now: u64) -> Option<Conn> needs { std.sys.Net, std.sys.Poll } {
+    loop {
+        let .Some(conn) = pop_idle_shared(pool, key) else { return .None }
+        let stale = now > conn.used_ms + IDLE_FOR_MS || (conn.ready(0) catch { std.sys.IoError { .. } => true })
+        if !stale { return .Some(move conn) }
+        Conn.drop(move conn)
+    }
+}
+
+priv fn reap_dns_threads_shared(pool: std.sync.Shared<std.sync.Mutex<Pool>>, pending: std.sync.Shared<std.sync.Atomic<u64>>) {
+    std.sync.Shared.with_mutex(pool) { mut p =>
+        let old = std.mem.replace(mut p.dns_threads, Vec.new_linear<std.sys.Thread<()>>())
+        let keep: Vec<std.sys.Thread<()>> = Vec.new_linear<std.sys.Thread<()>>()
+        let kept: u64 = 0
+        while old.len_linear() > 0 {
+            let .Ok(t) = try old.pop_linear() else { break }
+            if std.sys.Thread.is_finished(t) {
+                let _ = std.sys.Thread.join(move t)
+            } else {
+                keep.push_linear(move t)
+                kept += 1
+            }
+        }
+        let previous = std.mem.replace(mut p.dns_threads, move keep)
+        previous.drain_with { move t => { let _ = std.sys.Thread.join(move t) } }
+        old.drain_with { move t => { let _ = std.sys.Thread.join(move t) } }
+        std.sync.Shared.with(pending) { a => a.store(kept, .Release) }
+    }
+}
+
 pub shareable service PoolState {
     fn take_idle(key: str, now: u64) -> Option<Conn>
     fn return_idle(key: str, move conn: Conn) -> Option<Conn>
@@ -1553,6 +1713,52 @@ pub layer PoolState.Live: PoolState needs { std.sys.Net, std.sys.Poll } {
         true
     }
     fn share_inflight() -> std.sync.Shared<std.sync.Atomic<u64>> { std.sync.Shared.share(inflight) }
+}
+
+/// Stateless `PoolState` over a shared `BoundedPool` handle.
+pub layer PoolState.Shared(move p: BoundedPool): PoolState needs { std.sys.Net, std.sys.Poll } {
+    defer BoundedPool.close(move p)
+    fn take_idle(key: str, now: u64) -> Option<Conn> { take_idle_shared(p.pool, key, now) }
+    fn return_idle(key: str, move conn: Conn) -> Option<Conn> { return_idle_shared(p.pool, key, move conn) }
+    fn cached_addr(key: str, now: u64) -> Option<std.sys.SocketAddr> {
+        std.sync.Shared.with_mutex(p.pool) { mut inner =>
+            match inner.addrs.lookup_str(key) {
+                .Some(entry) => if now <= entry.at_ms + ADDR_TTL_MS {
+                    Option.Some(entry.addr)
+                } else {
+                    let _ = inner.addrs.shift_remove(key.clone())
+                    Option.None
+                },
+                .None => Option.None,
+            }
+        }
+    }
+    fn cache_addr(key: str, addr: std.sys.SocketAddr, at_ms: u64) {
+        std.sync.Shared.with_mutex(p.pool) { mut inner => inner.addrs.insert(key.clone(), CachedAddr { addr, at_ms }) }
+    }
+    fn clear_addrs() {
+        std.sync.Shared.with_mutex(p.pool) { mut inner => inner.addrs.clear() }
+    }
+    fn add_thread(move t: std.sys.Thread<()>) {
+        std.sync.Shared.with_mutex(p.pool) { mut inner =>
+            inner.dns_threads.push_linear(move t)
+            std.sync.Shared.with(p.pending) { a => { let _ = a.fetch_add(1u64, .AcqRel) } }
+        }
+    }
+    fn reap() {
+        let count = std.sync.Shared.with(p.pending) { a => a.load(.Acquire) }
+        if count != 0 { reap_dns_threads_shared(p.pool, p.pending) }
+    }
+    fn acquire_slot() -> bool {
+        let prev = std.sync.Shared.with(p.inflight) { a => a.fetch_add(1u64, .AcqRel) }
+        if prev >= DNS_MAX_INFLIGHT {
+            std.sync.Shared.with(p.inflight) { a => { let _ = a.fetch_sub(1u64, .AcqRel) } }
+            false
+        } else {
+            true
+        }
+    }
+    fn share_inflight() -> std.sync.Shared<std.sync.Atomic<u64>> { std.sync.Shared.share(p.inflight) }
 }
 
 priv fn budget_left(deadline_ms: u64) -> bool needs { bs3blk.BootClock } {
@@ -1741,3 +1947,295 @@ priv layer OutboundClient: base.Outbound needs { bs3blk.BootClock, BoundedDns, s
 
 /// Bundle: connection pool state, bounded DNS helper service, and the HTTP client layer.
 pub layer Outbound.Bounded = { BoundedDns.Live, PoolState.Live, OutboundClient }
+
+/// Bundle over a caller-owned shared `BoundedPool` handle.
+priv fn bounded_dns_attempt(
+    host: str,
+    deadline_ms: u64,
+    move inflight: std.sync.Shared<std.sync.Atomic<u64>>,
+) -> (std.sys.Thread<()>, Option<DnsReply>) needs { bs3blk.BootClock, std.sys.Dns, std.sys.Threads } fails { Broken } {
+    let ch: std.sync.Channel<DnsReply> = std.sync.Channel.new<DnsReply>(1)
+    defer std.sync.Channel.release(move ch)
+    let sink = std.sync.Channel.sink(ch)
+    let job = DnsJob { host: host.clone(), sink: move sink, counter: move inflight }
+    let spawned = provide { std.sys.Dns.Live, std.sys.Threads.Live } {
+        std.sys.Thread.spawn(job, .{ stack_bytes: .Some(262_144) }, { move j => dns_worker(move j) })
+    }
+    let thread = match spawned {
+        .Ok(t) => t,
+        .Err(e) => {
+            let DnsJob { host: _, sink, counter } = move e.arg
+            std.sync.Sink.release(move sink)
+            std.sync.Shared.with(counter) { a => { let _ = a.fetch_sub(1u64, .AcqRel) } }
+            std.sync.Shared.release_atomic(move counter)
+            fail gone("can't start a DNS lookup")
+        }
+    }
+    let reply: Option<DnsReply> = .None
+    loop {
+        let current = try { now_boot_ms()? } catch { Broken { .. } => 0 }
+        if current == 0 || current >= deadline_ms { break }
+        let rem = deadline_ms - current
+        let slice = std.num.min(rem, DNS_POLL_MS)
+        match std.sync.Channel.recv_timeout(ch, slice * 1_000_000) {
+            .Ok(r) => { reply = .Some(r.clone()); break }
+            .Err(.Timeout) => continue,
+            .Err(.Closed) => break,
+        }
+    }
+    (move thread, reply)
+}
+
+priv fn cached_addr_shared(pool: std.sync.Shared<std.sync.Mutex<Pool>>, key: str, now: u64) -> Option<std.sys.SocketAddr> {
+    std.sync.Shared.with_mutex(pool) { mut inner =>
+        match inner.addrs.lookup_str(key) {
+            .Some(entry) => if now <= entry.at_ms + ADDR_TTL_MS {
+                Option.Some(entry.addr)
+            } else {
+                let _ = inner.addrs.shift_remove(key.clone())
+                Option.None
+            },
+            .None => Option.None,
+        }
+    }
+}
+
+priv fn cache_addr_shared(pool: std.sync.Shared<std.sync.Mutex<Pool>>, key: str, addr: std.sys.SocketAddr, at_ms: u64) {
+    std.sync.Shared.with_mutex(pool) { mut inner => inner.addrs.insert(key.clone(), CachedAddr { addr, at_ms }) }
+}
+
+priv fn clear_addrs_shared(pool: std.sync.Shared<std.sync.Mutex<Pool>>) {
+    std.sync.Shared.with_mutex(pool) { mut inner => inner.addrs.clear() }
+}
+
+priv fn add_thread_shared(pool: std.sync.Shared<std.sync.Mutex<Pool>>, pending: std.sync.Shared<std.sync.Atomic<u64>>, move t: std.sys.Thread<()>) {
+    std.sync.Shared.with_mutex(pool) { mut inner =>
+        inner.dns_threads.push_linear(move t)
+        std.sync.Shared.with(pending) { a => { let _ = a.fetch_add(1u64, .AcqRel) } }
+    }
+}
+
+priv fn reap_shared(p: BoundedPool) {
+    let count = std.sync.Shared.with(p.pending) { a => a.load(.Acquire) }
+    if count != 0 { reap_dns_threads_shared(p.pool, p.pending) }
+}
+
+priv fn acquire_slot_shared(inflight: std.sync.Shared<std.sync.Atomic<u64>>) -> bool {
+    let prev = std.sync.Shared.with(inflight) { a => a.fetch_add(1u64, .AcqRel) }
+    if prev >= DNS_MAX_INFLIGHT {
+        std.sync.Shared.with(inflight) { a => { let _ = a.fetch_sub(1u64, .AcqRel) } }
+        false
+    } else {
+        true
+    }
+}
+
+priv fn resolve_bounded_shared(p: BoundedPool, host: str, port: u16, deadline_ms: u64) -> std.sys.SocketAddr needs { bs3blk.BootClock, std.sys.Dns, std.sys.Threads } fails { Broken } {
+    let parsed = try std.sys.SocketAddr.parse_ip(host, port)
+    if parsed is .Ok(a) { return a }
+    if host.len() == 9 && std.text.ascii_lower_str(host) == "localhost" {
+        let local = try std.sys.SocketAddr.parse_ip("127.0.0.1", port)
+        if local is .Ok(a) { return a }
+    }
+    let key = "${host}:$port"
+    let now = now_boot_ms()?
+    if now >= deadline_ms { fail gone("the deadline passed") }
+    let cached = cached_addr_shared(p.pool, key.clone(), now)
+    if cached is .Some(a) { return a }
+    reap_shared(p)
+    if !acquire_slot_shared(p.inflight) { fail gone("too many DNS lookups are in flight") }
+    let inflight = std.sync.Shared.share(p.inflight)
+    let (thread, maybe_reply) = bounded_dns_attempt(host, deadline_ms, move inflight)?
+    add_thread_shared(p.pool, p.pending, move thread)
+    let .Some(r) = maybe_reply else {
+        fail gone("the server's name didn't resolve in time")
+    }
+    let finished = now_boot_ms()?
+    if finished >= deadline_ms {
+        fail gone("the server's name didn't resolve in time")
+    }
+    if !r.ok { fail gone("can't resolve the server's name") }
+    let found = try std.sys.SocketAddr.from_dns(r.addrs, port)
+    let .Ok(addrs) = found else {
+        fail gone("the server's name resolved to a bad address")
+    }
+    let .Some(addr) = addrs.get_cloned(0) else {
+        fail gone("the server's name has no address")
+    }
+    cache_addr_shared(p.pool, key, addr, finished)
+    addr
+}
+
+priv fn pooled_shared(p: BoundedPool, c: base.HttpCall, deadline_ms: u64) -> base.HttpReply needs { bs3blk.BootClock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Threads, std.os.Libc } fails { base.Unreachable } {
+    try {
+        let t = target(c.url)?
+        let request = request_head(c, t.path)?
+        let head_only = c.head.method == "HEAD"
+        let condition = has_header(c.head.headers, "if-match") || has_header(c.head.headers, "if-none-match")
+        let can_retry = (c.head.method == "GET" || c.head.method == "HEAD") && !condition
+        let target_key = "${t.name}:${t.port}"
+        let reuse = take_idle_shared(p.pool, target_key.clone(), now_boot_ms()?)
+        loop {
+            let fresh = reuse.is_none()
+            let conn = match reuse.take() {
+                .Some(x) => x,
+                .None => {
+                    let addr = resolve_bounded_shared(p, t.name, t.port, deadline_ms)?
+                    let dialed = try dial(addr, deadline_ms)
+                    match dialed {
+                        .Ok(x) => x,
+                        .Err(e) => {
+                            clear_addrs_shared(p.pool)
+                            fail e
+                        }
+                    }
+                }
+            }
+            let done: Result<(base.HttpReply, bool), Broken> = try {
+                Result.Ok(exchange(mut conn, request.view_of(), c.body, head_only, deadline_ms)?)
+            } catch {
+                Broken { why, early } => Result.Err(Broken { why, early }),
+            }
+            match done {
+                .Ok((reply, keep)) => {
+                    let after = now_boot_ms()?
+                    if after > deadline_ms {
+                        Conn.drop(move conn)
+                        fail Broken { why: "CLOCK_BOOTTIME deadline exceeded", early: false }
+                    }
+                    if keep {
+                        conn.used_ms = after
+                        let over = return_idle_shared(p.pool, target_key.clone(), move conn)
+                        if over is .Some(x) { Conn.drop(move x) }
+                    } else {
+                        Conn.drop(move conn)
+                    }
+                    return reply
+                },
+                .Err(e) => {
+                    Conn.drop(move conn)
+                    if !fresh && can_retry && e.early && budget_left(deadline_ms) { continue }
+                    fail e
+                }
+            }
+        }
+    } catch {
+        Broken { why, .. } => fail base.Unreachable { why }
+    }
+}
+
+priv fn call_https_shared(p: BoundedPool, c: base.HttpCall, deadline_ms: u64) -> base.HttpReply needs { bs3blk.BootClock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, tls.Tls, std.sys.Threads } fails { base.Unreachable } {
+    let t = try { target(c.url)? } catch {
+        Broken { why, .. } => fail base.Unreachable { why },
+    }
+    let addr = try { resolve_bounded_shared(p, t.name, t.port, deadline_ms)? } catch {
+        Broken { why, .. } => fail base.Unreachable { why },
+    }
+    let now = try { boottime_ms()? } catch {
+        _ => fail base.Unreachable { why: "clock failed" },
+    }
+    if now >= deadline_ms { fail base.Unreachable { why: "the deadline passed" } }
+    let rem = deadline_ms - now
+    let method = match c.head.method {
+        "GET" => http.Method.Get,
+        "HEAD" => http.Method.Head,
+        "PUT" => http.Method.Put,
+        "POST" => http.Method.Post,
+        "DELETE" => http.Method.Delete,
+        _ => fail base.Unreachable { why: "unknown method" },
+    }
+    let req = try {
+        let built = http.ClientRequest.new(method, c.url).with_max_response_bytes(MAX_RESP_BYTES)
+        built = (move built).with_timeout(http.ClientTimeout { connect_ms: std.num.min(rem, 10_000), headers_ms: rem, total_ms: rem, idle_ms: rem })
+        for h in c.head.headers {
+            if h.0 != "host" { built = (move built).with_added_header(h.0, h.1)? }
+        }
+        if !c.body.is_empty() || method == http.Method.Put || method == http.Method.Post {
+            built = (move built).with_bytes_body(c.body.clone())
+        }
+        built
+    } catch {
+        _ => fail base.Unreachable { why: "a header can't be sent" },
+    }
+    let ip = std.sys.SocketAddr.ip(addr).text()
+    let a: http.ClientResponse = provide { PinnedLookup(ip), http.Client.Reactor(https_config()) } {
+        try {
+            http.Client.execute(req)?
+        } catch {
+            http.ClientError.Request { kind, .. } => fail base.Unreachable { why: "$kind" },
+            http.ClientError.Response { kind, .. } => fail base.Unreachable { why: "$kind" },
+        }
+    }
+    let status = a.status.to_u32()
+    if status < 100 || status > 599 {
+        fail base.Unreachable { why: "invalid HTTP status" }
+    }
+    let headers: Vec<(str, str)> = []
+    let head_sum: u64 = 0
+    let cl_count: u64 = 0
+    for h in a.headers.entries() {
+        let raw_value = h.value.view_of()
+        head_sum += h.name.len() + raw_value.len() + 4
+        if head_sum > HEAD_MAX { fail base.Unreachable { why: "the headers are too large" } }
+        let name = std.text.ascii_lower_str(h.name).clone()
+        if name == "content-length" {
+            cl_count += 1
+            if cl_count > 1 { fail base.Unreachable { why: "duplicate content-length" } }
+            if !valid_content_length_bytes(raw_value) { fail base.Unreachable { why: "a bad length" } }
+        } else if name == "etag" {
+            if !valid_etag_raw_bytes(raw_value) { fail base.Unreachable { why: "invalid ETag header bytes" } }
+        }
+        headers.push((name, std.text.from_utf8_lossy(raw_value)))
+    }
+    if a.body.len() > MAX_RESP_BYTES {
+        fail base.Unreachable { why: "the answer is too large" }
+    }
+    let after = try { boottime_ms()? } catch {
+        _ => fail base.Unreachable { why: "clock failed" },
+    }
+    if after > deadline_ms {
+        fail base.Unreachable { why: "CLOCK_BOOTTIME deadline exceeded" }
+    }
+    let http.ClientResponse { body, .. } = move a
+    base.HttpReply { status, headers, body: move body }
+}
+
+priv fn outbound_call_shared(p: BoundedPool, c: base.HttpCall) -> base.HttpReply needs { bs3blk.BootClock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, tls.Tls, std.sys.Threads, std.os.Libc } fails { base.Unreachable } {
+    if c.timeout_ms == 0 { fail base.Unreachable { why: "timeout_ms must be positive" } }
+    let now = try { boottime_ms()? } catch {
+        BlkErr { .. } => fail base.Unreachable { why: "clock failed" }
+    }
+    if c.timeout_ms > std.u64.MAX - now { fail base.Unreachable { why: "timeout overflow" } }
+    let deadline_ms = now + c.timeout_ms
+    let reply = if c.url.starts_with("http://") {
+        pooled_shared(p, c, deadline_ms)?
+    } else if c.url.starts_with("https://") {
+        call_https_shared(p, c, deadline_ms)?
+    } else {
+        fail base.Unreachable { why: "unsupported URL scheme" }
+    }
+    if past_deadline_message(deadline_ms) is .Some(why) {
+        fail base.Unreachable { why }
+    }
+    reply
+}
+
+/// Bundle: bounded DNS helpers, shared connection pool state, and the HTTP client layer.
+pub layer Outbound.BoundedShared(move p: BoundedPool): base.Outbound, BoundedDns, PoolState needs { bs3blk.BootClock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, tls.Tls, std.sys.Threads, std.os.Libc } {
+    defer BoundedPool.close(move p)
+    fn attempt(host: str, deadline_ms: u64, move inflight: std.sync.Shared<std.sync.Atomic<u64>>) -> (std.sys.Thread<()>, Option<DnsReply>) fails { Broken } {
+        bounded_dns_attempt(host, deadline_ms, move inflight)?
+    }
+    fn take_idle(key: str, now: u64) -> Option<Conn> { take_idle_shared(p.pool, key, now) }
+    fn return_idle(key: str, move conn: Conn) -> Option<Conn> { return_idle_shared(p.pool, key, move conn) }
+    fn cached_addr(key: str, now: u64) -> Option<std.sys.SocketAddr> { cached_addr_shared(p.pool, key, now) }
+    fn cache_addr(key: str, addr: std.sys.SocketAddr, at_ms: u64) { cache_addr_shared(p.pool, key, addr, at_ms) }
+    fn clear_addrs() { clear_addrs_shared(p.pool) }
+    fn add_thread(move t: std.sys.Thread<()>) { add_thread_shared(p.pool, p.pending, move t) }
+    fn reap() { reap_shared(p) }
+    fn acquire_slot() -> bool { acquire_slot_shared(p.inflight) }
+    fn share_inflight() -> std.sync.Shared<std.sync.Atomic<u64>> { std.sync.Shared.share(p.inflight) }
+    fn call(c: base.HttpCall) -> base.HttpReply fails { base.Unreachable } {
+        outbound_call_shared(p, c)?
+    }
+}

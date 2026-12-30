@@ -2,6 +2,7 @@
    Zero external C library dependencies. */
 #define _GNU_SOURCE
 #include <errno.h>
+#include <poll.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
@@ -90,6 +91,29 @@ int bs3_csi_unix_accept(int listen_fd) {
         conn = accept4(listen_fd, NULL, NULL, SOCK_CLOEXEC);
     } while (conn < 0 && errno == EINTR);
     return conn;
+}
+
+/* Polls `listen_fd` for up to `timeout_ms` and accepts one connection.
+   Returns >= 0 fd, or -1 with errno EAGAIN on timeout, EINTR on signal, or
+   the accept error. */
+int bs3_csi_unix_accept_timeout(int listen_fd, int timeout_ms) {
+    struct pollfd pfd;
+    pfd.fd = listen_fd;
+    pfd.events = POLLIN;
+    pfd.revents = 0;
+    int rc = poll(&pfd, 1, timeout_ms);
+    if (rc < 0) {
+        return -1;
+    }
+    if (rc == 0) {
+        errno = EAGAIN;
+        return -1;
+    }
+    if (pfd.revents & (POLLIN | POLLERR | POLLHUP | POLLNVAL)) {
+        return bs3_csi_unix_accept(listen_fd);
+    }
+    errno = EAGAIN;
+    return -1;
 }
 
 /* Unlinks `path` only if it exists and is a socket. */
