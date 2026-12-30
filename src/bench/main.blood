@@ -1,7 +1,7 @@
 namespace bench
 
 fn usage(code: u8) -> u8 needs { std.sys.Stdio } {
-    out("usage: bench <loadgen|aiload|slow|fuse|upload-ref|report|chart> [flags]")
+    out("usage: bench <loadgen|aiload|slow|fuse|upload-ref|report|chart|block> [flags]")
     out("  loadgen      concurrent HTTP/1.1 keep-alive SigV4 S3 load generator")
     out("  aiload       AI trace generator/replayer (gen|replay|null)")
     out("  slow         slow-client / backpressure benchmark")
@@ -9,11 +9,12 @@ fn usage(code: u8) -> u8 needs { std.sys.Stdio } {
     out("  upload-ref   minimal upload server: MD5, CRC32/64, 8+4 coding, synced writes")
     out("  report       Markdown tables from a run.sh output directory")
     out("  chart        draws the README comparison SVG")
+    out("  block        block device / NBD benchmark (nbd|dev)")
     out("Run `bench <command> --help` for its flags.")
     code
 }
 
-pub fn main() -> u8 needs { std.sys.Host } {
+pub fn main() -> u8 needs { std.sys.Host, std.os.Libc } {
     let args = std.os.args()
     if args.is_empty() { return usage(2) }
     let cmd = args[0]
@@ -25,6 +26,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
     if cmd == "upload-ref" { return provide { std.sys.Threads.Live } { upload_ref_main(args[1..]) } }
     if cmd == "report" { return report_main(args[1..]) }
     if cmd == "chart" { return chart_main(args[1..]) }
+    if cmd == "block" { return provide { std.sys.Threads.Live } { block_main(args[1..]) } }
     std.sys.Stdio.eprintln("bench: unknown command $cmd")
     usage(2)
 }

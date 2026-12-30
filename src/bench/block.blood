@@ -1,0 +1,1138 @@
+namespace bench
+
+/// Failure from the block benchmark wire or filesystem path.
+priv struct Fail { why: str }
+
+priv const BLK_PATTERN_LEN: u64 = 262144
+
+@derive(Copy, Eq)
+priv enum Phase {
+    SeqWrite
+    SeqRead
+    RandRead4k
+    RandWrite4k
+    Mixed
+    Rmw
+    Trim
+    WriteZeroes
+}
+
+priv fn phase_name(p: Phase) -> str {
+    match p {
+        Phase.SeqWrite => "seq-write-256k",
+        Phase.SeqRead => "seq-read-256k",
+        Phase.RandRead4k => "rand-read-4k",
+        Phase.RandWrite4k => "rand-write-4k",
+        Phase.Mixed => "mixed-70-30-4k",
+        Phase.Rmw => "rmw-4k-stride",
+        Phase.Trim => "trim-256k",
+        Phase.WriteZeroes => "write-zeroes-256k",
+    }
+}
+
+priv fn is_known_phase(name: str) -> bool {
+    name == "seq-write-256k" || name == "seq-read-256k" || name == "rand-read-4k" ||
+        name == "rand-write-4k" || name == "mixed-70-30-4k" || name == "rmw-4k-stride" ||
+        name == "trim-256k" || name == "write-zeroes-256k"
+}
+
+priv fn phase_selected(only: str, p: Phase) -> bool {
+    if only.trim().is_empty() { return true }
+    let want = phase_name(p)
+    for tok in only.split(",") {
+        if tok.trim() == want { return true }
+    }
+    false
+}
+
+priv fn phase_is_write(p: Phase) -> bool {
+    match p {
+        Phase.SeqWrite => true,
+        Phase.SeqRead => false,
+        Phase.RandRead4k => false,
+        Phase.RandWrite4k => true,
+        Phase.Mixed => true,
+        Phase.Rmw => true,
+        Phase.Trim => true,
+        Phase.WriteZeroes => true,
+    }
+}
+
+priv fn phase_bs(cfg: PhaseCfg, p: Phase) -> u64 {
+    match p {
+        Phase.SeqWrite => cfg.chunk_size,
+        Phase.SeqRead => cfg.chunk_size,
+        Phase.RandRead4k => 4096,
+        Phase.RandWrite4k => 4096,
+        Phase.Mixed => 4096,
+        Phase.Rmw => 4096,
+        Phase.Trim => cfg.chunk_size,
+        Phase.WriteZeroes => cfg.chunk_size,
+    }
+}
+
+@derive(Copy)
+priv struct PhaseCfg {
+    conns: u64
+    qd: u64
+    ws: u64
+    ops: u64
+    chunk_kb: u64
+    chunk_size: u64
+    fua: bool
+    read_only: bool
+    verify_read: bool
+}
+
+@derive(Copy)
+priv struct Xs { state: u64 }
+
+priv fn Xs.seeded(seed: u64) -> Xs {
+    Xs { state: if seed == 0 { 0x9e37_79b9_7f4a_7c15 } else { seed } }
+}
+
+@overflow(wrap)
+priv fn Xs.next(mut r: Xs) -> u64 {
+    let x = r.state
+    x = x ^ (x << 13)
+    x = x ^ (x >> 7)
+    x = x ^ (x << 17)
+    r.state = x
+    x
+}
+
+priv fn Xs.below(mut r: Xs, n: u64) -> u64 {
+    if n == 0 { 0 } else { r.next() % n }
+}
+
+@overflow(wrap)
+priv fn phase_worker_seed(p: Phase, w: u64) -> u64 {
+    let base: u64 = match p {
+        Phase.SeqWrite => 0x11,
+        Phase.SeqRead => 0x22,
+        Phase.RandRead4k => 0x33,
+        Phase.RandWrite4k => 0x44,
+        Phase.Mixed => 0x55,
+        Phase.Rmw => 0x66,
+        Phase.Trim => 0x77,
+        Phase.WriteZeroes => 0x88,
+    }
+    0x243f_6a88_85a3_08d3 + base * 0x0000_0100_0000_01b3 + (w + 1) * 0x9e37_79b9_7f4a_7c15
+}
+
+@overflow(wrap)
+priv fn rmw_offset(g: u64, ws: u64, chunk_kb: u64) -> u64 {
+    if ws <= 4096 { return 0 }
+    let span = ws - 4096
+    let stride = std.num.max(1, chunk_kb) * 1024
+    let raw = (g * stride + 512) % span
+    raw - (raw % 512)
+}
+
+/// Copies the rotated deterministic pattern at absolute `off` into `dst`.
+priv fn fill_pattern(mut dst: Vec<u8>, chunk: [u8], off: u64, len: u64) {
+    dst.clear()
+    let base = off % BLK_PATTERN_LEN
+    let first = std.num.min(len, BLK_PATTERN_LEN - base)
+    dst.push_bytes(chunk[base..base + first])
+    let left = len - first
+    let done: u64 = 0
+    while done < left {
+        let take = std.num.min(left - done, BLK_PATTERN_LEN)
+        dst.push_bytes(chunk[0..take])
+        done += take
+    }
+}
+
+/// Compares `data` at absolute `off` with the deterministic pattern.
+priv fn verify_pattern(data: [u8], chunk: [u8], off: u64) -> bool {
+    if data.len() == 0 { return true }
+    let base = off % BLK_PATTERN_LEN
+    let first = std.num.min(data.len(), BLK_PATTERN_LEN - base)
+    if data[..first] != chunk[base..base + first] { return false }
+    let at: u64 = first
+    while at < data.len() {
+        let take = std.num.min(data.len() - at, BLK_PATTERN_LEN)
+        if data[at..at + take] != chunk[..take] { return false }
+        at += take
+    }
+    true
+}
+
+priv fn align_ws(raw: u64) -> u64 {
+    if raw >= BLK_PATTERN_LEN { (raw / BLK_PATTERN_LEN) * BLK_PATTERN_LEN } else { (raw / 4096) * 4096 }
+}
+
+priv fn chunk_for(ws: u64) -> u64 {
+    if ws >= BLK_PATTERN_LEN { BLK_PATTERN_LEN } else { ws }
+}
+
+priv fn quantile_us_ns(v: [u64], p: f64) -> f64 {
+    if v.is_empty() { return 0.0 }
+    let idx = (p * v.len().to_f64()).to_u64()
+    let at = if idx >= v.len() { v.len() - 1 } else { idx }
+    v[at].to_f64() / 1000.0
+}
+
+priv struct Accum {
+    ops: u64
+    bytes: u64
+    errors: u64
+    lats: Vec<u64>
+    first_err: str
+}
+
+priv fn Accum.fresh() -> Accum {
+    Accum { ops: 0, bytes: 0, errors: 0, lats: [], first_err: "" }
+}
+
+priv fn acc_add(acc: view std.sync.Shared<std.sync.Mutex<Accum>>, ops: u64, bytes: u64, errors: u64, first: str, move lats: Vec<u64>) {
+    let mine = lats
+    std.sync.Shared.with_mutex(acc) { mut m =>
+        m.ops += ops
+        m.bytes += bytes
+        m.errors += errors
+        if m.first_err.is_empty() && !first.is_empty() { m.first_err = first.clone() }
+        m.lats.append_move(std.mem.take(mut mine))
+    }
+}
+
+priv fn acc_error(acc: view std.sync.Shared<std.sync.Mutex<Accum>>, why: str) {
+    std.sync.Shared.with_mutex(acc) { mut m =>
+        m.errors += 1
+        if m.first_err.is_empty() { m.first_err = why.clone() }
+    }
+}
+
+priv struct PhaseReport {
+    ops: u64
+    bytes: u64
+    errors: u64
+    seconds: f64
+    lats: Vec<u64>
+    first_err: str
+}
+
+priv fn emit_phase(label: str, mode: str, p: Phase, cfg: PhaseCfg, qd_out: u64, bs: u64, move rep: PhaseReport) needs { std.sys.Stdio } {
+    let sorted = rep.lats
+    sorted.sort()
+    let el = rep.seconds
+    let mb_per_s = if el > 0.0 { rep.bytes.to_f64() / 1e6 / el } else { 0.0 }
+    let ops_per_s = if el > 0.0 { rep.ops.to_f64() / el } else { 0.0 }
+    let p50 = quantile_us_ns(sorted.view_of(), 0.5)
+    let p95 = quantile_us_ns(sorted.view_of(), 0.95)
+    let p99 = quantile_us_ns(sorted.view_of(), 0.99)
+    let p999 = quantile_us_ns(sorted.view_of(), 0.999)
+    let j = Json.new()
+    j.open()
+    j.str("label", label)
+    j.str("mode", mode)
+    j.str("op", phase_name(p))
+    j.u64("conns", cfg.conns)
+    j.u64("qd", qd_out)
+    j.u64("bs", bs)
+    j.u64("bytes", rep.bytes)
+    j.u64("ops", rep.ops)
+    j.f64("seconds", el, 6)
+    j.f64("mb_per_s", mb_per_s, 6)
+    j.f64("ops_per_s", ops_per_s, 6)
+    j.f64("p50_us", p50, 3)
+    j.f64("p95_us", p95, 3)
+    j.f64("p99_us", p99, 3)
+    j.f64("p999_us", p999, 3)
+    j.u64("errors", rep.errors)
+    j.close()
+    out(j.take())
+    let line = ""
+    line.push(pad_right(label, 16))
+    line.push(" ")
+    line.push(pad_right(mode, 4))
+    line.push(" ")
+    line.push(pad_right(phase_name(p), 17))
+    line.push(" ")
+    line.push(pad_left("${cfg.conns}", 5))
+    line.push(" ")
+    line.push(pad_left("$qd_out", 3))
+    line.push(" ")
+    line.push(pad_left("$bs", 7))
+    line.push(" ")
+    line.push(pad_left("${rep.ops}", 8))
+    line.push(" ")
+    line.push(pad_left("${rep.bytes}", 9))
+    line.push(" ")
+    line.push(pad_left(f64_text(el, 3), 8))
+    line.push(" ")
+    line.push(pad_left(f64_text(mb_per_s, 1), 9))
+    line.push(" ")
+    line.push(pad_left(f64_text(ops_per_s, 0), 10))
+    line.push(" ")
+    line.push(pad_left(f64_text(p50, 1), 8))
+    line.push(" ")
+    line.push(pad_left(f64_text(p95, 1), 8))
+    line.push(" ")
+    line.push(pad_left(f64_text(p99, 1), 8))
+    line.push(" ")
+    line.push(pad_left(f64_text(p999, 1), 8))
+    line.push(" ")
+    line.push(pad_left("${rep.errors}", 6))
+    err_line(line)
+}
+
+priv fn print_header() needs { std.sys.Stdio } {
+    err_line("label            mode op                conns  qd      bs      ops     bytes     secs      MB/s      ops/s    p50us    p95us    p99us   p999us   errs")
+}
+
+// ---------------------------------------------------------------------------
+// NBD wire client
+// ---------------------------------------------------------------------------
+
+priv fn wire_close(fd: i32) needs { std.sys.Net } {
+    if fd >= 0 { std.sys.Net.close_quiet(std.os.from_raw(fd)) }
+}
+
+priv fn wire_send2(fd: i32, head: [u8], body: [u8]) needs { std.sys.Net } fails { Fail } {
+    let head_len = head.len()
+    let total = head_len + body.len()
+    let at: u64 = 0
+    while at < total {
+        let f = std.os.from_raw(fd)
+        let r = try {
+            if at < head_len { std.sys.Net.send_vectored2(f, head[at..], body)? }
+            else { std.sys.Net.send_vectored2(f, body[at - head_len..], [])? }
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                let _ = std.os.into_raw(move f)
+                fail Fail { why: "NBD send failed: ${kind.message()}" }
+            }
+        }
+        let _ = std.os.into_raw(move f)
+        if r == 0 { fail Fail { why: "NBD send returned zero" } }
+        at += r
+    }
+}
+
+priv fn wire_recv_exact(fd: i32, mut buf: std.bytes.Bytes, len: u64) needs { std.sys.Net } fails { Fail } {
+    while buf.len() < len {
+        let f = std.os.from_raw(fd)
+        let want = len - buf.len()
+        let got = try {
+            std.sys.Net.recv_upto(f, mut buf, want)?
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                let _ = std.os.into_raw(move f)
+                fail Fail { why: "NBD recv failed: ${kind.message()}" }
+            }
+        }
+        let _ = std.os.into_raw(move f)
+        if got == 0 { fail Fail { why: "NBD connection closed" } }
+    }
+}
+
+@derive(Copy)
+priv struct NbdEnd {
+    fd: i32
+    export_size: u64
+    tflags: u16
+}
+
+priv fn nbd_handshake(fd: i32, export_name: str) -> (u64, u16) needs { std.sys.Net } fails { Fail } {
+    let g = std.bytes.Bytes.new()
+    wire_recv_exact(fd, mut g, 18)?
+    let gv = g.view_of()
+    if std.bytes.load_u64_be(gv, 0) != nbd.NBDMAGIC {
+        fail Fail { why: "NBD greeting bad first magic" }
+    }
+    if std.bytes.load_u64_be(gv, 8) != nbd.IHAVEOPT {
+        fail Fail { why: "NBD greeting bad IHAVEOPT magic" }
+    }
+    let sflags = std.bytes.load_u16_be(gv, 16)
+    if (sflags & nbd.NBD_FLAG_FIXED_NEWSTYLE) == 0 {
+        fail Fail { why: "NBD server does not support fixed newstyle" }
+    }
+
+    let head = std.bytes.Bytes.with_capacity(64)
+    let body = std.bytes.Bytes.with_capacity(256)
+    head.push_u32_be(nbd.NBD_FLAG_C_FIXED_NEWSTYLE | nbd.NBD_FLAG_C_NO_ZEROES)
+    wire_send2(fd, head.view_of(), [])?
+
+    head.clear()
+    body.clear()
+    body.push_u32_be(export_name.len().to_u32())
+    body.push_str(export_name)
+    body.push_u16_be(1)
+    body.push_u16_be(nbd.INFO_EXPORT)
+    head.push_u64_be(nbd.IHAVEOPT)
+    head.push_u32_be(nbd.OPT_GO)
+    head.push_u32_be(body.len().to_u32())
+    wire_send2(fd, head.view_of(), body.view_of())?
+
+    let export_size: u64 = 0
+    let tflags: u16 = 0
+    let got_export = false
+    let rep = std.bytes.Bytes.with_capacity(64)
+    let payload = std.bytes.Bytes.with_capacity(256)
+    loop {
+        rep.clear()
+        wire_recv_exact(fd, mut rep, 20)?
+        let rv = rep.view_of()
+        if std.bytes.load_u64_be(rv, 0) != nbd.REP_MAGIC {
+            fail Fail { why: "NBD option reply bad magic" }
+        }
+        let opt = std.bytes.load_u32_be(rv, 8)
+        let typ = std.bytes.load_u32_be(rv, 12)
+        let plen = std.bytes.load_u32_be(rv, 16).to_u64()
+        payload.clear()
+        if plen > 0 { wire_recv_exact(fd, mut payload, plen)? }
+        if opt != nbd.OPT_GO {
+            fail Fail { why: "NBD option reply for unexpected option $opt" }
+        }
+        if typ == nbd.REP_INFO {
+            let pv = payload.view_of()
+            if pv.len() >= 12 && std.bytes.load_u16_be(pv, 0) == nbd.INFO_EXPORT {
+                export_size = std.bytes.load_u64_be(pv, 2)
+                tflags = std.bytes.load_u16_be(pv, 10)
+                got_export = true
+            }
+        } else if typ == nbd.REP_ACK {
+            break
+        } else if (typ & 0x8000_0000) != 0 {
+            let msg = std.text.from_utf8_lossy(payload.view_of())
+            fail Fail { why: "NBD option error: $msg" }
+        }
+    }
+    if !got_export || export_size == 0 {
+        fail Fail { why: "NBD server did not report export size" }
+    }
+    (export_size, tflags)
+}
+
+priv fn nbd_connect(unix_path: str, tcp_addr: str, export_name: str) -> NbdEnd needs { std.os.Libc, std.sys.Net } fails { Fail } {
+    let fd: i32 = -1
+    if !unix_path.is_empty() {
+        let f = try {
+            std.os.unix_connect(unix_path)?
+        } catch {
+            std.os.Errno { code } => fail Fail { why: "unix connect $unix_path failed (errno $code)" }
+        }
+        fd = std.os.into_raw(move f)
+    } else {
+        let (host, port) = colon_split_addr(tcp_addr)
+        let sa = std.sys.SocketAddr.parse_ip(host, port) catch {
+            std.Malformed { .. } => fail Fail { why: "bad tcp address $tcp_addr" }
+        }
+        let f = try {
+            std.sys.Net.connect(sa, .Some(std.os.Timespec { sec: 10, nsec: 0 }))?
+        } catch {
+            std.sys.IoError { kind, .. } => fail Fail { why: "tcp connect $tcp_addr failed: ${kind.message()}" }
+        }
+        fd = std.os.into_raw(move f)
+    }
+    let ans = nbd_handshake(fd, export_name) catch {
+        Fail { why } => {
+            wire_close(fd)
+            fail Fail { why }
+        }
+    }
+    NbdEnd { fd, export_size: ans.0, tflags: ans.1 }
+}
+
+priv fn nbd_disconnect(fd: i32) needs { std.sys.Net } {
+    let h = std.bytes.Bytes.with_capacity(28)
+    h.push_u32_be(nbd.REQUEST_MAGIC)
+    h.push_u16_be(0)
+    h.push_u16_be(nbd.CMD_DISC)
+    h.push_u64_be(0)
+    h.push_u64_be(0)
+    h.push_u32_be(0)
+    let ok = try { wire_send2(fd, h.view_of(), [])?; true } catch { Fail { .. } => false }
+    let _ = ok
+    wire_close(fd)
+}
+
+@derive(Copy)
+priv struct Inflight {
+    handle: u64
+    cmd: u16
+    len: u64
+    off: u64
+    sent_ns: u64
+    verify: bool
+    sample: bool
+}
+
+priv struct Pipe {
+    fd: i32
+    qd: u64
+    ops: u64
+    bytes: u64
+    errors: u64
+    first_err: str
+    lats: Vec<u64>
+    inflight: Vec<Inflight>
+    head: std.bytes.Bytes
+    hdr: std.bytes.Bytes
+    payload: std.bytes.Bytes
+    next_handle: u64
+}
+
+priv fn pipe_blank(fd: i32) -> Pipe {
+    Pipe {
+        fd,
+        qd: 0,
+        ops: 0,
+        bytes: 0,
+        errors: 0,
+        first_err: "",
+        lats: [],
+        inflight: [],
+        head: std.bytes.Bytes.new(),
+        hdr: std.bytes.Bytes.new(),
+        payload: std.bytes.Bytes.new(),
+        next_handle: 1,
+    }
+}
+
+priv fn pipe_note(mut p: Pipe, msg: str) {
+    p.errors += 1
+    if p.first_err.is_empty() { p.first_err = msg.clone() }
+}
+
+priv fn send_op(mut p: Pipe, cmd: u16, flags: u16, off: u64, len: u64, payload: [u8], verify: bool, sample: bool) needs { std.sys.Net, std.sys.Clock } fails { Fail } {
+    let h = p.next_handle
+    p.next_handle += 1
+    p.head.clear()
+    p.head.push_u32_be(nbd.REQUEST_MAGIC)
+    p.head.push_u16_be(flags)
+    p.head.push_u16_be(cmd)
+    p.head.push_u64_be(h)
+    p.head.push_u64_be(off)
+    p.head.push_u32_be(len.to_u32())
+    let sent = now_ns()
+    wire_send2(p.fd, p.head.view_of(), payload)?
+    p.inflight.push(Inflight { handle: h, cmd, len, off, sent_ns: sent, verify, sample })
+}
+
+priv fn drain_one(mut p: Pipe, chunk: [u8]) needs { std.sys.Net, std.sys.Clock } fails { Fail } {
+    p.hdr.clear()
+    wire_recv_exact(p.fd, mut p.hdr, 16)?
+    let hv = p.hdr.view_of()
+    if std.bytes.load_u32_be(hv, 0) != nbd.SIMPLE_REPLY_MAGIC {
+        fail Fail { why: "NBD reply bad magic" }
+    }
+    let status = std.bytes.load_u32_be(hv, 4)
+    let handle = std.bytes.load_u64_be(hv, 8)
+    let found = p.inflight.len()
+    let i: u64 = 0
+    while i < p.inflight.len() {
+        if p.inflight[i].handle == handle { found = i; break }
+        i += 1
+    }
+    if found >= p.inflight.len() { fail Fail { why: "NBD reply for unknown handle" } }
+    let item = p.inflight.remove_copy(found) catch {
+        std.NotFound { .. } => fail Fail { why: "NBD reply for unknown handle" }
+    }
+    if item.cmd == nbd.CMD_READ && status == 0 {
+        p.payload.clear()
+        wire_recv_exact(p.fd, mut p.payload, item.len)?
+        if item.verify && !verify_pattern(p.payload.view_of(), chunk, item.off) {
+            pipe_note(mut p, "read payload pattern mismatch")
+        }
+    }
+    if status != 0 {
+        pipe_note(mut p, "NBD command status $status")
+    }
+    if item.cmd != nbd.CMD_FLUSH {
+        p.ops += 1
+        if status == 0 { p.bytes += item.len }
+    }
+    let now = now_ns()
+    let dt = if now > item.sent_ns { now - item.sent_ns } else { 0 }
+    if item.sample { p.lats.push(dt) }
+}
+
+priv fn nbd_run_phase(fd: i32, phase: Phase, w: u64, cfg: PhaseCfg) -> Pipe needs { std.sys.Net, std.sys.Clock } fails { Fail } {
+    let chunk = loadgen_body(3, BLK_PATTERN_LEN)
+    let p = Pipe {
+        fd,
+        qd: cfg.qd,
+        ops: 0,
+        bytes: 0,
+        errors: 0,
+        first_err: "",
+        lats: Vec.with_capacity<u64>(1024),
+        inflight: Vec.with_capacity<Inflight>(cfg.qd),
+        head: std.bytes.Bytes.with_capacity(64),
+        hdr: std.bytes.Bytes.with_capacity(16),
+        payload: std.bytes.Bytes.with_capacity(BLK_PATTERN_LEN),
+        next_handle: 1,
+    }
+    let seq = phase == Phase.SeqWrite || phase == Phase.SeqRead || phase == Phase.Trim || phase == Phase.WriteZeroes
+    let total_ops = if seq { cfg.ws / cfg.chunk_size } else { cfg.ops }
+    let total_chunks = cfg.ws / cfg.chunk_size
+    let start_chunk = if seq { total_chunks * w / cfg.conns } else { 0 }
+    let end_chunk = if seq { total_chunks * (w + 1) / cfg.conns } else { 0 }
+    let my_ops = if seq {
+        end_chunk - start_chunk
+    } else {
+        let base = cfg.ops / cfg.conns
+        let extra = cfg.ops % cfg.conns
+        if w < extra { base + 1 } else { base }
+    }
+    let stride = if total_ops <= 200_000 { 1 } else { (total_ops + 199_999) / 200_000 }
+    let blocks4k = std.num.max(1, cfg.ws / 4096)
+    let rng = Xs.seeded(phase_worker_seed(phase, w))
+    let wbuf = Vec.with_capacity<u8>(4096)
+
+    let j: u64 = 0
+    while j < my_ops {
+        if p.inflight.len() >= cfg.qd { drain_one(mut p, chunk)? }
+        let sample = (j % stride) == 0
+        let cmd: u16 = nbd.CMD_READ
+        let flags: u16 = 0
+        let off: u64 = 0
+        let len: u64 = 0
+        let verify = false
+        let rotated = false
+        if seq {
+            off = (start_chunk + j) * cfg.chunk_size
+            len = cfg.chunk_size
+            if phase == Phase.SeqWrite {
+                cmd = nbd.CMD_WRITE
+                if cfg.fua { flags = nbd.CMD_FLAG_FUA }
+            } else if phase == Phase.SeqRead {
+                cmd = nbd.CMD_READ
+                verify = cfg.verify_read
+            } else if phase == Phase.Trim {
+                cmd = nbd.CMD_TRIM
+            } else {
+                cmd = nbd.CMD_WRITE_ZEROES
+            }
+        } else if phase == Phase.RandRead4k {
+            cmd = nbd.CMD_READ
+            len = 4096
+            off = rng.below(blocks4k) * 4096
+        } else if phase == Phase.RandWrite4k {
+            cmd = nbd.CMD_WRITE
+            len = 4096
+            off = rng.below(blocks4k) * 4096
+            if cfg.fua { flags = nbd.CMD_FLAG_FUA }
+        } else if phase == Phase.Mixed {
+            let pick = rng.next() % 100
+            len = 4096
+            off = rng.below(blocks4k) * 4096
+            if pick < 70 {
+                cmd = nbd.CMD_READ
+            } else {
+                cmd = nbd.CMD_WRITE
+                if cfg.fua { flags = nbd.CMD_FLAG_FUA }
+            }
+        } else {
+            cmd = nbd.CMD_WRITE
+            len = 4096
+            off = rmw_offset(w + j * cfg.conns, cfg.ws, cfg.chunk_kb)
+            if cfg.fua { flags = nbd.CMD_FLAG_FUA }
+            rotated = true
+        }
+        if cmd == nbd.CMD_WRITE {
+            if seq {
+                send_op(mut p, cmd, flags, off, len, chunk[..len], verify, sample)?
+            } else if rotated {
+                fill_pattern(mut wbuf, chunk, off, len)
+                send_op(mut p, cmd, flags, off, len, wbuf.view_of(), verify, sample)?
+            } else {
+                let base = off % BLK_PATTERN_LEN
+                send_op(mut p, cmd, flags, off, len, chunk[base..base + len], verify, sample)?
+            }
+        } else {
+            send_op(mut p, cmd, flags, off, len, [], verify, sample)?
+        }
+        j += 1
+    }
+    while p.inflight.len() > 0 { drain_one(mut p, chunk)? }
+    let flush_after = phase_is_write(phase)
+    if flush_after && my_ops > 0 {
+        send_op(mut p, nbd.CMD_FLUSH, 0, 0, 0, [], false, true)?
+        drain_one(mut p, chunk)?
+    }
+    p
+}
+
+priv struct NbdArg {
+    w: u64
+    phase: Phase
+    cfg: PhaseCfg
+    unix_path: str
+    tcp_addr: str
+    export_name: str
+    ready: std.sync.Shared<std.sync.Atomic<u64>>
+    start: std.sync.Shared<std.sync.Atomic<u64>>
+    acc: std.sync.Shared<std.sync.Mutex<Accum>>
+}
+
+priv fn release_nbd_arg(move a: NbdArg) {
+    std.sync.Shared.release_atomic(move a.ready)
+    std.sync.Shared.release_atomic(move a.start)
+    std.sync.Shared.release_mutex(move a.acc)
+}
+
+priv fn nbd_worker_entry(move a: NbdArg) needs { std.os.Libc, std.sys.Net, std.sys.Clock } {
+    let end = nbd_connect(a.unix_path, a.tcp_addr, a.export_name) catch {
+        Fail { why } => {
+            std.sync.Shared.with(a.ready) { r => { let _ = r.fetch_add(1, .SeqCst) } }
+            acc_error(a.acc, why)
+            release_nbd_arg(move a)
+            return
+        }
+    }
+    std.sync.Shared.with(a.ready) { r => { let _ = r.fetch_add(1, .SeqCst) } }
+    while (std.sync.Shared.with(a.start) { s => s.load(.SeqCst) }) == 0 {
+        let _ = 0u64
+    }
+    let p = nbd_run_phase(end.fd, a.phase, a.w, a.cfg) catch {
+        Fail { why } => {
+            acc_error(a.acc, why)
+            pipe_blank(end.fd)
+        }
+    }
+    nbd_disconnect(end.fd)
+    let errors = p.errors
+    let first = p.first_err.clone()
+    let lats = std.mem.take(mut p.lats)
+    acc_add(a.acc, p.ops, p.bytes, errors, first, move lats)
+    release_nbd_arg(move a)
+}
+
+priv fn report_from_acc(acc: view std.sync.Shared<std.sync.Mutex<Accum>>, seconds: f64) -> PhaseReport {
+    let ops: u64 = 0
+    let bytes: u64 = 0
+    let errors: u64 = 0
+    let first: str = ""
+    let lats: Vec<u64> = []
+    let _ = std.sync.Shared.with_mutex(acc) { mut m =>
+        ops = m.ops
+        bytes = m.bytes
+        errors = m.errors
+        first = m.first_err.clone()
+        lats = std.mem.take(mut m.lats)
+    }
+    PhaseReport { ops, bytes, errors, seconds, lats, first_err: first }
+}
+
+priv fn run_nbd_phase(phase: Phase, cfg: PhaseCfg, unix_path: str, tcp_addr: str, export_name: str) -> PhaseReport needs { std.sys.Net, std.sys.Clock, std.sys.Threads, std.os.Libc } {
+    let ready = std.sync.Shared.new_atomic<u64>(0)
+    let start = std.sync.Shared.new_atomic<u64>(0)
+    let acc = std.sync.Shared.new_mutex<Accum>(Accum.fresh())
+    let threads: Vec<std.sys.Thread<()>> = Vec.new_linear<std.sys.Thread<()>>()
+    let spawned: u64 = 0
+    for w in 0..cfg.conns {
+        let arg = NbdArg {
+            w,
+            phase,
+            cfg,
+            unix_path: unix_path.clone(),
+            tcp_addr: tcp_addr.clone(),
+            export_name: export_name.clone(),
+            ready: ready.share(),
+            start: start.share(),
+            acc: acc.share(),
+        }
+        match std.sys.Thread.spawn(arg, .{ stack_bytes: .Some(2 * 1024 * 1024) }, { move a => nbd_worker_entry(move a) }) {
+            .Ok(t) => {
+                threads.push_linear(t)
+                spawned += 1
+            }
+            .Err(e) => {
+                let ea = e.arg
+                acc_error(ea.acc, "thread spawn failed")
+                release_nbd_arg(move ea)
+            }
+        }
+    }
+    while (std.sync.Shared.with(ready) { r => r.load(.SeqCst) }) < spawned {
+        let _ = 0u64
+    }
+    let t0 = now_ns()
+    std.sync.Shared.with(start) { s => s.store(1, .SeqCst) }
+    threads.drain_with { move t => { let _ = std.sys.Thread.join(move t) } }
+    let seconds = (now_ns() - t0).to_f64() / 1e9
+    let rep = report_from_acc(acc, seconds)
+    std.sync.Shared.release_atomic(move ready)
+    std.sync.Shared.release_atomic(move start)
+    std.sync.Shared.release_mutex(move acc)
+    rep
+}
+
+// ---------------------------------------------------------------------------
+// Block device / file benchmark
+// ---------------------------------------------------------------------------
+
+priv fn dev_read_exact(fd: std.os.Fd, off: u64, len: u64, mut buf: std.bytes.Bytes) needs { std.sys.Fs } fails { Fail } {
+    buf.clear()
+    while buf.len() < len {
+        let got = try {
+            std.sys.Fs.read_at(fd, off + buf.len(), len - buf.len(), mut buf)?
+        } catch {
+            std.sys.IoError { kind, .. } => fail Fail { why: "read failed: ${kind.message()}" }
+        }
+        if got == 0 { fail Fail { why: "short read at $off" } }
+    }
+}
+
+priv fn dev_write_all(fd: std.os.Fd, off: u64, data: [u8]) needs { std.sys.Fs } fails { Fail } {
+    let done: u64 = 0
+    while done < data.len() {
+        let n = try {
+            std.sys.Fs.write_at(fd, off + done, data[done..])?
+        } catch {
+            std.sys.IoError { kind, .. } => fail Fail { why: "write failed: ${kind.message()}" }
+        }
+        if n == 0 { fail Fail { why: "short write at $off" } }
+        done += n
+    }
+}
+
+priv fn dev_sync(fd: std.os.Fd) needs { std.sys.Fs } fails { Fail } {
+    try {
+        std.sys.Fs.sync(fd, .Ordered)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail Fail { why: "sync failed: ${kind.message()}" }
+    }
+}
+
+priv fn dev_run_phase(fd: std.os.Fd, phase: Phase, w: u64, cfg: PhaseCfg) -> Accum needs { std.sys.Fs, std.sys.Clock } fails { Fail } {
+    let chunk = loadgen_body(3, BLK_PATTERN_LEN)
+    let st = Accum.fresh()
+    let seq = phase == Phase.SeqWrite || phase == Phase.SeqRead
+    let total_ops = if seq { cfg.ws / cfg.chunk_size } else { cfg.ops }
+    let total_chunks = cfg.ws / cfg.chunk_size
+    let start_chunk = if seq { total_chunks * w / cfg.conns } else { 0 }
+    let end_chunk = if seq { total_chunks * (w + 1) / cfg.conns } else { 0 }
+    let my_ops = if seq {
+        end_chunk - start_chunk
+    } else {
+        let base = cfg.ops / cfg.conns
+        let extra = cfg.ops % cfg.conns
+        if w < extra { base + 1 } else { base }
+    }
+    let stride = if total_ops <= 200_000 { 1 } else { (total_ops + 199_999) / 200_000 }
+    let blocks4k = std.num.max(1, cfg.ws / 4096)
+    let rng = Xs.seeded(phase_worker_seed(phase, w))
+    let buf = std.bytes.Bytes.with_capacity(BLK_PATTERN_LEN)
+    let wbuf = Vec.with_capacity<u8>(4096)
+
+    let j: u64 = 0
+    while j < my_ops {
+        let sample = (j % stride) == 0
+        let is_read = phase == Phase.SeqRead || phase == Phase.RandRead4k ||
+            (phase == Phase.Mixed && (rng.next() % 100) < 70)
+        let len: u64 = if seq { cfg.chunk_size } else { 4096 }
+        let off: u64 = if seq {
+            (start_chunk + j) * cfg.chunk_size
+        } else if phase == Phase.Rmw {
+            rmw_offset(w + j * cfg.conns, cfg.ws, cfg.chunk_kb)
+        } else if phase == Phase.Mixed {
+            rng.below(blocks4k) * 4096
+        } else {
+            rng.below(blocks4k) * 4096
+        }
+        let t0 = now_ns()
+        if is_read {
+            dev_read_exact(fd, off, len, mut buf)?
+            if phase == Phase.SeqRead && cfg.verify_read && !verify_pattern(buf.view_of(), chunk, off) {
+                st.errors += 1
+                if st.first_err.is_empty() { st.first_err = "read payload pattern mismatch" }
+            }
+        } else {
+            if phase == Phase.Rmw {
+                fill_pattern(mut wbuf, chunk, off, len)
+                dev_write_all(fd, off, wbuf.view_of())?
+            } else if seq {
+                dev_write_all(fd, off, chunk[..len])?
+            } else {
+                let base = off % BLK_PATTERN_LEN
+                dev_write_all(fd, off, chunk[base..base + len])?
+            }
+            if cfg.fua { dev_sync(fd)? }
+        }
+        let dt = now_ns() - t0
+        st.ops += 1
+        st.bytes += len
+        if sample { st.lats.push(dt) }
+        j += 1
+    }
+    if phase_is_write(phase) && my_ops > 0 {
+        let t0 = now_ns()
+        dev_sync(fd)?
+        st.lats.push(now_ns() - t0)
+    }
+    st
+}
+
+priv struct DevArg {
+    w: u64
+    phase: Phase
+    cfg: PhaseCfg
+    raw_fd: i32
+    ready: std.sync.Shared<std.sync.Atomic<u64>>
+    start: std.sync.Shared<std.sync.Atomic<u64>>
+    acc: std.sync.Shared<std.sync.Mutex<Accum>>
+}
+
+priv fn release_dev_arg(move a: DevArg) {
+    std.sync.Shared.release_atomic(move a.ready)
+    std.sync.Shared.release_atomic(move a.start)
+    std.sync.Shared.release_mutex(move a.acc)
+}
+
+priv fn dev_worker_entry(move a: DevArg) needs { std.sys.Fs, std.sys.Clock } {
+    let fd = std.os.from_raw(a.raw_fd)
+    std.sync.Shared.with(a.ready) { r => { let _ = r.fetch_add(1, .SeqCst) } }
+    while (std.sync.Shared.with(a.start) { s => s.load(.SeqCst) }) == 0 {
+        let _ = 0u64
+    }
+    let st = dev_run_phase(fd, a.phase, a.w, a.cfg) catch {
+        Fail { why } => {
+            acc_error(a.acc, why)
+            Accum.fresh()
+        }
+    }
+    let _ = std.os.into_raw(move fd)
+    let errors = st.errors
+    let first = st.first_err.clone()
+    let lats = std.mem.take(mut st.lats)
+    acc_add(a.acc, st.ops, st.bytes, errors, first, move lats)
+    release_dev_arg(move a)
+}
+
+priv fn run_dev_phase(phase: Phase, cfg: PhaseCfg, raw_fd: i32) -> PhaseReport needs { std.sys.Fs, std.sys.Clock, std.sys.Threads } {
+    let ready = std.sync.Shared.new_atomic<u64>(0)
+    let start = std.sync.Shared.new_atomic<u64>(0)
+    let acc = std.sync.Shared.new_mutex<Accum>(Accum.fresh())
+    let threads: Vec<std.sys.Thread<()>> = Vec.new_linear<std.sys.Thread<()>>()
+    let spawned: u64 = 0
+    for w in 0..cfg.conns {
+        let arg = DevArg {
+            w,
+            phase,
+            cfg,
+            raw_fd,
+            ready: ready.share(),
+            start: start.share(),
+            acc: acc.share(),
+        }
+        match std.sys.Thread.spawn(arg, .{ stack_bytes: .Some(2 * 1024 * 1024) }, { move a => dev_worker_entry(move a) }) {
+            .Ok(t) => {
+                threads.push_linear(t)
+                spawned += 1
+            }
+            .Err(e) => {
+                let ea = e.arg
+                acc_error(ea.acc, "thread spawn failed")
+                release_dev_arg(move ea)
+            }
+        }
+    }
+    while (std.sync.Shared.with(ready) { r => r.load(.SeqCst) }) < spawned {
+        let _ = 0u64
+    }
+    let t0 = now_ns()
+    std.sync.Shared.with(start) { s => s.store(1, .SeqCst) }
+    threads.drain_with { move t => { let _ = std.sys.Thread.join(move t) } }
+    let seconds = (now_ns() - t0).to_f64() / 1e9
+    let rep = report_from_acc(acc, seconds)
+    std.sync.Shared.release_atomic(move ready)
+    std.sync.Shared.release_atomic(move start)
+    std.sync.Shared.release_mutex(move acc)
+    rep
+}
+
+// ---------------------------------------------------------------------------
+// Entry and CLI
+// ---------------------------------------------------------------------------
+
+priv fn block_usage(code: u8) -> u8 needs { std.sys.Stdio } {
+    out("usage: bench block <nbd|dev> [flags]")
+    out("  bench block nbd (--unix PATH | --tcp HOST:PORT) [flags]")
+    out("    -export NAME       export name (default '')")
+    out("    -conns N           connections (default 4, 1..32)")
+    out("    -qd N              in-flight pipelined requests per connection (default 8, 1..64)")
+    out("    -size-mb N         working set cap in MiB (default 16, clamped to export)")
+    out("    -ops N             random/mixed op count per phase (default 4096)")
+    out("    -chunk-kb N        RMW chunk stride in KiB (default 256)")
+    out("    -fua               set CMD_FLAG_FUA on writes")
+    out("    -only PHASES       comma-separated phase filter")
+    out("    -label STR         label copied to output")
+    out("  bench block dev --path PATH [flags]")
+    out("    -path PATH         block device (/dev/nbdX, /dev/ublkbX) or regular file")
+    out("    -conns N           OS threads (default 4, 1..32)")
+    out("    -size-mb N         working set cap in MiB (default 16)")
+    out("    -ops N             random/mixed op count per phase (default 4096)")
+    out("    -chunk-kb N        RMW chunk stride in KiB (default 256)")
+    out("    -fua               fsync every write via Fs.sync")
+    out("    -only PHASES       comma-separated phase filter")
+    out("    -label STR         label copied to output")
+    code
+}
+
+priv fn validate_only(only: str) -> bool needs { std.sys.Stdio } {
+    if only.trim().is_empty() { return true }
+    for tok in only.split(",") {
+        let name = tok.trim()
+        if name.is_empty() { continue }
+        if !is_known_phase(name) {
+            err_line("block: unknown phase $name")
+            return false
+        }
+    }
+    true
+}
+
+pub fn block_main(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Threads, std.os.Libc } {
+    if args.is_empty() { return block_usage(2) }
+    if args[0] == "--help" || args[0] == "-h" || args[0] == "-help" || args[0] == "help" { return block_usage(0) }
+    let mode = args[0].clone()
+    if mode != "nbd" && mode != "dev" {
+        err_line("bench block: unknown mode $mode (expected nbd or dev)")
+        return block_usage(2)
+    }
+    if has_help(args[1..]) { return block_usage(0) }
+    let f = parse_flags(args[1..], ["fua"])
+    let only = f.str("only", "")
+    if !validate_only(only) { return 2 }
+    let label = f.str("label", "")
+    let conns = std.num.min(32, std.num.max(1, f.u64("conns", 4)))
+    let qd = std.num.min(64, std.num.max(1, f.u64("qd", 8)))
+    let size_mb = std.num.max(1, f.u64("size-mb", 16))
+    let ops = std.num.max(1, f.u64("ops", 4096))
+    let chunk_kb = std.num.max(1, f.u64("chunk-kb", 256))
+    let fua = f.bool("fua", false)
+    let requested = size_mb * 1048576
+    let phases = [Phase.SeqWrite, Phase.SeqRead, Phase.RandRead4k, Phase.RandWrite4k, Phase.Mixed, Phase.Rmw, Phase.Trim, Phase.WriteZeroes]
+
+    if mode == "nbd" {
+        let unix_path = f.str("unix", "")
+        let tcp_addr = f.str("tcp", "")
+        if (unix_path.is_empty() && tcp_addr.is_empty()) || (!unix_path.is_empty() && !tcp_addr.is_empty()) {
+            err_line("block nbd: give exactly one of --unix PATH or --tcp HOST:PORT")
+            return 2
+        }
+        let export_name = f.str("export", "")
+        let probe = nbd_connect(unix_path, tcp_addr, export_name) catch {
+            Fail { why } => {
+                err_line("block nbd: $why")
+                return 1
+            }
+        }
+        let export_size = probe.export_size
+        let tflags = probe.tflags
+        nbd_disconnect(probe.fd)
+        let read_only = (tflags & nbd.TRANSMISSION_READ_ONLY) != 0
+        let ws = align_ws(std.num.min(requested, export_size))
+        if ws < 4096 {
+            err_line("block nbd: export too small ($export_size bytes)")
+            return 1
+        }
+        let chunk_size = chunk_for(ws)
+        let cfg = PhaseCfg {
+            conns, qd, ws, ops, chunk_kb, chunk_size,
+            fua, read_only, verify_read: !read_only,
+        }
+        let target = if !unix_path.is_empty() { "unix=${unix_path}" } else { "tcp=${tcp_addr}" }
+        err_line("block nbd $target export=${export_size} ws=$ws conns=$conns qd=$qd chunk_kb=$chunk_kb fua=$fua read_only=$read_only")
+        print_header()
+        let total_errors: u64 = 0
+        for phase in phases {
+            if !phase_selected(only, phase) { continue }
+            if read_only && phase_is_write(phase) {
+                err_line("block nbd: skipping ${phase_name(phase)} (export is read-only)")
+                continue
+            }
+            if phase == Phase.Trim && (tflags & nbd.TRANSMISSION_SEND_TRIM) == 0 {
+                err_line("block nbd: skipping trim-256k (server does not advertise SEND_TRIM)")
+                continue
+            }
+            if phase == Phase.WriteZeroes && (tflags & nbd.TRANSMISSION_SEND_WRITE_ZEROES) == 0 {
+                err_line("block nbd: skipping write-zeroes-256k (server does not advertise SEND_WRITE_ZEROES)")
+                continue
+            }
+            let rep = run_nbd_phase(phase, cfg, unix_path, tcp_addr, export_name)
+            if rep.errors > 0 && !rep.first_err.is_empty() {
+                err_line("block nbd ${phase_name(phase)}: ${rep.first_err}")
+            }
+            total_errors += rep.errors
+            emit_phase(label, "nbd", phase, cfg, qd, phase_bs(cfg, phase), move rep)
+        }
+        if total_errors > 0 { 2 } else { 0 }
+    } else {
+        let path = f.str("path", "")
+        if path.is_empty() {
+            err_line("block dev: --path PATH is required")
+            return 2
+        }
+        let fd = std.sys.Fs.open(path, .ReadWriteCreate) catch {
+            std.sys.IoError { kind, .. } => {
+                err_line("block dev: cannot open $path: ${kind.message()}")
+                return 1
+            }
+        }
+        let st = std.sys.Fs.stat_fd(fd) catch {
+            std.sys.IoError { kind, .. } => {
+                std.sys.Fs.close_quiet(move fd)
+                err_line("block dev: cannot stat $path: ${kind.message()}")
+                return 1
+            }
+        }
+        if st.kind is .Dir {
+            std.sys.Fs.close_quiet(move fd)
+            err_line("block dev: $path is a directory")
+            return 1
+        }
+        let ws = if st.kind is .File {
+            let raw = if st.len == 0 { requested } else { std.num.min(requested, st.len) }
+            align_ws(raw)
+        } else {
+            align_ws(requested)
+        }
+        if ws < 4096 {
+            std.sys.Fs.close_quiet(move fd)
+            err_line("block dev: working set too small ($ws bytes)")
+            return 1
+        }
+        if st.kind is .File && st.len < ws {
+            let ok = try {
+                std.sys.Fs.truncate(fd, ws)?
+                true
+            } catch {
+                std.sys.IoError { kind, .. } => {
+                    err_line("block dev: cannot size $path: ${kind.message()}")
+                    false
+                }
+            }
+            if !ok {
+                std.sys.Fs.close_quiet(move fd)
+                return 1
+            }
+        }
+        let raw_fd = std.os.into_raw(move fd)
+        let chunk_size = chunk_for(ws)
+        let cfg = PhaseCfg {
+            conns, qd: 1, ws, ops, chunk_kb, chunk_size,
+            fua, read_only: false, verify_read: true,
+        }
+        err_line("block dev path=${path} ws=$ws conns=$conns chunk_kb=$chunk_kb fua=$fua")
+        print_header()
+        let total_errors: u64 = 0
+        for phase in phases {
+            if phase == Phase.Trim || phase == Phase.WriteZeroes { continue }
+            if !phase_selected(only, phase) { continue }
+            let rep = run_dev_phase(phase, cfg, raw_fd)
+            if rep.errors > 0 && !rep.first_err.is_empty() {
+                err_line("block dev ${phase_name(phase)}: ${rep.first_err}")
+            }
+            total_errors += rep.errors
+            emit_phase(label, "dev", phase, cfg, 1, phase_bs(cfg, phase), move rep)
+        }
+        std.sys.Fs.close_quiet(std.os.from_raw(raw_fd))
+        if total_errors > 0 { 2 } else { 0 }
+    }
+}
