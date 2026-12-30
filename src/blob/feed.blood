@@ -29,7 +29,7 @@ priv fn next_whole(f: Feed) -> u64 { if f.at == 0 && f.part < f.parts.len() { f.
 priv fn aligned_sums(f: Feed, n: u64) -> Vec<u32> {
     if n == 0 || n % base.BLOCK != 0 || f.at % base.BLOCK != 0 || f.part >= f.parts.len() { return [] }
     let part = f.parts[f.part]
-    if part.sums.is_empty() || f.at + n > part.data.len() { return [] }
+    if part.sums.is_empty() || part.sums.len() != (part.data.len() + base.BLOCK - 1) / base.BLOCK || f.at + n > part.data.len() { return [] }
     let b0 = f.at / base.BLOCK
     let b1 = b0 + n / base.BLOCK
     if b1 > part.sums.len() { return [] }

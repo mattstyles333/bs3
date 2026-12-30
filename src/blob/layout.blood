@@ -115,7 +115,7 @@ priv fn own_sums(shard: [u8], global: u64, len: u64, known: [u32]) -> Vec<u32>
 {
     let size = shard.len()
     let nb = (size + base.BLOCK - 1) / base.BLOCK
-    let known_ok = known.len() == (len + base.BLOCK - 1) / base.BLOCK
+    let known_ok = known.len() == (len + base.BLOCK - 1) / base.BLOCK && size % base.BLOCK == 0
     let out = Vec.with_capacity<u32>(nb)
     let zero: u32 = 0
     let zero_done = false

@@ -396,10 +396,15 @@ priv fn request(mut w: Write, shard: u8, what: What) -> Option<base.DiskReq> {
 priv fn request_again(w: Write, shard: u8, what: What) -> Option<base.DiskReq> {
     let i = shard.to_u64()
     match what {
+        .Open => {
+            let len = if w.size == 0 { base.BLOB_MAX } else { std.num.min(w.size, base.BLOB_MAX) }
+            .Some(.Open { id: w.id, shard, size: coding.shard_size(base.BlobRef { len, ..ref_of(w) }), map_ver: w.ver })
+        }
         .Append { off } => {
             for s in w.stripes { if s.off == off { return .Some(.Append { id: w.id, shard, off, data: s.shard(w.code, i) }) } }
             .None
         }
+        .Seal => .Some(.Seal { head: head_of(w, shard) }),
         .Put => {
             let head = head_of(w, shard)
             let data = if w.stripes.is_empty() { [] } else { w.stripes[0].shard(w.code, i) }
