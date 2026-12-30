@@ -6,6 +6,10 @@ priv fn attr(a: bs3fs.FsAttr) -> fuse.Attr { fuse.Attr { ino: a.ino, size: a.siz
 priv fn entry(e: bs3fs.FsEntry) -> fuse.EntryOut { fuse.EntryOut { ino: e.ino, generation: e.generation, entry_ttl_s: e.entry_ttl_s, attr_ttl_s: e.attr_ttl_s, attr: attr(e.attr) } }
 priv fn opened(o: bs3fs.FsOpen) -> fuse.OpenOut { fuse.OpenOut { fh: o.fh, flags: o.flags } }
 
+priv fn read_data(move s: bs3fs.ReadSlice) -> fuse.ReadData {
+    bs3fs.ReadSlice.consume(move s, { move data => fuse.ReadData.owned(move data) }, { move data, off, len => fuse.ReadData.shared(move data, off, len) })
+}
+
 priv layer Files(v: bs3fs.Vfs): fuse.Handler needs { base.Outbound, std.sys.Clock, std.sys.Stdio } {
 
     fn lookup(parent: u64, name: str) -> fuse.EntryOut fails { fuse.FuseErr } {
@@ -37,8 +41,8 @@ priv layer Files(v: bs3fs.Vfs): fuse.Handler needs { base.Outbound, std.sys.Cloc
     fn create(parent: u64, name: str, mode: u32, flags: u32) -> (fuse.EntryOut, fuse.OpenOut) fails { fuse.FuseErr } {
         try { let (e, o) = bs3fs.Vfs.create(v, parent, name, mode, flags)?; (entry(e), opened(o)) } catch { bs3fs.FsErr { errno } => fail fuse.FuseErr { errno } }
     }
-    fn read(ino: u64, fh: u64, offset: u64, size: u32) -> Vec<u8> fails { fuse.FuseErr } {
-        try { bs3fs.Vfs.read(v, ino, fh, offset, size)? } catch { bs3fs.FsErr { errno } => fail fuse.FuseErr { errno } }
+    fn read(ino: u64, fh: u64, offset: u64, size: u32) -> fuse.ReadData fails { fuse.FuseErr } {
+        try { read_data(bs3fs.Vfs.read_shared(v, ino, fh, offset, size)?) } catch { bs3fs.FsErr { errno } => fail fuse.FuseErr { errno } }
     }
     fn write(ino: u64, fh: u64, offset: u64, data: [u8]) -> u32 fails { fuse.FuseErr } {
         try { bs3fs.Vfs.write(v, ino, fh, offset, data)? } catch { bs3fs.FsErr { errno } => fail fuse.FuseErr { errno } }
