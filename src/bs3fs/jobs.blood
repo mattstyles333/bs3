@@ -128,6 +128,7 @@ fn Vfs.run_commit(v: Vfs, move cj: CommitJob) needs { base.Outbound, std.sys.Clo
                     x.local = false
                     x.prefetched = false
                     x.at_ms = now
+                    x.at_epoch = m.expire_epoch
                     x.gen = m.new_gen()
                     x.write_gen = m.new_write_gen()
                     m.nodes.insert(ino, move x)
@@ -238,10 +239,13 @@ fn Vfs.apply_delete_outcome(v: Vfs, out: DeleteOutcome, dir_by_key: Map<str, str
 fn Vfs.finish_deleted_batch(v: Vfs, keys: Vec<str>, dirs: Map<str, bool>) needs { base.Outbound, std.sys.Clock } {
     for d in dirs.keys_view() {
         let has_live = v.meta.with { mut m =>
-            let below = "$d/"
-            for k in m.names.keys_view() {
-                if k.starts_with(below) && m.names.lookup(k) is .Some(id) && m.nodes.lookup(id) is .Some(c) && !c.prefetched { break true }
-            } else { false }
+            let live = false
+            if m.children.get_view(d) is .Some(kids) {
+                for name in kids.keys_view() {
+                    if kids.lookup_str(name) is .Some(id) && m.nodes.get_view(id) is .Some(c) && !c.prefetched { live = true }
+                }
+            }
+            live
         }
         if !has_live {
             if (try v.keep_dir(d)) is .Err(e) {

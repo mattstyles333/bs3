@@ -71,7 +71,7 @@ fn Vfs.delete_async_held(v: Vfs, parent: u64, ino: u64, n: Node) -> (str, bool) 
             m.nodes.insert(ino, move x)
         }
         let others = !left.is_empty()
-        if others { m.listings.insert(parent, Listing { items: move left, at_ms: at }) }
+        if others { m.listings.insert(parent, Listing.of(move left, at)) }
         if pref is .Some(pd) {
             let _ = pd.items.remove(gone)
             if !pd.items.is_empty() { m.prefetched.insert(parent, move pd) }
@@ -108,7 +108,7 @@ fn Vfs.delete_held(v: Vfs, parent: u64, ino: u64, n: Node) -> bool needs { base.
         m.mark_deleted(gone)
         let others = !left.is_empty()
         // The listing stays as old as it was, less the name that went.
-        if others { m.listings.insert(parent, Listing { items: move left, at_ms: at }) }
+        if others { m.listings.insert(parent, Listing.of(move left, at)) }
         if pref is .Some(pd) {
             let _ = pd.items.remove(gone)
             if !pd.items.is_empty() { m.prefetched.insert(parent, move pd) }
@@ -129,9 +129,10 @@ fn Vfs.delete_held(v: Vfs, parent: u64, ino: u64, n: Node) -> bool needs { base.
 fn Meta.sibling(m: Meta, key: str, now: u64, ttl: u64) -> bool {
     let dir = parent_of(key)
     if dir.is_empty() { return false }
-    let below = "$dir/"
-    for k in m.names.keys_view() {
-        if k.starts_with(below) && m.names.lookup(k) is .Some(id) && m.nodes.lookup(id) is .Some(c) && !c.local && !c.dir && !c.prefetched && !c.etag.is_empty() && now < c.at_ms + ttl { return true }
+    if m.children.get_view(dir) is .Some(kids) {
+        for name in kids.keys_view() {
+            if kids.lookup_str(name) is .Some(id) && m.nodes.get_view(id) is .Some(c) && !c.local && !c.dir && !c.prefetched && !c.etag.is_empty() && c.at_epoch == m.expire_epoch && now < c.at_ms + ttl { return true }
+        }
     }
     false
 }
@@ -175,19 +176,24 @@ pub fn Vfs.mkdir(v: Vfs, parent: u64, name: str, mode: u32) -> FsEntry needs { b
     v.hand_out(ino)?
 }
 
+/// Whether any named inode below `dir` has content that lives only here (not yet on the server).
+fn Meta.has_local_below(m: Meta, dir: str) -> bool {
+    if m.children.get_view(dir) is .Some(kids) {
+        for name in kids.keys_view() {
+            if kids.lookup_str(name) is .Some(id) && m.nodes.get_view(id) is .Some(c) {
+                if c.local || m.has_local_below(c.key) { return true }
+            }
+        }
+    }
+    false
+}
+
 /// Whether nothing is in the directory but its own marker.
 fn Vfs.empty_dir(v: Vfs, key: str) -> bool needs { base.Outbound, std.sys.Clock } fails { FsErr } {
     if v.config.async_writes { v.drain_deletes()? }
     let prefix = v.dir_prefix(key)
     for x in v.backend.list_page(prefix, "", "", 2)?.items { if x.key != prefix { return false } }
-    !v.meta.with { mut m =>
-        let below = "$key/"
-        let found = false
-        for k in m.names.keys_view() {
-            if k.starts_with(below) && m.names.lookup(k) is .Some(id) && m.nodes.lookup(id) is .Some(c) && c.local { found = true }
-        }
-        found
-    }
+    !v.meta.with { mut m => m.has_local_below(key) }
 }
 
 pub fn Vfs.rmdir(v: Vfs, parent: u64, name: str) needs { base.Outbound, std.sys.Clock } fails { FsErr } {
