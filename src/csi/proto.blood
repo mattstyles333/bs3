@@ -512,7 +512,10 @@ fn decode_plugin_capability(mut r: PbReader) -> Option<PluginCapability> fails {
         if field == 1 {
             expect_wire(wire, WIRE_LEN)?
             let (p2, s2) = r.enter_sub()?
-            let t: i32 = 0
+            let t: i32 = match out {
+                .Some(.Service { cap_type }) => cap_type
+                _ => 0
+            }
             while !r.is_eof() {
                 let (f2, w2) = r.read_tag()?
                 if f2 == 1 {
@@ -527,7 +530,10 @@ fn decode_plugin_capability(mut r: PbReader) -> Option<PluginCapability> fails {
         } else if field == 2 {
             expect_wire(wire, WIRE_LEN)?
             let (p2, s2) = r.enter_sub()?
-            let t: i32 = 0
+            let t: i32 = match out {
+                .Some(.VolumeExpansion { cap_type }) => cap_type
+                _ => 0
+            }
             while !r.is_eof() {
                 let (f2, w2) = r.read_tag()?
                 if f2 == 1 {
@@ -873,21 +879,17 @@ fn decode_volume_content_source_sub(mut r: PbReader, move cur: Option<VolumeCont
                 .Some(.Snapshot { snapshot_id }) => snapshot_id.clone()
                 _ => ""
             }
-            let saw_field = false
             while !r.is_eof() {
                 let (f2, w2) = r.read_tag()?
                 if f2 == 1 {
                     expect_wire(w2, WIRE_LEN)?
                     id = r.read_str()?
-                    saw_field = true
                 } else {
                     r.skip_field(w2)?
                 }
             }
             r.leave_sub(p2, s2)?
-            if saw_field || out is .None || out is .Some(.Snapshot { .. }) {
-                out = .Some(.Snapshot { snapshot_id: id })
-            }
+            out = .Some(.Snapshot { snapshot_id: id })
         } else if field == 2 {
             expect_wire(wire, WIRE_LEN)?
             let (p2, s2) = r.enter_sub()?
@@ -895,21 +897,17 @@ fn decode_volume_content_source_sub(mut r: PbReader, move cur: Option<VolumeCont
                 .Some(.Volume { volume_id }) => volume_id.clone()
                 _ => ""
             }
-            let saw_field = false
             while !r.is_eof() {
                 let (f2, w2) = r.read_tag()?
                 if f2 == 1 {
                     expect_wire(w2, WIRE_LEN)?
                     id = r.read_str()?
-                    saw_field = true
                 } else {
                     r.skip_field(w2)?
                 }
             }
             r.leave_sub(p2, s2)?
-            if saw_field || out is .None || out is .Some(.Volume { .. }) {
-                out = .Some(.Volume { volume_id: id })
-            }
+            out = .Some(.Volume { volume_id: id })
         } else {
             r.skip_field(wire)?
         }
