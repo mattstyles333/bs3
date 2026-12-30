@@ -1,0 +1,1295 @@
+namespace bs3blk
+
+/// Snapshot retention policy controlling `snapshot_prune`.
+@derive(Copy, Eq, Show)
+pub struct PrunePolicy {
+    pub keep_last: u64
+    pub keep_hourly: u64
+    pub keep_daily: u64
+    pub keep_weekly: u64
+    pub dry_run: bool
+}
+
+/// Deterministic outcome of one `snapshot_prune` call.
+@derive(Eq, Show)
+pub struct PruneResult {
+    pub kept: Vec<str>
+    pub deleted: Vec<str>
+    pub skipped_pinned: Vec<str>
+    pub dry_run: bool
+}
+
+/// Self-describing manifest written to `backups/<vol>/<backup_id>.json`.
+@derive(Eq, Show)
+pub struct BackupManifest {
+    pub format: u32
+    pub backup_id: str
+    pub vol_name: str
+    pub vol_uuid: str
+    pub snap_name: str
+    pub size_bytes: u64
+    pub chunk_bytes: u32
+    pub base_root: str
+    pub wal_epoch: u64
+    pub wal_tail: Vec<WalRef>
+    pub created_ms: u64
+    pub chunk_count: u64
+    pub total_bytes: u64
+}
+
+/// Counters for one incremental `backup_volume` run.
+/// `uploaded_meta` counts newly created immutable shard, WAL, and root objects
+/// (not the final manifest) on the destination store.
+@derive(Eq, Show)
+pub struct BackupStats {
+    pub backup_id: str
+    pub total_chunks: u64
+    pub uploaded_chunks: u64
+    pub skipped_chunks: u64
+    pub uploaded_bytes: u64
+    pub skipped_bytes: u64
+    pub uploaded_meta: u64
+}
+
+/// Counters for one incremental `restore_volume` run.
+@derive(Eq, Show)
+pub struct RestoreStats {
+    pub vol_name: str
+    pub backup_id: str
+    pub total_chunks: u64
+    pub copied_chunks: u64
+    pub skipped_chunks: u64
+    pub copied_bytes: u64
+}
+
+priv const bk_FORMAT: u32 = 1
+priv const bk_MS_PER_HOUR: u64 = 3_600_000
+priv const bk_MS_PER_DAY: u64 = 86_400_000
+priv const bk_ISO_WEEK_SHIFT_DAYS: u64 = 3
+
+// ---------------------------------------------------------------------------
+// Private deadline, object, and key helpers.
+// ---------------------------------------------------------------------------
+
+priv fn bk_get_opt(
+    store: Store,
+    rel_key: str,
+    deadline_ms: u64,
+) -> Option<(Vec<u8>, str)> needs { base.Outbound, bs3blk.BootClock, std.sys.Clock } fails { BlkErr } {
+    let rem = manifest_remaining(deadline_ms)?
+    let got = try { store.get(rel_key, rem)? } catch {
+        BlkErr { msg, .. } => fail BlkErr { errno: EIO, msg },
+    }
+    let after = boottime_ms()?
+    if after > deadline_ms {
+        fail BlkErr { errno: EIO, msg: "GET past deadline" }
+    }
+    match got {
+        .NotFound => .None,
+        .Found { body, etag } => .Some((body, etag)),
+    }
+}
+
+priv fn bk_get_raw(
+    store: Store,
+    rel_key: str,
+    deadline_ms: u64,
+) -> Vec<u8> needs { base.Outbound, bs3blk.BootClock, std.sys.Clock } fails { BlkErr } {
+    match bk_get_opt(store, rel_key.clone(), deadline_ms)? {
+        .None => fail BlkErr { errno: EIO, msg: "object not found: $rel_key" },
+        .Some((body, _etag)) => body,
+    }
+}
+
+priv fn bk_list_all(
+    store: Store,
+    rel_prefix: str,
+    deadline_ms: u64,
+) -> Vec<ListEntry> needs { base.Outbound, bs3blk.BootClock, std.sys.Clock } fails { BlkErr } {
+    let rem = manifest_remaining(deadline_ms)?
+    let entries = try { store.list_all(rel_prefix, rem)? } catch {
+        BlkErr { msg, .. } => fail BlkErr { errno: EIO, msg },
+    }
+    let after = boottime_ms()?
+    if after > deadline_ms {
+        fail BlkErr { errno: EIO, msg: "LIST past deadline" }
+    }
+    entries
+}
+
+/// Uploads an immutable object with `If-None-Match: *`, retrying uncertain puts
+/// within the deadline. Returns `true` when created and `false` when already present (`412`).
+priv fn bk_put_immutable(
+    store: Store,
+    rel_key: str,
+    body: [u8],
+    deadline_ms: u64,
+) -> bool needs { base.Outbound, bs3blk.BootClock, std.sys.Clock } fails { BlkErr } {
+    loop {
+        let rem = manifest_remaining(deadline_ms)?
+        let payload = body.to_vec()
+        let outcome = try { store.put_if_none_match(rel_key, payload, rem)? } catch {
+            BlkErr { errno, msg } => fail BlkErr { errno, msg },
+        }
+        let after = boottime_ms()?
+        if after > deadline_ms {
+            fail BlkErr { errno: EIO, msg: "PUT past deadline" }
+        }
+        match outcome {
+            .Created { etag: _ } => return true,
+            .PreconditionFailed => return false,
+            .Rejected { errno, msg, .. } => {
+                fail BlkErr { errno: if errno == 0 { EIO } else { errno }, msg }
+            },
+            .Uncertain { msg: _ } => {
+                let rem2 = manifest_remaining(deadline_ms)?
+                let wait_ms = std.num.min(10, rem2)
+                if wait_ms > 0 {
+                    std.sys.Clock.sleep(std.time.millis(wait_ms.to_i64()))
+                }
+            },
+        }
+    }
+    false
+}
+
+priv fn bk_all_digits(s: str) -> bool {
+    if s.is_empty() { return false }
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c < '0' || c > '9' { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn bk_valid_root_key(key: str) -> bool {
+    if !key.starts_with("roots/") || !key.ends_with(".root") {
+        return false
+    }
+    let rel_ok = try {
+        validate_rel_key(key)?
+        true
+    } catch {
+        BlkErr { .. } => false,
+    }
+    if !rel_ok { return false }
+    let parts = key.split("/")
+    if parts.len() != 3 || parts[0] != "roots" || !is_hex_lower(parts[1], 32) {
+        return false
+    }
+    let file = parts[2]
+    if !file.ends_with(".root") || file.len() <= 5 {
+        return false
+    }
+    let stem = file[..file.len() - 5].clone()
+    let bits = stem.split("-")
+    if bits.len() != 3 {
+        return false
+    }
+    if !bk_all_digits(bits[0]) || !bk_all_digits(bits[1]) || !is_hex_lower(bits[2], 16) {
+        return false
+    }
+    true
+}
+
+priv fn bk_manifest_key(vol_name: str, backup_id: str) -> str {
+    "backups/${vol_name}/${backup_id}.json"
+}
+
+/// Parses canonical `backups/<vol_name>/<backup_id>.json`.
+priv fn bk_parse_manifest_key(key: str, expect_vol: str) -> (str, str) fails { BlkErr } {
+    let parts = key.split("/")
+    if parts.len() != 3 || parts[0] != "backups" {
+        fail BlkErr { errno: EIO, msg: "non-canonical backup manifest key" }
+    }
+    let vol = parts[1].clone()
+    if !valid_name(vol) {
+        fail BlkErr { errno: EIO, msg: "invalid volume name in backup manifest key" }
+    }
+    if !expect_vol.is_empty() && vol != expect_vol {
+        fail BlkErr { errno: EIO, msg: "backup manifest key outside requested volume" }
+    }
+    let file = parts[2].clone()
+    if file.len() <= 5 || !file.ends_with(".json") {
+        fail BlkErr { errno: EIO, msg: "non-canonical backup manifest key" }
+    }
+    let bid = file[..file.len() - 5].clone()
+    if !valid_name(bid) {
+        fail BlkErr { errno: EIO, msg: "invalid backup id in backup manifest key" }
+    }
+    (vol, bid)
+}
+
+priv fn bk_encode_manifest(m: BackupManifest) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str("{")
+    push_kv_u64(mut out, false, "format", m.format.to_u64())
+    push_kv_str(mut out, true, "backup_id", m.backup_id)
+    push_kv_str(mut out, true, "vol_name", m.vol_name)
+    push_kv_str(mut out, true, "vol_uuid", m.vol_uuid)
+    push_kv_str(mut out, true, "snap_name", m.snap_name)
+    push_kv_u64(mut out, true, "size_bytes", m.size_bytes)
+    push_kv_u64(mut out, true, "chunk_bytes", m.chunk_bytes.to_u64())
+    push_kv_str(mut out, true, "base_root", m.base_root)
+    push_kv_u64(mut out, true, "wal_epoch", m.wal_epoch)
+    out.push_str(",\"wal_tail\":")
+    push_wal_tail(mut out, m.wal_tail.view_of())
+    push_kv_u64(mut out, true, "created_ms", m.created_ms)
+    push_kv_u64(mut out, true, "chunk_count", m.chunk_count)
+    push_kv_u64(mut out, true, "total_bytes", m.total_bytes)
+    out.push_str("}")
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn bk_validate_manifest(m: BackupManifest) fails { BlkErr } {
+    if !valid_name(m.backup_id) || !valid_name(m.vol_name) || !valid_name(m.snap_name) {
+        fail BlkErr { errno: EIO, msg: "invalid backup manifest name" }
+    }
+    if !is_hex_lower(m.vol_uuid, 32) {
+        fail BlkErr { errno: EIO, msg: "invalid backup manifest vol_uuid" }
+    }
+    let max_chunks = try { validate_volume_size(m.size_bytes, m.chunk_bytes)? } catch {
+        BlkErr { msg, .. } => fail BlkErr { errno: EIO, msg },
+    }
+    if !bk_valid_root_key(m.base_root) {
+        fail BlkErr { errno: EIO, msg: "invalid backup manifest base_root" }
+    }
+    try { validate_wal_tail(m.wal_tail.view_of(), EIO)? } catch {
+        BlkErr { msg, .. } => fail BlkErr { errno: EIO, msg },
+    }
+    let wi: u64 = 0
+    while wi < m.wal_tail.len() {
+        if m.wal_tail[wi].uid == 0 || m.wal_tail[wi].seq == 0 {
+            fail BlkErr { errno: EIO, msg: "invalid backup manifest wal_tail entry" }
+        }
+        wi += 1
+    }
+    if m.chunk_count > max_chunks {
+        fail BlkErr { errno: EIO, msg: "backup manifest chunk_count exceeds volume capacity" }
+    }
+    let cb = m.chunk_bytes.to_u64()
+    if m.chunk_count > std.u64.MAX / cb {
+        fail BlkErr { errno: EIO, msg: "backup manifest total_bytes overflow" }
+    }
+    if m.total_bytes != m.chunk_count * cb {
+        fail BlkErr { errno: EIO, msg: "backup manifest total_bytes mismatch" }
+    }
+    ()
+}
+
+priv fn bk_decode_manifest(body: [u8]) -> BackupManifest fails { BlkErr } {
+    try {
+        let c = std.json.Cursor.new(body)
+        let m = BackupManifest {
+            format: 0,
+            backup_id: "",
+            vol_name: "",
+            vol_uuid: "",
+            snap_name: "",
+            size_bytes: 0,
+            chunk_bytes: 0,
+            base_root: "",
+            wal_epoch: 0,
+            wal_tail: [],
+            created_ms: 0,
+            chunk_count: 0,
+            total_bytes: 0,
+        }
+        let has_format = false
+        let has_backup_id = false
+        let has_vol_name = false
+        let has_vol_uuid = false
+        let has_snap_name = false
+        let has_size_bytes = false
+        let has_chunk_bytes = false
+        let chunk_bytes_raw: u64 = 0
+        let has_base_root = false
+        let has_wal_epoch = false
+        let has_wal_tail = false
+        let has_created_ms = false
+        let has_chunk_count = false
+        let has_total_bytes = false
+        while c.next_field()? is .Some(f) {
+            if f.key_eq("format") {
+                let v = req_u64(f.value, "backup.format must be integer")?
+                if v != bk_FORMAT.to_u64() { fail bad_json("unsupported backup.format") }
+                m.format = v.to_u32()
+                has_format = true
+            } else if f.key_eq("backup_id") {
+                m.backup_id = req_str(f.value, "backup.backup_id must be string")?
+                has_backup_id = true
+            } else if f.key_eq("vol_name") {
+                m.vol_name = req_str(f.value, "backup.vol_name must be string")?
+                has_vol_name = true
+            } else if f.key_eq("vol_uuid") {
+                m.vol_uuid = req_str(f.value, "backup.vol_uuid must be string")?
+                has_vol_uuid = true
+            } else if f.key_eq("snap_name") {
+                m.snap_name = req_str(f.value, "backup.snap_name must be string")?
+                has_snap_name = true
+            } else if f.key_eq("size_bytes") {
+                m.size_bytes = req_u64(f.value, "backup.size_bytes must be integer")?
+                has_size_bytes = true
+            } else if f.key_eq("chunk_bytes") {
+                chunk_bytes_raw = req_u64(f.value, "backup.chunk_bytes must be integer")?
+                has_chunk_bytes = true
+            } else if f.key_eq("base_root") {
+                m.base_root = req_str(f.value, "backup.base_root must be string")?
+                has_base_root = true
+            } else if f.key_eq("wal_epoch") {
+                m.wal_epoch = req_u64(f.value, "backup.wal_epoch must be integer")?
+                has_wal_epoch = true
+            } else if f.key_eq("wal_tail") {
+                m.wal_tail = decode_wal_tail(f.value)?
+                has_wal_tail = true
+            } else if f.key_eq("created_ms") {
+                m.created_ms = req_u64(f.value, "backup.created_ms must be integer")?
+                has_created_ms = true
+            } else if f.key_eq("chunk_count") {
+                m.chunk_count = req_u64(f.value, "backup.chunk_count must be integer")?
+                has_chunk_count = true
+            } else if f.key_eq("total_bytes") {
+                m.total_bytes = req_u64(f.value, "backup.total_bytes must be integer")?
+                has_total_bytes = true
+            }
+        }
+        if !has_format || m.format != bk_FORMAT {
+            fail bad_json("missing or invalid backup.format")
+        }
+        if !has_backup_id || !has_vol_name || !has_vol_uuid || !has_snap_name
+            || !has_size_bytes || !has_chunk_bytes || !has_base_root
+            || !has_wal_epoch || !has_wal_tail || !has_created_ms
+            || !has_chunk_count || !has_total_bytes {
+            fail bad_json("missing required backup manifest field")
+        }
+        m.chunk_bytes = checked_chunk_bytes_u64(chunk_bytes_raw)?
+        bk_validate_manifest(m)?
+        m
+    } catch {
+        std.json.Bad { .. } => fail bad_json("malformed backup manifest json"),
+        _ => ?,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Snapshot retention policy (`snapshot_prune`).
+// ---------------------------------------------------------------------------
+
+/// Prunes active snapshots under a deterministic keep policy. Refuses to run
+/// when all four keep counts are zero, never deletes a snapshot with an active
+/// pin, and reports every kept/deleted/skipped snapshot name sorted.
+pub fn snapshot_prune(
+    store: Store,
+    vol_name: str,
+    policy: PrunePolicy,
+    now_ms: u64,
+    timeout_ms: u64,
+) -> PruneResult needs { base.Outbound, bs3blk.BootClock, std.sys.Clock, std.sys.Random } fails { BlkErr } {
+    if !valid_name(vol_name) {
+        fail BlkErr { errno: EINVAL, msg: "invalid volume name" }
+    }
+    if timeout_ms == 0 {
+        fail BlkErr { errno: EINVAL, msg: "timeout_ms must be positive" }
+    }
+    if policy.keep_last == 0 && policy.keep_hourly == 0 && policy.keep_daily == 0
+        && policy.keep_weekly == 0 {
+        fail BlkErr { errno: EINVAL, msg: "at least one keep_* policy must be positive" }
+    }
+    let deadline_ms = manifest_timeout_deadline(timeout_ms)?
+    let _head = volume_info(store, vol_name, manifest_remaining(deadline_ms)?)?
+    let snaps = snapshot_list(store, vol_name, manifest_remaining(deadline_ms)?)?
+    snaps.sort_by { a, b =>
+        if a.created_ms != b.created_ms {
+            b.created_ms.cmp(a.created_ms)
+        } else {
+            b.snap_name.cmp(a.snap_name)
+        }
+    }
+
+    let kept_set: Set<str> = Set.new()
+
+    // 1. keep_last: keep the newest N snapshots.
+    let li: u64 = 0
+    while li < snaps.len() && li < policy.keep_last {
+        kept_set.insert(snaps[li].snap_name.clone())
+        li += 1
+    }
+
+    // 2. keep_hourly: newest snapshot from each of the most recent N UTC hours.
+    if policy.keep_hourly > 0 {
+        let have_prev = false
+        let prev_bucket: u64 = 0
+        let buckets: u64 = 0
+        let hi: u64 = 0
+        while hi < snaps.len() {
+            let bucket = snaps[hi].created_ms / bk_MS_PER_HOUR
+            if !have_prev || bucket != prev_bucket {
+                if buckets >= policy.keep_hourly { break }
+                buckets += 1
+                kept_set.insert(snaps[hi].snap_name.clone())
+                prev_bucket = bucket
+                have_prev = true
+            }
+            hi += 1
+        }
+    }
+
+    // 3. keep_daily: newest snapshot from each of the most recent N UTC days.
+    if policy.keep_daily > 0 {
+        let have_prev = false
+        let prev_bucket: u64 = 0
+        let buckets: u64 = 0
+        let di: u64 = 0
+        while di < snaps.len() {
+            let bucket = snaps[di].created_ms / bk_MS_PER_DAY
+            if !have_prev || bucket != prev_bucket {
+                if buckets >= policy.keep_daily { break }
+                buckets += 1
+                kept_set.insert(snaps[di].snap_name.clone())
+                prev_bucket = bucket
+                have_prev = true
+            }
+            di += 1
+        }
+    }
+
+    // 4. keep_weekly: newest snapshot from each of the most recent N ISO weeks.
+    if policy.keep_weekly > 0 {
+        let have_prev = false
+        let prev_bucket: u64 = 0
+        let buckets: u64 = 0
+        let wi: u64 = 0
+        while wi < snaps.len() {
+            let days = snaps[wi].created_ms / bk_MS_PER_DAY
+            let shifted = if days > std.u64.MAX - bk_ISO_WEEK_SHIFT_DAYS {
+                std.u64.MAX
+            } else {
+                days + bk_ISO_WEEK_SHIFT_DAYS
+            }
+            let bucket = shifted / 7
+            if !have_prev || bucket != prev_bucket {
+                if buckets >= policy.keep_weekly { break }
+                buckets += 1
+                kept_set.insert(snaps[wi].snap_name.clone())
+                prev_bucket = bucket
+                have_prev = true
+            }
+            wi += 1
+        }
+    }
+
+    let no_snap: Option<str> = .None
+    let pins = list_pins(store, vol_name, no_snap, manifest_remaining(deadline_ms)?)?
+    let pinned: Set<str> = Set.new()
+    for p in pins {
+        if p.state == "active" && !p.snap_name.is_empty() {
+            pinned.insert(p.snap_name.clone())
+        }
+    }
+
+    let kept: Vec<str> = []
+    let deleted: Vec<str> = []
+    let skipped: Vec<str> = []
+    // Walk oldest-first (reverse of newest-first snapshot order).
+    let mut_idx = snaps.len()
+    while mut_idx > 0 {
+        mut_idx -= 1
+        let snap = snaps[mut_idx]
+        let name = snap.snap_name.clone()
+        if kept_set.contains(name.clone()) {
+            kept.push(name)
+            continue
+        }
+        if pinned.contains(name.clone()) {
+            skipped.push(name)
+            continue
+        }
+        if policy.dry_run {
+            deleted.push(name)
+            continue
+        }
+        let rem = manifest_remaining(deadline_ms)?
+        let removed = try {
+            snapshot_rm(store, vol_name, name.clone(), now_ms, rem)?
+            true
+        } catch {
+            BlkErr { errno, msg } => {
+                if errno == EBUSY {
+                    false
+                } else {
+                    fail BlkErr { errno, msg }
+                }
+            },
+        }
+        if removed {
+            deleted.push(name)
+        } else {
+            skipped.push(name)
+        }
+    }
+
+    kept.sort()
+    deleted.sort()
+    skipped.sort()
+    PruneResult {
+        kept,
+        deleted,
+        skipped_pinned: skipped,
+        dry_run: policy.dry_run,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Incremental content-addressed DAG sync shared by backup and restore.
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct bk_SyncStats {
+    total_chunks: u64
+    uploaded_chunks: u64
+    skipped_chunks: u64
+    uploaded_bytes: u64
+    skipped_bytes: u64
+    uploaded_meta: u64
+}
+
+/// Validates and copies every referenced root/shard/WAL object and every live
+/// effective `.blk` chunk from `src` to `dst`, skipping chunks already listed
+/// under `dst`'s `chunks/` prefix with a single LIST.
+priv fn bk_sync_dag(
+    src: Store,
+    dst: Store,
+    base_root: str,
+    vol_uuid: Uuid128,
+    wal_epoch: u64,
+    wal_tail: [WalRef],
+    size_bytes: u64,
+    chunk_bytes: u32,
+    deadline_ms: u64,
+) -> bk_SyncStats needs { base.Outbound, bs3blk.BootClock, std.sys.Clock } fails { BlkErr } {
+    let max_chunks = try { validate_volume_size(size_bytes, chunk_bytes)? } catch {
+        BlkErr { msg, .. } => fail BlkErr { errno: EIO, msg },
+    }
+    try { validate_wal_tail(wal_tail, EIO)? } catch {
+        BlkErr { msg, .. } => fail BlkErr { errno: EIO, msg },
+    }
+    if !bk_valid_root_key(base_root) {
+        fail BlkErr { errno: EIO, msg: "invalid base_root key" }
+    }
+    let listed = bk_list_all(dst, "chunks/", deadline_ms)?
+    let present: Set<str> = Set.new()
+    let li: u64 = 0
+    while li < listed.len() {
+        let key = listed[li].rel_key.clone()
+        if !key.starts_with("chunks/") {
+            fail BlkErr { errno: EIO, msg: "listed object outside chunks/" }
+        }
+        present.insert(key)
+        li += 1
+    }
+
+    let root_raw = bk_get_raw(src, base_root.clone(), deadline_ms)?
+    let root = try { decode_root_map(root_raw.view_of(), size_bytes, chunk_bytes)? } catch {
+        BlkErr { msg, .. } => fail BlkErr { errno: EIO, msg },
+    }
+    let uploaded_meta: u64 = if bk_put_immutable(dst, base_root.clone(), root_raw.view_of(), deadline_ms)? {
+        1
+    } else {
+        0
+    }
+
+    let effective: Map<u64, ChunkId> = Map.new()
+    let si: u64 = 0
+    while si < root.entries.len() {
+        let sref = root.entries[si]
+        let skey = sref.key("")
+        let raw = bk_get_raw(src, skey.clone(), deadline_ms)?
+        let page = try { decode_shard_page(raw.view_of(), sref.shard_idx, chunk_bytes)? } catch {
+            BlkErr { msg, .. } => fail BlkErr { errno: EIO, msg },
+        }
+        let pi: u64 = 0
+        while pi < page.entries.len() {
+            let ent = page.entries[pi]
+            if ent.chunk_idx >= max_chunks {
+                fail BlkErr { errno: EIO, msg: "shard entry chunk_idx exceeds volume capacity" }
+            }
+            if ent.chunk_id.is_zero() {
+                fail BlkErr { errno: EIO, msg: "shard entry has zero chunk_id" }
+            }
+            effective.insert(ent.chunk_idx, ent.chunk_id)
+            pi += 1
+        }
+        if bk_put_immutable(dst, skey, raw.view_of(), deadline_ms)? {
+            uploaded_meta += 1
+        }
+        si += 1
+    }
+
+    let wi: u64 = 0
+    while wi < wal_tail.len() {
+        let wref = wal_tail[wi]
+        if wref.seq == 0 || wref.uid == 0 {
+            fail BlkErr { errno: EIO, msg: "invalid wal_tail entry" }
+        }
+        let wkey = wref.key("", vol_uuid, wal_epoch)
+        let raw = bk_get_raw(src, wkey.clone(), deadline_ms)?
+        let delta = try { decode_wal_delta(raw.view_of(), vol_uuid, wal_epoch, wref.seq, max_chunks)? } catch {
+            BlkErr { msg, .. } => fail BlkErr { errno: EIO, msg },
+        }
+        let ei: u64 = 0
+        while ei < delta.entries.len() {
+            let ent = delta.entries[ei]
+            if ent.chunk_id.is_zero() {
+                let _ = effective.remove(ent.chunk_idx)
+            } else {
+                effective.insert(ent.chunk_idx, ent.chunk_id)
+            }
+            ei += 1
+        }
+        if bk_put_immutable(dst, wkey, raw.view_of(), deadline_ms)? {
+            uploaded_meta += 1
+        }
+        wi += 1
+    }
+
+    let unique_keys: Map<str, bool> = Map.new()
+    for chunk_idx in effective.keys_view() {
+        match effective.lookup(chunk_idx) {
+            .Some(cid) => {
+                unique_keys.insert(cid.key(""), true)
+            },
+            .None => (),
+        }
+    }
+    let chunk_keys: Vec<str> = []
+    for k in unique_keys.keys_view() {
+        chunk_keys.push(k.clone())
+    }
+    chunk_keys.sort()
+
+    let cb = chunk_bytes.to_u64()
+    let total_chunks = chunk_keys.len()
+    let uploaded_chunks: u64 = 0
+    let skipped_chunks: u64 = 0
+    let uploaded_bytes: u64 = 0
+    let skipped_bytes: u64 = 0
+    let ci: u64 = 0
+    while ci < chunk_keys.len() {
+        let key = chunk_keys[ci].clone()
+        if present.contains(key.clone()) {
+            skipped_chunks += 1
+            skipped_bytes += cb
+        } else {
+            let raw = bk_get_raw(src, key.clone(), deadline_ms)?
+            if raw.len() != cb {
+                fail BlkErr { errno: EIO, msg: "chunk object length mismatch" }
+            }
+            if bk_put_immutable(dst, key.clone(), raw.view_of(), deadline_ms)? {
+                uploaded_chunks += 1
+                uploaded_bytes += cb
+            } else {
+                skipped_chunks += 1
+                skipped_bytes += cb
+            }
+        }
+        ci += 1
+    }
+
+    bk_SyncStats {
+        total_chunks,
+        uploaded_chunks,
+        skipped_chunks,
+        uploaded_bytes,
+        skipped_bytes,
+        uploaded_meta,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Incremental offsite backup, listing, and manifest deletion.
+// ---------------------------------------------------------------------------
+
+/// Backs up an immutable active snapshot to `dst`, uploading only missing
+/// content-addressed chunks plus all referenced shard/WAL/root metadata, and
+/// writes `backups/<vol_name>/<backup_id>.json` last.
+pub fn backup_volume(
+    src: Store,
+    dst: Store,
+    vol_name: str,
+    snap_name: str,
+    backup_id: str,
+    now_ms: u64,
+    timeout_ms: u64,
+) -> BackupStats needs { base.Outbound, bs3blk.BootClock, std.sys.Clock, std.sys.Random } fails { BlkErr } {
+    if !valid_name(vol_name) || !valid_name(snap_name) || !valid_name(backup_id) {
+        fail BlkErr { errno: EINVAL, msg: "invalid volume, snapshot, or backup name" }
+    }
+    if timeout_ms == 0 {
+        fail BlkErr { errno: EINVAL, msg: "timeout_ms must be positive" }
+    }
+    let deadline_ms = manifest_timeout_deadline(timeout_ms)?
+    let (vol_uuid_hex, vol_uuid) = snap_resolve_active_name(src, vol_name, deadline_ms)?
+    let snap_key = snap_doc_key("", vol_uuid, snap_name)
+    let snap_body = match bk_get_opt(src, snap_key.clone(), deadline_ms)? {
+        .None => fail BlkErr { errno: ENOENT, msg: "snapshot not found" },
+        .Some((body, _etag)) => body,
+    }
+    let snap = try { snap_decode_snap(snap_body.view_of())? } catch {
+        BlkErr { errno, msg } => fail BlkErr { errno, msg },
+    }
+    if snap.state != "active" {
+        fail BlkErr { errno: ENOENT, msg: "snapshot is not active" }
+    }
+    if snap.snap_name != snap_name || snap.vol_uuid != vol_uuid_hex || snap.vol_name != vol_name {
+        fail BlkErr { errno: EIO, msg: "snapshot identity mismatch" }
+    }
+    let _max_chunks = try { validate_volume_size(snap.size_bytes, snap.chunk_bytes)? } catch {
+        BlkErr { msg, .. } => fail BlkErr { errno: EIO, msg },
+    }
+
+    let stats = bk_sync_dag(
+        src,
+        dst,
+        snap.base_root.clone(),
+        vol_uuid,
+        snap.wal_epoch,
+        snap.wal_tail.view_of(),
+        snap.size_bytes,
+        snap.chunk_bytes,
+        deadline_ms,
+    )?
+
+    let cb = snap.chunk_bytes.to_u64()
+    if stats.total_chunks > std.u64.MAX / cb {
+        fail BlkErr { errno: EIO, msg: "backup total_bytes overflow" }
+    }
+    let total_bytes = stats.total_chunks * cb
+    let manifest = BackupManifest {
+        format: bk_FORMAT,
+        backup_id: backup_id.clone(),
+        vol_name: vol_name.clone(),
+        vol_uuid: vol_uuid_hex.clone(),
+        snap_name: snap_name.clone(),
+        size_bytes: snap.size_bytes,
+        chunk_bytes: snap.chunk_bytes,
+        base_root: snap.base_root.clone(),
+        wal_epoch: snap.wal_epoch,
+        wal_tail: snap.wal_tail.clone(),
+        created_ms: now_ms,
+        chunk_count: stats.total_chunks,
+        total_bytes,
+    }
+    let mkey = bk_manifest_key(vol_name, backup_id)
+    let mbody = bk_encode_manifest(manifest)
+    let rem = manifest_remaining(deadline_ms)?
+    let outcome = try { dst.put_if_none_match(mkey.clone(), mbody, rem)? } catch {
+        BlkErr { errno, msg } => fail BlkErr { errno, msg },
+    }
+    let after = boottime_ms()?
+    if after > deadline_ms {
+        fail BlkErr { errno: EIO, msg: "manifest upload past deadline" }
+    }
+    match outcome {
+        .Created { etag: _ } => (),
+        .PreconditionFailed => fail BlkErr { errno: EEXIST, msg: "backup already exists" },
+        .Rejected { errno, msg, .. } => {
+            fail BlkErr { errno: if errno == 0 { EIO } else { errno }, msg }
+        },
+        .Uncertain { msg } => {
+            fail BlkErr { errno: EIO, msg: "backup manifest upload outcome uncertain: $msg" }
+        },
+    }
+
+    BackupStats {
+        backup_id: backup_id.clone(),
+        total_chunks: stats.total_chunks,
+        uploaded_chunks: stats.uploaded_chunks,
+        skipped_chunks: stats.skipped_chunks,
+        uploaded_bytes: stats.uploaded_bytes,
+        skipped_bytes: stats.skipped_bytes,
+        uploaded_meta: stats.uploaded_meta,
+    }
+}
+
+/// Lists backup manifests under `backups/<vol_name>/`, or all backups under
+/// `backups/` when `vol_name` is empty, sorted by `(created_ms DESC, backup_id ASC)`.
+pub fn list_backups(
+    dst: Store,
+    vol_name: str,
+    timeout_ms: u64,
+) -> Vec<BackupManifest> needs { base.Outbound, bs3blk.BootClock, std.sys.Clock } fails { BlkErr } {
+    if timeout_ms == 0 {
+        fail BlkErr { errno: EINVAL, msg: "timeout_ms must be positive" }
+    }
+    if !vol_name.is_empty() && !valid_name(vol_name) {
+        fail BlkErr { errno: EINVAL, msg: "invalid volume name" }
+    }
+    let deadline_ms = manifest_timeout_deadline(timeout_ms)?
+    let prefix = if vol_name.is_empty() {
+        "backups/"
+    } else {
+        "backups/${vol_name}/"
+    }
+    let entries = bk_list_all(dst, prefix, deadline_ms)?
+    let out: Vec<BackupManifest> = []
+    let i: u64 = 0
+    while i < entries.len() {
+        let key = entries[i].rel_key.clone()
+        let (key_vol, key_bid) = bk_parse_manifest_key(key.clone(), vol_name)?
+        let body = bk_get_raw(dst, key.clone(), deadline_ms)?
+        let m = bk_decode_manifest(body.view_of())?
+        if m.vol_name != key_vol || m.backup_id != key_bid {
+            fail BlkErr { errno: EIO, msg: "backup manifest identity does not match its key" }
+        }
+        out.push(m)
+        i += 1
+    }
+    out.sort_by { a, b =>
+        if a.created_ms != b.created_ms {
+            b.created_ms.cmp(a.created_ms)
+        } else {
+            a.backup_id.cmp(b.backup_id)
+        }
+    }
+    out
+}
+
+/// Deletes one backup manifest; shared immutable chunks stay in place.
+pub fn delete_backup(
+    dst: Store,
+    vol_name: str,
+    backup_id: str,
+    timeout_ms: u64,
+) -> () needs { base.Outbound, bs3blk.BootClock, std.sys.Clock } fails { BlkErr } {
+    if !valid_name(vol_name) || !valid_name(backup_id) {
+        fail BlkErr { errno: EINVAL, msg: "invalid volume or backup name" }
+    }
+    if timeout_ms == 0 {
+        fail BlkErr { errno: EINVAL, msg: "timeout_ms must be positive" }
+    }
+    let deadline_ms = manifest_timeout_deadline(timeout_ms)?
+    let key = bk_manifest_key(vol_name, backup_id)
+    let (body, etag) = match bk_get_opt(dst, key.clone(), deadline_ms)? {
+        .None => fail BlkErr { errno: ENOENT, msg: "backup not found" },
+        .Some(v) => v,
+    }
+    let m = bk_decode_manifest(body.view_of())?
+    if m.vol_name != vol_name || m.backup_id != backup_id {
+        fail BlkErr { errno: EIO, msg: "backup manifest identity mismatch" }
+    }
+    let rem = manifest_remaining(deadline_ms)?
+    let outcome = try { dst.delete_if_match(key.clone(), etag, rem)? } catch {
+        BlkErr { errno, msg } => fail BlkErr { errno, msg },
+    }
+    let after = boottime_ms()?
+    if after > deadline_ms {
+        fail BlkErr { errno: EIO, msg: "DELETE past deadline" }
+    }
+    match outcome {
+        .Deleted => (),
+        .NotFound => fail BlkErr { errno: ENOENT, msg: "backup not found" },
+        .PreconditionFailed => fail BlkErr { errno: EBUSY, msg: "backup manifest changed concurrently" },
+        .Rejected { errno, msg, .. } => {
+            fail BlkErr { errno: if errno == 0 { EIO } else { errno }, msg }
+        },
+        .Uncertain { msg } => {
+            fail BlkErr { errno: EIO, msg: "backup delete outcome uncertain: $msg" }
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Incremental restore into a fresh active volume.
+// ---------------------------------------------------------------------------
+
+/// Restores a backup into a new active volume `dst_vol_name` on `target_store`,
+/// incrementally copying only missing chunks. Non-empty `wal_tail` is folded
+/// into a fresh root owned by the new volume UUID before the atomic 2-phase
+/// head/name fence commit.
+pub fn restore_volume(
+    backup_store: Store,
+    target_store: Store,
+    src_vol_name: str,
+    backup_id: str,
+    dst_vol_name: str,
+    now_ms: u64,
+    timeout_ms: u64,
+) -> RestoreStats needs { base.Outbound, bs3blk.BootClock, std.sys.Clock, std.sys.Random } fails { BlkErr } {
+    if !valid_name(src_vol_name) || !valid_name(backup_id) || !valid_name(dst_vol_name) {
+        fail BlkErr { errno: EINVAL, msg: "invalid source volume, backup, or target volume name" }
+    }
+    if timeout_ms == 0 {
+        fail BlkErr { errno: EINVAL, msg: "timeout_ms must be positive" }
+    }
+    let deadline_ms = manifest_timeout_deadline(timeout_ms)?
+    let key = bk_manifest_key(src_vol_name, backup_id)
+    let mbody = match bk_get_opt(backup_store, key.clone(), deadline_ms)? {
+        .None => fail BlkErr { errno: ENOENT, msg: "backup not found" },
+        .Some((body, _etag)) => body,
+    }
+    let manifest = bk_decode_manifest(mbody.view_of())?
+    if manifest.vol_name != src_vol_name || manifest.backup_id != backup_id {
+        fail BlkErr { errno: EIO, msg: "backup manifest identity mismatch" }
+    }
+    let manifest_uuid = try { Uuid128.from_hex(manifest.vol_uuid.clone())? } catch {
+        BlkErr { msg, .. } => fail BlkErr { errno: EIO, msg },
+    }
+
+    let sync = bk_sync_dag(
+        backup_store,
+        target_store,
+        manifest.base_root.clone(),
+        manifest_uuid,
+        manifest.wal_epoch,
+        manifest.wal_tail.view_of(),
+        manifest.size_bytes,
+        manifest.chunk_bytes,
+        deadline_ms,
+    )?
+    if sync.total_chunks != manifest.chunk_count {
+        fail BlkErr { errno: EIO, msg: "backup chunk count does not match manifest" }
+    }
+
+    let dst_uuid = rand_uuid128()
+    let dst_hex = dst_uuid.to_hex()
+    let restored_root = if manifest.wal_tail.is_empty() {
+        let rem_v = manifest_remaining(deadline_ms)?
+        let _ = try {
+            load_root(
+                target_store,
+                manifest.base_root.clone(),
+                manifest.size_bytes,
+                manifest.chunk_bytes,
+                rem_v,
+            )?
+        } catch {
+            BlkErr { errno, msg } => fail BlkErr { errno, msg },
+        }
+        manifest.base_root.clone()
+    } else {
+        let rem_f = manifest_remaining(deadline_ms)?
+        try {
+            fold_wals_to_root(
+                target_store,
+                dst_uuid,
+                0,
+                1,
+                manifest.base_root.clone(),
+                manifest_uuid,
+                manifest.size_bytes,
+                manifest.chunk_bytes,
+                manifest.wal_epoch,
+                manifest.wal_tail.clone(),
+                rem_f,
+            )?
+        } catch {
+            BlkErr { errno, msg } => fail BlkErr { errno, msg },
+        }
+    }
+
+    let names_key = name_doc_key("", dst_vol_name)
+    let rem0 = manifest_remaining(deadline_ms)?
+    let ticket = fence_begin_preparing(
+        target_store,
+        "create",
+        dst_hex.clone(),
+        dst_vol_name.clone(),
+        "",
+        "",
+        names_key.clone(),
+        now_ms,
+        rem0,
+    )?
+
+    let head_key = head_doc_key("", dst_uuid)
+    let parent_snapshot = "backup:${src_vol_name}/${backup_id}"
+    let staging_cid = rand_commit_id()
+    let staging_head = HeadDoc {
+        format: FORMAT_VERSION,
+        state: "staging",
+        uuid: dst_hex.clone(),
+        name: dst_vol_name.clone(),
+        size_bytes: manifest.size_bytes,
+        chunk_bytes: manifest.chunk_bytes,
+        epoch: 0,
+        rev: 1,
+        data_rev: 1,
+        commit_id: staging_cid.clone(),
+        holder: "",
+        lease_ttl_ms: DEFAULT_LEASE_TTL_MS,
+        base_root: restored_root.clone(),
+        base_wal_seq: 0,
+        wal_epoch: 0,
+        wal_seq: 0,
+        wal_tail: [],
+        next_chunk_seq: 0,
+        created_ms: now_ms,
+        parent_snapshot: parent_snapshot.clone(),
+    }
+    let staging_body = try { snap_encode_head(staging_head.clone())? } catch {
+        BlkErr { errno, msg } => {
+            snap_unreg(target_store, ticket.clone(), deadline_ms)?
+            fail BlkErr { errno, msg }
+        },
+    }
+    let none: Option<std.sync.Shared<std.sync.Atomic<bool>>> = Option.None
+    defer match move none {
+        .None => (),
+        .Some(f) => std.sync.Shared.release(move f),
+    }
+
+    let ticket1 = snap_set_committing(
+        target_store,
+        ticket,
+        head_key.clone(),
+        "if_none_match",
+        "",
+        staging_cid.clone(),
+        deadline_ms,
+    )?
+    let staging_outcome = cas_put_if_none_match(
+        target_store,
+        head_key.clone(),
+        staging_body,
+        staging_cid.clone(),
+        snap_budget(deadline_ms),
+        none,
+        CasMatch.Head(staging_head.clone()),
+    )?
+    let staging_etag = match staging_outcome {
+        .Committed { etag, .. } => etag,
+        .Conflict => {
+            snap_unreg(target_store, ticket1, deadline_ms)?
+            fail BlkErr { errno: EBUSY, msg: "staging head already exists" }
+        },
+        .Rejected { errno, msg, .. } => {
+            let final_errno = if errno == 0 { EIO } else { errno }
+            fail BlkErr { errno: final_errno, msg }
+        },
+        .Uncertain { msg } => {
+            fail BlkErr { errno: EIO, msg: "conditional write outcome uncertain: $msg" }
+        },
+    }
+
+    let names_got = try { snap_get(target_store, names_key.clone(), deadline_ms)? } catch {
+        BlkErr { errno, msg } => {
+            snap_unreg(target_store, ticket1.clone(), deadline_ms)?
+            fail BlkErr { errno, msg }
+        },
+    }
+    let name_spec: (u64, str, str) = match names_got {
+        .NotFound => (1u64, "if_none_match", ""),
+        .Found { body, etag } => {
+            let old = try { snap_decode_name(body.view_of())? } catch {
+                BlkErr { errno, msg } => {
+                    snap_unreg(target_store, ticket1.clone(), deadline_ms)?
+                    fail BlkErr { errno, msg }
+                },
+            }
+            if old.state == "active" {
+                snap_tombstone_staging_fail(
+                    target_store,
+                    ticket1.clone(),
+                    head_key.clone(),
+                    staging_head.clone(),
+                    staging_etag.clone(),
+                    deadline_ms,
+                    EEXIST,
+                    "destination volume name already exists",
+                )?
+                fail BlkErr { errno: EEXIST, msg: "destination volume name already exists" }
+            }
+            if old.state != "deleted" && old.state != "aborted" {
+                snap_unreg(target_store, ticket1.clone(), deadline_ms)?
+                fail BlkErr { errno: EIO, msg: "invalid name state" }
+            }
+            if old.state == "deleted" && old.name != dst_vol_name {
+                snap_unreg(target_store, ticket1.clone(), deadline_ms)?
+                fail BlkErr { errno: EIO, msg: "deleted name identity mismatch" }
+            }
+            if old.gen == std.u64.MAX {
+                snap_unreg(target_store, ticket1.clone(), deadline_ms)?
+                fail BlkErr { errno: EIO, msg: "name gen overflow" }
+            }
+            (old.gen + 1, "if_match", etag)
+        },
+    }
+    let name_gen = name_spec.0
+    let name_cond = name_spec.1
+    let name_if_match = name_spec.2
+    let name_cid = rand_commit_id()
+    let active_name = NameDoc {
+        format: FORMAT_VERSION,
+        gen: name_gen,
+        state: "active",
+        name: dst_vol_name.clone(),
+        vol_uuid: dst_hex.clone(),
+        commit_id: name_cid.clone(),
+    }
+    let name_body = encode_name_doc(active_name.clone())
+    let ticket2 = snap_set_committing(
+        target_store,
+        ticket1,
+        names_key.clone(),
+        name_cond.clone(),
+        name_if_match.clone(),
+        name_cid.clone(),
+        deadline_ms,
+    )?
+    let name_outcome = if name_cond == "if_none_match" {
+        cas_put_if_none_match(
+            target_store,
+            names_key.clone(),
+            name_body,
+            name_cid.clone(),
+            snap_budget(deadline_ms),
+            none,
+            CasMatch.Name(active_name.clone()),
+        )?
+    } else {
+        cas_put_if_match(
+            target_store,
+            names_key.clone(),
+            name_if_match.clone(),
+            name_body,
+            name_cid.clone(),
+            snap_budget(deadline_ms),
+            none,
+            CasMatch.Name(active_name.clone()),
+        )?
+    }
+    match name_outcome {
+        .Committed { .. } => (),
+        .Conflict => {
+            // 412 exact self-win check: inspect the current name doc.
+            let cur_got = try { snap_get(target_store, names_key.clone(), deadline_ms)? } catch {
+                BlkErr { errno, msg } => {
+                    snap_unreg(target_store, ticket2.clone(), deadline_ms)?
+                    fail BlkErr { errno, msg }
+                },
+            }
+            let cur_body = match cur_got {
+                .NotFound => {
+                    snap_unreg(target_store, ticket2.clone(), deadline_ms)?
+                    fail BlkErr { errno: EIO, msg: "name doc vanished after conflict" }
+                },
+                .Found { body, etag: _ } => body,
+            }
+            let cur = try { snap_decode_name(cur_body.view_of())? } catch {
+                BlkErr { errno, msg } => {
+                    snap_unreg(target_store, ticket2.clone(), deadline_ms)?
+                    fail BlkErr { errno, msg }
+                },
+            }
+            if verify_name_commit(cur_body.view_of(), active_name.clone()) {
+                // Exact self-win: our name PUT committed; proceed to activation.
+            } else if cur.state == "active" && cur.vol_uuid == dst_hex {
+                // Same-UUID active mapping with a different commit id: fail
+                // closed without deleting the head or releasing the fence.
+                fail BlkErr { errno: EIO, msg: "destination name maps to destination uuid with unexpected commit" }
+            } else if cur.state == "active" {
+                snap_tombstone_staging_fail(
+                    target_store,
+                    ticket2.clone(),
+                    head_key.clone(),
+                    staging_head.clone(),
+                    staging_etag.clone(),
+                    deadline_ms,
+                    EEXIST,
+                    "destination volume name already exists",
+                )?
+                fail BlkErr { errno: EEXIST, msg: "destination volume name already exists" }
+            } else if cur.state == "deleted" || cur.state == "aborted" {
+                snap_tombstone_staging_fail(
+                    target_store,
+                    ticket2.clone(),
+                    head_key.clone(),
+                    staging_head.clone(),
+                    staging_etag.clone(),
+                    deadline_ms,
+                    EBUSY,
+                    "destination name changed concurrently",
+                )?
+                fail BlkErr { errno: EBUSY, msg: "destination name changed concurrently" }
+            } else {
+                fail BlkErr { errno: EIO, msg: "invalid name state after conflict" }
+            }
+        },
+        .Rejected { errno, msg, .. } => {
+            // Retain the fence: an earlier timed-out PUT may still be in flight.
+            let final_errno = if errno == 0 { EIO } else { errno }
+            fail BlkErr { errno: final_errno, msg }
+        },
+        .Uncertain { msg } => {
+            fail BlkErr { errno: EIO, msg: "conditional write outcome uncertain: $msg" }
+        },
+    }
+
+    let activate_cid = rand_commit_id()
+    let active_head = HeadDoc {
+        format: FORMAT_VERSION,
+        state: "active",
+        uuid: dst_hex.clone(),
+        name: dst_vol_name.clone(),
+        size_bytes: manifest.size_bytes,
+        chunk_bytes: manifest.chunk_bytes,
+        epoch: 0,
+        rev: 2,
+        data_rev: 1,
+        commit_id: activate_cid.clone(),
+        holder: "",
+        lease_ttl_ms: DEFAULT_LEASE_TTL_MS,
+        base_root: restored_root.clone(),
+        base_wal_seq: 0,
+        wal_epoch: 0,
+        wal_seq: 0,
+        wal_tail: [],
+        next_chunk_seq: 0,
+        created_ms: now_ms,
+        parent_snapshot: parent_snapshot.clone(),
+    }
+    let active_body = try { snap_encode_head(active_head.clone())? } catch {
+        BlkErr { errno, msg } => {
+            snap_unreg(target_store, ticket2.clone(), deadline_ms)?
+            fail BlkErr { errno, msg }
+        },
+    }
+    let ticket3 = snap_set_committing(
+        target_store,
+        ticket2,
+        head_key.clone(),
+        "if_match",
+        staging_etag.clone(),
+        activate_cid.clone(),
+        deadline_ms,
+    )?
+    let activate_outcome = cas_put_if_match(
+        target_store,
+        head_key,
+        staging_etag,
+        active_body,
+        activate_cid,
+        snap_budget(deadline_ms),
+        none,
+        CasMatch.Head(active_head.clone()),
+    )?
+    snap_finish_cas(
+        target_store,
+        ticket3,
+        deadline_ms,
+        activate_outcome,
+        EBUSY,
+        "head activation conflict",
+    )?
+
+    RestoreStats {
+        vol_name: dst_vol_name.clone(),
+        backup_id: backup_id.clone(),
+        total_chunks: sync.total_chunks,
+        copied_chunks: sync.uploaded_chunks,
+        skipped_chunks: sync.skipped_chunks,
+        copied_bytes: sync.uploaded_bytes,
+    }
+}
