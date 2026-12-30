@@ -86,7 +86,7 @@ pub fn normalize_server_url(url: str, plain_http: bool) -> str fails { BlkErr } 
         }
         name = hostname
     }
-    if name == "[" || name == "[]" { fail bad.clone() }
+    if name.is_empty() || name == "[" || name == "[]" { fail bad.clone() }
     let lowered = std.text.ascii_lower_str(name).clone()
     let shown = if port == default_port { lowered.clone() } else { "$lowered:$port" }
     let loopback = lowered == "localhost"
