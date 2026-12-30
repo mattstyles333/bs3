@@ -164,7 +164,7 @@ priv fn bk_all_digits(s: str) -> bool {
     true
 }
 
-priv fn bk_valid_root_key(key: str) -> bool {
+priv fn bk_valid_root_key(key: str) -> bool fails { BlkErr } {
     if !key.starts_with("roots/") || !key.ends_with(".root") {
         return false
     }
@@ -197,13 +197,19 @@ priv fn bk_valid_root_key(key: str) -> bool {
     if !bk_all_digits(bits[0]) || !bk_all_digits(bits[1]) || !is_hex_lower(bits[2], 16) {
         return false
     }
-    let _epoch = try { std.num.parse_u64(bits[0])? } catch {
+    let epoch = try { std.num.parse_u64(bits[0])? } catch {
         std.Malformed { .. } => return false,
         std.Overflow { .. } => return false,
     }
-    let _rev = try { std.num.parse_u64(bits[1])? } catch {
+    let rev = try { std.num.parse_u64(bits[1])? } catch {
         std.Malformed { .. } => return false,
         std.Overflow { .. } => return false,
+    }
+    let uid = try { hex16_to_u64(bits[2].clone())? } catch {
+        BlkErr { .. } => return false,
+    }
+    if root_map_key("", owner, epoch, rev, uid) != key {
+        fail BlkErr { errno: EIO, msg: "non-canonical base_root key" }
     }
     true
 }
@@ -340,7 +346,8 @@ priv fn bk_validate_manifest(m: BackupManifest) fails { BlkErr } {
         fail BlkErr { errno: EIO, msg: "backup manifest vol_uuid must be non-zero" }
     }
     let max_chunks = validate_volume_size_eio(m.size_bytes, m.chunk_bytes)?
-    if !bk_valid_root_key(m.base_root) {
+    let root_ok = bk_valid_root_key(m.base_root)?
+    if !root_ok {
         fail BlkErr { errno: EIO, msg: "invalid backup manifest base_root" }
     }
     try { validate_wal_tail(m.wal_tail.view_of(), EIO)? } catch {
@@ -865,7 +872,8 @@ priv fn bk_sync_dag(
     try { validate_wal_tail(wal_tail, EIO)? } catch {
         BlkErr { msg, .. } => fail BlkErr { errno: EIO, msg },
     }
-    if !bk_valid_root_key(base_root) {
+    let root_ok = bk_valid_root_key(base_root)?
+    if !root_ok {
         fail BlkErr { errno: EIO, msg: "invalid base_root key" }
     }
     let list_prefix = "${dst_prefix}chunks/"
@@ -891,6 +899,9 @@ priv fn bk_sync_dag(
         1
     } else {
         let existing = bk_get_raw(dst, dst_root_key.clone(), deadline_ms)?
+        if !std.bytes.eq(existing.view_of(), root_raw.view_of()) {
+            fail BlkErr { errno: EIO, msg: "immutable object collision content mismatch" }
+        }
         try { decode_root_map(existing.view_of(), size_bytes, chunk_bytes)? } catch {
             BlkErr { msg, .. } => fail BlkErr { errno: EIO, msg },
         }
@@ -924,6 +935,9 @@ priv fn bk_sync_dag(
             uploaded_meta += 1
         } else {
             let existing = bk_get_raw(dst, dst_skey.clone(), deadline_ms)?
+            if !std.bytes.eq(existing.view_of(), raw.view_of()) {
+                fail BlkErr { errno: EIO, msg: "immutable object collision content mismatch" }
+            }
             try { decode_shard_page(existing.view_of(), sref.shard_idx, chunk_bytes)? } catch {
                 BlkErr { msg, .. } => fail BlkErr { errno: EIO, msg },
             }
@@ -958,6 +972,9 @@ priv fn bk_sync_dag(
             uploaded_meta += 1
         } else {
             let existing = bk_get_raw(dst, dst_wkey.clone(), deadline_ms)?
+            if !std.bytes.eq(existing.view_of(), raw.view_of()) {
+                fail BlkErr { errno: EIO, msg: "immutable object collision content mismatch" }
+            }
             try { decode_wal_delta(existing.view_of(), vol_uuid, wal_epoch, wref.seq, max_chunks)? } catch {
                 BlkErr { msg, .. } => fail BlkErr { errno: EIO, msg },
             }
@@ -1008,8 +1025,8 @@ priv fn bk_sync_dag(
                 uploaded_bytes += cb
             } else {
                 let existing = bk_get_raw(dst, dst_key.clone(), deadline_ms)?
-                if existing.len() != cb {
-                    fail BlkErr { errno: EIO, msg: "corrupt/truncated existing chunk at destination" }
+                if !std.bytes.eq(existing.view_of(), raw.view_of()) {
+                    fail BlkErr { errno: EIO, msg: "immutable object collision content mismatch" }
                 }
                 skipped_chunks += 1
                 skipped_bytes += cb
@@ -1074,7 +1091,7 @@ pub fn backup_volume(
         src,
         dst,
         "",
-        "backups/_pool/",
+        "backup_pool/",
         snap.base_root.clone(),
         vol_uuid,
         snap.wal_epoch,
@@ -1160,7 +1177,7 @@ pub fn list_backups(
     let i: u64 = 0
     while i < entries.len() {
         let key = entries[i].rel_key.clone()
-        if key.starts_with("backups/_pool/") || !key.ends_with(".json") {
+        if !key.ends_with(".json") {
             i += 1
             continue
         }
@@ -1283,7 +1300,7 @@ pub fn restore_volume(
     let sync = bk_sync_dag(
         backup_store,
         target_store,
-        "backups/_pool/",
+        "backup_pool/",
         "",
         manifest.base_root.clone(),
         manifest_uuid,
