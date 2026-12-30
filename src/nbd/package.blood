@@ -19,5 +19,5 @@ Package {
         ]
         linux: Link { c_sources: ["c/nbd_ioctl.c"] }
     }
-    deps: [Dep { name: "base" }]
+    deps: []
 }

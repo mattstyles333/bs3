@@ -66,7 +66,7 @@ static int valid_geometry(uint32_t blksize, uint64_t size_bytes) {
     if ((blksize & (blksize - 1u)) != 0u) {
         return 0;
     }
-    if (size_bytes == 0u) {
+    if (size_bytes == 0u || size_bytes > (uint64_t)INT64_MAX) {
         return 0;
     }
     if ((size_bytes % (uint64_t)blksize) != 0u) {
@@ -108,13 +108,12 @@ int bs3_nbd_abi_check(void) {
     return 0;
 }
 
-/* Creates an AF_UNIX SOCK_STREAM | SOCK_CLOEXEC socketpair with sized send/recv buffers. */
-int bs3_nbd_socketpair(int *out_kernel_fd, int *out_server_fd) {
-    if (out_kernel_fd == NULL || out_server_fd == NULL) {
+/* Creates an AF_UNIX SOCK_STREAM | SOCK_CLOEXEC socketpair with sized send/recv buffers.
+ * Writes `int fds[2]` (kernel fd, server fd) into `out_fds` via memcpy. */
+int bs3_nbd_socketpair(uint8_t *out_fds, size_t len) {
+    if (out_fds == NULL || len < 2u * sizeof(int)) {
         return fail_errno(EINVAL);
     }
-    *out_kernel_fd = -1;
-    *out_server_fd = -1;
 
     int fds[2] = {-1, -1};
     if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, fds) != 0) {
@@ -127,8 +126,7 @@ int bs3_nbd_socketpair(int *out_kernel_fd, int *out_server_fd) {
     (void)setsockopt(fds[1], SOL_SOCKET, SO_SNDBUF, &buf_bytes, (socklen_t)sizeof(buf_bytes));
     (void)setsockopt(fds[1], SOL_SOCKET, SO_RCVBUF, &buf_bytes, (socklen_t)sizeof(buf_bytes));
 
-    *out_kernel_fd = fds[0];
-    *out_server_fd = fds[1];
+    memcpy(out_fds, fds, sizeof(fds));
     g_last_errno = 0;
     return 0;
 }
@@ -171,9 +169,6 @@ int bs3_nbd_configure(int dev_fd, uint32_t blksize, uint64_t size_bytes, uint32_
 
     unsigned long blocks = (unsigned long)(size_bytes / (uint64_t)blksize);
 
-    if (ioctl(dev_fd, NBD_CLEAR_SOCK, 0) < 0) {
-        return fail_errno(errno);
-    }
     if (ioctl(dev_fd, NBD_SET_BLKSIZE, (unsigned long)blksize) < 0) {
         return fail_errno(errno);
     }
@@ -183,16 +178,12 @@ int bs3_nbd_configure(int dev_fd, uint32_t blksize, uint64_t size_bytes, uint32_
     if (ioctl(dev_fd, NBD_SET_FLAGS, (unsigned long)nbd_flags) < 0) {
         return fail_errno(errno);
     }
-    if (timeout_s > 0u) {
-        if (ioctl(dev_fd, NBD_SET_TIMEOUT, (unsigned long)timeout_s) < 0) {
-            return fail_errno(errno);
-        }
+    if (ioctl(dev_fd, NBD_SET_TIMEOUT, (unsigned long)timeout_s) < 0) {
+        return fail_errno(errno);
     }
-    if ((nbd_flags & (uint32_t)NBD_FLAG_READ_ONLY) != 0u) {
-        int ro = 1;
-        if (ioctl(dev_fd, BLKROSET, &ro) < 0) {
-            return fail_errno(errno);
-        }
+    int ro = ((nbd_flags & (uint32_t)NBD_FLAG_READ_ONLY) != 0u) ? 1 : 0;
+    if (ioctl(dev_fd, BLKROSET, &ro) < 0) {
+        return fail_errno(errno);
     }
 
     g_last_errno = 0;

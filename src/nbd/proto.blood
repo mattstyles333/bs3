@@ -93,6 +93,7 @@ pub fn errno_to_nbd(errno: i32) -> u32 {
         22 => NBD_EINVAL,
         27 => NBD_EOVERFLOW,
         28 => NBD_ENOSPC,
+        30 => NBD_EPERM,
         32 => NBD_ESHUTDOWN,
         75 => NBD_EOVERFLOW,
         108 => NBD_ESHUTDOWN,
@@ -125,6 +126,10 @@ pub fn decode_client_flags(buf: [u8]) -> u32 fails { NbdErr } {
     let flags = std.bytes.load_u32_be(buf, 0)
     if (flags & NBD_FLAG_FIXED_NEWSTYLE.to_u32()) == 0 {
         fail NbdErr { errno: 22, why: "nbd client missing FIXED_NEWSTYLE flag" }
+    }
+    let allowed: u32 = (NBD_FLAG_FIXED_NEWSTYLE | NBD_FLAG_NO_ZEROES).to_u32()
+    if (flags & ~allowed) != 0 {
+        fail NbdErr { errno: 22, why: "nbd client sent unknown handshake flags" }
     }
     flags
 }
@@ -286,6 +291,9 @@ pub fn decode_request_header(buf: [u8]) -> NbdRequest fails { NbdErr } {
     }
     if cmd == CMD_FLUSH && (offset != 0 || length != 0) {
         fail NbdErr { errno: 22, why: "nbd flush requires zero offset and length" }
+    }
+    if cmd == CMD_TRIM && length == 0 {
+        fail NbdErr { errno: 22, why: "nbd trim requires non-zero length" }
     }
     if length.to_u64() > std.u64.MAX - offset {
         fail NbdErr { errno: 75, why: "nbd request offset plus length overflows u64" }
