@@ -5,13 +5,30 @@ const UNKNOWN_INO: u64 = 4_294_967_295
 const CHANGES_EVERY_MS: u64 = 1000
 
 /// `key` is below the mounted prefix and has no slash at its end. `local` means that the newest content is still here.
-struct Node { key: str, dir: bool, size: u64, mtime_ms: u64, etag: str, at_ms: u64, lookups: u64, local: bool, prefetched: bool, gen: u64, write_gen: u64 }
+struct Node { key: str, dir: bool, size: u64, mtime_ms: u64, etag: str, at_ms: u64, at_epoch: u64, lookups: u64, local: bool, prefetched: bool, gen: u64, write_gen: u64 }
 
 /// `next` is where a read in order would go on, `streak` how many came so.
 @derive(Copy)
 struct Handle { ino: u64, write: bool, next: u64, streak: u64 }
 
-struct Listing { items: Vec<Item>, at_ms: u64 }
+struct Listing { items: Vec<Item>, by_name: Map<str, u64>, at_ms: u64 }
+
+/// Builds a listing with its name index; a file entry wins over a directory entry of the same name.
+fn Listing.of(move items: Vec<Item>, at_ms: u64) -> Listing {
+    let by_name: Map<str, u64> = Map.new()
+    for i in 0..items.len() {
+        let .Some(x) = items.get_view(i) else { continue }
+        let slash = x.key.ends_with("/")
+        if slash && !x.dir { continue }
+        let base = if slash { x.key[..x.key.len() - 1].clone() } else { x.key.clone() }
+        let replace = match by_name.lookup_str(base) {
+            .Some(old) => if items.get_view(old) is .Some(prev) { prev.dir } else { true },
+            .None => true,
+        }
+        if replace { by_name.insert(base, i) }
+    }
+    Listing { items: move items, by_name, at_ms }
+}
 
 /// Positive-only speculative directory prefetch (`full_key -> Item`). Never used for negative lookups.
 struct PrefetchDir { items: Map<str, Item>, at_ms: u64, del_epoch: u64 }
@@ -22,7 +39,13 @@ struct DirSnap { items: Vec<Item>, del_epoch: u64, reset_epoch: u64 }
 struct Meta {
     nodes: Map<u64, Node>
     names: Map<str, u64>
+    /// Parent key -> child name -> inode, kept in sync with `names`.
+    children: Map<str, Map<str, u64>>
+    /// Ancestor dir key -> child path -> count of named keys strictly below that child path, kept in sync with `names`.
+    child_dirs: Map<str, Map<str, u64>>
     handles: Map<u64, Handle>
+    open_counts: Map<u64, u64>
+    write_counts: Map<u64, u64>
     /// Open directories: what `readdir` returns for one handle stays the same while it is read.
     dirs: Map<u64, DirSnap>
     listings: Map<u64, Listing>
@@ -61,12 +84,14 @@ struct Meta {
     no_list: bool
     /// Positive-only speculative directory prefetch cache, keyed by parent directory inode.
     prefetched: Map<u64, PrefetchDir>
+    /// Bumped to expire every non-local node in O(1) on a change-feed reset.
+    expire_epoch: u64
 }
 
 fn Meta.new(cache_mb: u64) -> Meta {
-    let m = Meta { nodes: Map.new(), names: Map.new(), handles: Map.new(), dirs: Map.new(), listings: Map.new(), blocks: Blocks.new(cache_mb), loading: Map.new(), last_ino: ROOT, last_fh: 0, last_gen: 0, last_write_gen: 0, cursor: 0, polled_ms: 0, synced_ms: 0, polling: false, tombstones: Map.new(), fenced: Map.new(), list_epoch: 0, delete_epoch: 0, deleted_at: Map.new(), delete_reset_epoch: 0, last_miss_parent: 0, batched_dirs: Map.new(), no_list: false, prefetched: Map.new() }
-    m.nodes.insert(ROOT, Node { key: "", dir: true, size: 0, mtime_ms: 0, etag: "", at_ms: 0, lookups: 1, local: false, prefetched: false, gen: 0, write_gen: 0 })
-    m.names.insert("", ROOT)
+    let m = Meta { nodes: Map.new(), names: Map.new(), children: Map.new(), child_dirs: Map.new(), handles: Map.new(), open_counts: Map.new(), write_counts: Map.new(), dirs: Map.new(), listings: Map.new(), blocks: Blocks.new(cache_mb), loading: Map.new(), last_ino: ROOT, last_fh: 0, last_gen: 0, last_write_gen: 0, cursor: 0, polled_ms: 0, synced_ms: 0, polling: false, tombstones: Map.new(), fenced: Map.new(), list_epoch: 0, delete_epoch: 0, deleted_at: Map.new(), delete_reset_epoch: 0, last_miss_parent: 0, batched_dirs: Map.new(), no_list: false, prefetched: Map.new(), expire_epoch: 0 }
+    m.nodes.insert(ROOT, Node { key: "", dir: true, size: 0, mtime_ms: 0, etag: "", at_ms: 0, at_epoch: 0, lookups: 1, local: false, prefetched: false, gen: 0, write_gen: 0 })
+    m.link_name("", ROOT)
     m
 }
 
@@ -83,6 +108,7 @@ fn Meta.intern(mut m: Meta, key: str, x: Item, now: u64) -> u64 {
                 if x.mtime_ms > 0 { n.mtime_ms = x.mtime_ms }
                 n.etag = x.etag.clone()
                 n.at_ms = now
+                n.at_epoch = m.expire_epoch
                 n.prefetched = false
                 m.nodes.insert(ino, move n)
             }
@@ -92,8 +118,8 @@ fn Meta.intern(mut m: Meta, key: str, x: Item, now: u64) -> u64 {
     m.last_ino += 1
     let ino = m.last_ino
     let gen = m.new_gen()
-    m.nodes.insert(ino, Node { key: key.clone(), dir: x.dir, size: x.size, mtime_ms: x.mtime_ms, etag: x.etag.clone(), at_ms: now, lookups: 0, local: false, prefetched: false, gen, write_gen: 0 })
-    m.names.insert(key.clone(), ino)
+    m.nodes.insert(ino, Node { key: key.clone(), dir: x.dir, size: x.size, mtime_ms: x.mtime_ms, etag: x.etag.clone(), at_ms: now, at_epoch: m.expire_epoch, lookups: 0, local: false, prefetched: false, gen, write_gen: 0 })
+    m.link_name(key, ino)
     ino
 }
 
@@ -109,6 +135,7 @@ fn Meta.intern_prefetched(mut m: Meta, key: str, x: Item, now: u64) -> u64 {
                 if x.mtime_ms > 0 { n.mtime_ms = x.mtime_ms }
                 n.etag = x.etag.clone()
                 n.at_ms = now
+                n.at_epoch = m.expire_epoch
                 n.prefetched = true
                 m.nodes.insert(ino, move n)
             }
@@ -118,8 +145,8 @@ fn Meta.intern_prefetched(mut m: Meta, key: str, x: Item, now: u64) -> u64 {
     m.last_ino += 1
     let ino = m.last_ino
     let gen = m.new_gen()
-    m.nodes.insert(ino, Node { key: key.clone(), dir: x.dir, size: x.size, mtime_ms: x.mtime_ms, etag: x.etag.clone(), at_ms: now, lookups: 0, local: false, prefetched: true, gen, write_gen: 0 })
-    m.names.insert(key.clone(), ino)
+    m.nodes.insert(ino, Node { key: key.clone(), dir: x.dir, size: x.size, mtime_ms: x.mtime_ms, etag: x.etag.clone(), at_ms: now, at_epoch: m.expire_epoch, lookups: 0, local: false, prefetched: true, gen, write_gen: 0 })
+    m.link_name(key, ino)
     ino
 }
 
@@ -135,9 +162,33 @@ fn Meta.new_write_gen(mut m: Meta) -> u64 {
     m.last_write_gen
 }
 
-fn Meta.writing(m: Meta, ino: u64) -> bool {
-    for k in m.handles.keys_view() { if m.handles.get_view(k) is .Some(h) && h.ino == ino && h.write { return true } }
-    false
+fn Meta.writing(m: Meta, ino: u64) -> bool { (m.write_counts.lookup(ino) ?? 0) > 0 }
+
+fn Meta.uncount_handle(mut m: Meta, h: Handle) {
+    let open = m.open_counts.lookup(h.ino) ?? 0
+    if open <= 1 { let _ = m.open_counts.remove(h.ino) } else { m.open_counts.insert(h.ino, open - 1) }
+    if h.write {
+        let writes = m.write_counts.lookup(h.ino) ?? 0
+        if writes <= 1 { let _ = m.write_counts.remove(h.ino) } else { m.write_counts.insert(h.ino, writes - 1) }
+    }
+}
+
+fn Meta.add_handle(mut m: Meta, fh: u64, h: Handle) {
+    if m.handles.remove(fh) is .Some(prev) { m.uncount_handle(prev) }
+    let ino = h.ino
+    m.handles.insert(fh, h)
+    m.open_counts.insert(ino, (m.open_counts.lookup(ino) ?? 0) + 1)
+    if h.write { m.write_counts.insert(ino, (m.write_counts.lookup(ino) ?? 0) + 1) }
+}
+
+fn Meta.remove_handle(mut m: Meta, fh: u64) -> Option<Handle> {
+    let removed = m.handles.remove(fh)
+    if removed is .Some(h) { m.uncount_handle(h) }
+    removed
+}
+
+fn Meta.update_handle_streak(mut m: Meta, fh: u64, next: u64, streak: u64) {
+    if m.handles.lookup(fh) is .Some(h) { m.handles.insert(fh, Handle { ino: h.ino, write: h.write, next, streak }) }
 }
 
 fn Meta.counted(mut m: Meta, ino: u64) {
@@ -157,8 +208,94 @@ fn Meta.touched(mut m: Meta, key: str) {
 
 /// The name no longer leads to its inode, which lives on until the kernel forgets it.
 fn Meta.unnamed(mut m: Meta, key: str) {
-    let _ = m.names.remove(key)
+    m.unlink_name(key)
     m.touched(key)
+}
+
+fn Meta.inc_child_dir(mut m: Meta, dir: str, child: str) {
+    let subs = match m.child_dirs.remove(dir) {
+        .Some(s) => s,
+        .None => Map.new(),
+    }
+    subs.insert(child.clone(), (subs.lookup(child) ?? 0) + 1)
+    m.child_dirs.insert(dir.clone(), move subs)
+}
+
+fn Meta.dec_child_dir(mut m: Meta, dir: str, child: str) {
+    if m.child_dirs.remove(dir) is .Some(subs) {
+        let n = subs.lookup(child) ?? 0
+        if n <= 1 { let _ = subs.remove(child) } else { subs.insert(child.clone(), n - 1) }
+        if !subs.is_empty() { m.child_dirs.insert(dir.clone(), move subs) }
+    }
+}
+
+/// Notes a newly named key under every ancestor directory path, including paths with no name of their own.
+fn Meta.note_name_added(mut m: Meta, key: str) {
+    let cur = parent_of(key)
+    while !cur.is_empty() {
+        let par = parent_of(cur)
+        m.inc_child_dir(par, cur)
+        cur = par
+    }
+}
+
+/// Drops a removed name from every ancestor directory path.
+fn Meta.note_name_removed(mut m: Meta, key: str) {
+    let cur = parent_of(key)
+    while !cur.is_empty() {
+        let par = parent_of(cur)
+        m.dec_child_dir(par, cur)
+        cur = par
+    }
+}
+
+/// Links a name to its inode in the name, per-directory child, and ancestor directory indexes.
+fn Meta.link_name(mut m: Meta, key: str, ino: u64) {
+    let existed = m.names.contains(key)
+    m.names.insert(key.clone(), ino)
+    if key.is_empty() { return }
+    let dir = parent_of(key)
+    let name = base_of(key)
+    let kids = match m.children.remove(dir) {
+        .Some(k) => k,
+        .None => Map.new(),
+    }
+    kids.insert(name, ino)
+    m.children.insert(move dir, move kids)
+    if !existed { m.note_name_added(key) }
+}
+
+/// Drops a name from the name, per-directory child, and ancestor directory indexes.
+fn Meta.unlink_name(mut m: Meta, key: str) {
+    let existed = m.names.remove(key).is_some()
+    if key.is_empty() { return }
+    let dir = parent_of(key)
+    let name = base_of(key)
+    if m.children.remove(dir) is .Some(kids) {
+        let _ = kids.remove(name)
+        if !kids.is_empty() { m.children.insert(dir, move kids) }
+    }
+    if existed { m.note_name_removed(key) }
+}
+
+/// Inodes of every named key strictly below `dir`, even where intermediate directories have no name.
+fn Meta.below_nodes(m: Meta, dir: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if dir.is_empty() { return out }
+    let stack: Vec<str> = []
+    stack.push(dir.clone())
+    while stack.len() > 0 {
+        let d = stack.pop() ?? ""
+        if m.children.get_view(d) is .Some(kids) {
+            for name in kids.keys_view() {
+                if kids.lookup_str(name) is .Some(id) { out.push(id) }
+            }
+        }
+        if m.child_dirs.get_view(d) is .Some(subs) {
+            for sub in subs.keys_view() { stack.push(sub.clone()) }
+        }
+    }
+    out
 }
 
 fn Meta.mark_deleted(mut m: Meta, full: str) {
@@ -199,12 +336,12 @@ fn Meta.moved(mut m: Meta, from: str, to: str) {
         if k == to || k.starts_with(under) { gone.push(k.clone()) }
         if k == from || k.starts_with(below) { if m.names.lookup(k) is .Some(ino) { moving.push((k.clone(), ino)) } }
     }
-    for k in gone { let _ = m.names.remove(k) }
+    for k in gone { m.unlink_name(k) }
     for x in moving {
-        let _ = m.names.remove(x.0)
+        m.unlink_name(x.0)
         let key = "$to${x.0[from.len()..]}"
         if m.nodes.lookup(x.1) is .Some(n) { n.key = key.clone(); m.nodes.insert(x.1, move n) }
-        m.names.insert(move key, x.1)
+        m.link_name(key, x.1)
     }
     m.listings.clear()
     m.batched_dirs.clear()
@@ -223,9 +360,7 @@ fn Meta.changed(mut m: Meta, prefix: str, c: Changes) {
         m.batched_dirs.clear()
         m.prefetched.clear()
         m.list_epoch += 1
-        let all: Vec<u64> = []
-        for k in m.nodes.keys_view() { all.push(k) }
-        for ino in all { m.expire(ino) }
+        m.expire_epoch += 1
         return
     }
     for full in c.keys {
@@ -242,6 +377,15 @@ fn Meta.changed(mut m: Meta, prefix: str, c: Changes) {
 fn Meta.expire(mut m: Meta, ino: u64) {
     // What is newest here isn't made older by what the server says.
     if m.nodes.lookup(ino) is .Some(n) && !n.local { n.at_ms = 0; m.nodes.insert(ino, move n) }
+}
+
+fn base_of(key: str) -> str {
+    let i = key.len()
+    while i > 0 {
+        i -= 1
+        if key.byte(i) == '/' { return key[i + 1..].clone() }
+    }
+    key.clone()
 }
 
 fn parent_of(key: str) -> str {

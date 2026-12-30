@@ -158,10 +158,10 @@ fn Vfs.stat(v: Vfs, key: str) -> Option<Item> needs { base.Outbound, std.sys.Clo
 /// The node, asked again from the server when it is older than the attribute TTL.
 fn Vfs.fresh(v: Vfs, ino: u64, force: bool) -> Node needs { base.Outbound, std.sys.Clock } fails { FsErr } {
     v.poll()
-    let n = v.node(ino)?
+    let (n, epoch) = v.meta.with { mut m => (m.node(ino)?, m.expire_epoch) }
     let now = wall_ms()
     if v.config.async_writes && (v.meta.with { mut m => m.tombstones.contains(v.full(n.key)) }) { fail FsErr { errno: ENOENT } }
-    if ino == ROOT || n.local || n.dir || (!force && now < n.at_ms + v.config.attr_ttl_s * 1000) { return n }
+    if ino == ROOT || n.local || n.dir || (!force && n.at_epoch == epoch && now < n.at_ms + v.config.attr_ttl_s * 1000) { return n }
     let attempt: u64 = 0
     loop {
         let (named, del_epoch, reset_epoch) = v.meta.with { mut m => (m.named(ino, n.key), m.delete_epoch, m.delete_reset_epoch) }
@@ -218,13 +218,12 @@ fn Vfs.find(v: Vfs, parent: u64, name: str) -> Option<u64> needs { base.Outbound
             if v.config.async_writes && m.tombstones.contains(full) { return (true, Option<u64>.None, true, false, m.list_epoch, m.delete_epoch, m.delete_reset_epoch) }
             let known: Option<u64> = .None
             let listed = false
-            if m.names.lookup(key) is .Some(ino) && m.nodes.lookup(ino) is .Some(n) && (n.local || now < n.at_ms + ttl) { known = .Some(ino) }
+            if m.names.lookup(key) is .Some(ino) && m.nodes.get_view(ino) is .Some(n) && (n.local || (n.at_epoch == m.expire_epoch && now < n.at_ms + ttl)) { known = .Some(ino) }
             else if m.listings.get_view(parent) is .Some(l) && now < l.at_ms + ttl {
                 listed = true
-                for x in l.items { if x.key == full || (x.dir && x.key == "$full/") {
+                if l.by_name.lookup_str(full) is .Some(i) && l.items.get_view(i) is .Some(x) {
                     known = .Some(m.intern(key, x, l.at_ms))
-                    if !x.dir { break }
-                } }
+                }
             }
             if v.config.async_writes && known.is_none() && !listed && m.prefetched.get_view(parent) is .Some(pd) {
                 if now < pd.at_ms + ttl {
@@ -305,8 +304,8 @@ fn Vfs.find(v: Vfs, parent: u64, name: str) -> Option<u64> needs { base.Outbound
                 m.last_miss_parent = if found.is_some() { parent } else { 0 }
             }
             if found is .Some(x) { return .Some(m.intern(key, x, now)) }
-            if m.names.lookup(key) is .Some(ino) && m.nodes.lookup(ino) is .Some(n) && n.local { return .Some(ino) }
-            let _ = m.names.remove(key)
+            if m.names.lookup(key) is .Some(ino) && m.nodes.get_view(ino) is .Some(n) && n.local { return .Some(ino) }
+            m.unlink_name(key)
             .None
         }
         if retry { attempt += 1; continue }
@@ -324,11 +323,10 @@ pub fn Vfs.forget(v: Vfs, ino: u64, nlookup: u64) {
     let dropped = v.meta.with { mut m =>
         if m.nodes.lookup(ino) is .Some(n) {
             n.lookups = if n.lookups > nlookup { n.lookups - nlookup } else { 0 }
-            let open = false
-            for k in m.handles.keys_view() { if m.handles.get_view(k) is .Some(h) && h.ino == ino { open = true } }
+            let open = (m.open_counts.lookup(ino) ?? 0) > 0
             if n.lookups > 0 || n.local || open { m.nodes.insert(ino, move n); false }
             else {
-                if m.named(ino, n.key) { let _ = m.names.remove(n.key) }
+                if m.named(ino, n.key) { m.unlink_name(n.key) }
                 let _ = m.nodes.remove(ino)
                 let _ = m.listings.remove(ino)
                 let _ = m.batched_dirs.remove(ino)
@@ -391,7 +389,7 @@ fn Vfs.list(v: Vfs, ino: u64, key: str) -> Vec<Item> needs { base.Outbound, std.
         }
         if m.list_epoch == epoch && m.delete_reset_epoch == reset_epoch {
             if m.listings.len() >= 1024 { m.listings.clear() }
-            m.listings.insert(ino, Listing { items: out.clone(), at_ms: now })
+            m.listings.insert(ino, Listing.of(out.clone(), now))
         }
     }
     out
@@ -430,12 +428,16 @@ fn Vfs.names_in(v: Vfs, ino: u64) -> Vec<Item> needs { base.Outbound, std.sys.Cl
             }
             for name in dead { let _ = by_name.remove(name) }
         }
-        for id in m.nodes.keys_view() {
-            let .Some(c) = m.nodes.get_view(id) else { continue }
-            if !c.local || !m.named(id, c.key) || !parent_is(c.key, n.key) { continue }
-            let full = v.full(c.key)
-            let name = full[prefix.len()..].clone()
-            by_name.insert(move name, Item { key: full, dir: false, size: c.size, mtime_ms: c.mtime_ms, etag: c.etag.clone() })
+        if m.children.get_view(n.key) is .Some(kids) {
+            for cname in kids.keys_view() {
+                if kids.lookup_str(cname) is .Some(id) {
+                    let .Some(c) = m.nodes.get_view(id) else { continue }
+                    if !c.local || !m.named(id, c.key) || !parent_is(c.key, n.key) { continue }
+                    let full = v.full(c.key)
+                    let name = full[prefix.len()..].clone()
+                    by_name.insert(move name, Item { key: full, dir: false, size: c.size, mtime_ms: c.mtime_ms, etag: c.etag.clone() })
+                }
+            }
         }
     }
     let out: Vec<Item> = Vec.with_capacity(by_name.len())
@@ -508,8 +510,9 @@ pub fn Vfs.releasedir(v: Vfs, ino: u64, fh: u64) { v.meta.with { mut m => let _ 
 fn Vfs.handle(v: Vfs, ino: u64, write: bool) -> u64 {
     v.meta.with { mut m =>
         m.last_fh += 1
-        m.handles.insert(m.last_fh, Handle { ino, write, next: 0, streak: 0 })
-        m.last_fh
+        let fh = m.last_fh
+        m.add_handle(fh, Handle { ino, write, next: 0, streak: 0 })
+        fh
     }
 }
 
@@ -630,15 +633,17 @@ fn Vfs.read_remote(v: Vfs, ino: u64, fh: u64, n: Node, offset: u64, size: u64) -
             let near = offset <= h.next + 4 * CHUNK && end + 4 * CHUNK >= h.next
             let old_streak = h.streak
             let advanced = offset > 0 && end > h.next
+            let next = h.next
+            let streak = h.streak
             if near {
-                h.streak = if old_streak == 0 { 1 } else if advanced { old_streak + 1 } else { old_streak }
-                h.next = if end > h.next { end } else { h.next }
+                streak = if old_streak == 0 { 1 } else if advanced { old_streak + 1 } else { old_streak }
+                next = if end > h.next { end } else { h.next }
             } else {
-                h.streak = 0
-                h.next = end
+                streak = 0
+                next = end
             }
-            in_order = near && (h.streak >= 2 || (offset == 0 && !probe))
-            m.handles.insert(fh, move h)
+            in_order = near && (streak >= 2 || (offset == 0 && !probe))
+            m.update_handle_streak(fh, next, streak)
         }
         in_order
     }
@@ -830,6 +835,7 @@ fn Vfs.commit_into(v: Vfs, ino: u64, move s: Stage, last: bool) needs { base.Out
                     x.local = false
                     x.prefetched = false
                     x.at_ms = now
+                    x.at_epoch = m.expire_epoch
                     x.gen = m.new_gen()
                     x.write_gen = m.new_write_gen()
                     m.nodes.insert(ino, move x)
@@ -1067,7 +1073,7 @@ pub fn Vfs.release(v: Vfs, ino: u64, fh: u64) needs { base.Outbound, std.sys.Clo
 
 fn Vfs.release_held(v: Vfs, ino: u64, fh: u64) needs { base.Outbound, std.sys.Clock } fails { FsErr } {
     let others = v.meta.with { mut m =>
-        let _ = m.handles.remove(fh)
+        let _ = m.remove_handle(fh)
         m.writing(ino)
     }
     if others { return }
