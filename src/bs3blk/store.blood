@@ -717,6 +717,7 @@ pub fn Store.list_all(s: Store, rel_prefix: str, timeout_ms: u64) -> Vec<ListEnt
 // ---------------------------------------------------------------------------
 
 const IDLE_MAX: u64 = 32
+const MAX_IDLE_TARGETS: u64 = 8
 const IDLE_FOR_MS: u64 = 20_000
 const HEAD_MAX: u64 = 65_536
 const HEAD_READ: u64 = 8_192
@@ -1288,26 +1289,60 @@ priv fn has_header(headers: Vec<(str, str)>, name: str) -> bool {
     false
 }
 
-priv fn pop_idle(pool: std.sync.Mutex<Pool>, key: str) -> Option<Conn> {
+priv fn pop_idle(pool: std.sync.Mutex<Pool>, key: str) -> Option<Conn> needs { std.sys.Net, std.sys.Poll } {
     pool.with { mut p =>
         let got: Option<Conn> = .None
         if p.idle.index_of_str_opt(key) is .Some(idx) {
             got = (try p.idle.pop_at(idx)).ok()
+            let empty = p.idle.values_view_mut()[idx].is_empty()
+            if empty && p.idle.len() > MAX_IDLE_TARGETS {
+                match p.idle.shift_remove(key.clone()) {
+                    .Some(list) => list.drain_with { move c => Conn.drop(move c) },
+                    .None => (),
+                }
+            }
         }
         got
     }
 }
 
-priv fn return_idle(pool: std.sync.Mutex<Pool>, key: str, move conn: Conn) -> Option<Conn> {
+priv fn return_idle(pool: std.sync.Mutex<Pool>, key: str, move conn: Conn) -> Option<Conn> needs { std.sys.Net, std.sys.Poll } {
     pool.with { mut p =>
-        let idx = p.idle.ensure_str(key, [])
-        let lists = p.idle.values_view_mut()
-        if lists[idx].len() < IDLE_MAX {
-            lists[idx].push(move conn)
-            Option.None
-        } else {
-            Option.Some(move conn)
+        let out: Option<Conn> = .None
+        match p.idle.index_of_str_opt(key) {
+            .Some(idx) => {
+                let lists = p.idle.values_view_mut()
+                if lists[idx].len() < IDLE_MAX {
+                    lists[idx].push(move conn)
+                } else {
+                    out = .Some(move conn)
+                }
+            },
+            .None => {
+                if p.idle.len() >= MAX_IDLE_TARGETS {
+                    let keys = p.idle.keys()
+                    for k in keys {
+                        if p.idle.index_of_str_opt(k) is .Some(idx) {
+                            let empty = p.idle.values_view()[idx].is_empty()
+                            if empty {
+                                match p.idle.shift_remove(k) {
+                                    .Some(list) => list.drain_with { move c => Conn.drop(move c) },
+                                    .None => (),
+                                }
+                            }
+                        }
+                    }
+                }
+                if p.idle.len() >= MAX_IDLE_TARGETS {
+                    out = .Some(move conn)
+                } else {
+                    let idx = p.idle.ensure_str(key, [])
+                    let lists = p.idle.values_view_mut()
+                    lists[idx].push(move conn)
+                }
+            },
         }
+        out
     }
 }
 
@@ -1366,7 +1401,11 @@ pub layer BoundedDns.Live: BoundedDns needs { bs3blk.BootClock, std.sys.Dns, std
         defer std.sync.Channel.release(move ch)
         let sink = std.sync.Channel.sink(ch)
         let job = DnsJob { host: host.clone(), sink: move sink, counter: move inflight }
-        let spawned = std.sys.Thread.spawn(job, .{ stack_bytes: .Some(262_144) }, { move j => dns_worker(move j) })
+        // Spawn inside a stateless frame so PoolState's provider state is out of
+        // reach of the helper thread.
+        let spawned = provide { std.sys.Dns.Live, std.sys.Threads.Live } {
+            std.sys.Thread.spawn(job, .{ stack_bytes: .Some(262_144) }, { move j => dns_worker(move j) })
+        }
         let thread = match spawned {
             .Ok(t) => t,
             .Err(e) => {
@@ -1501,8 +1540,6 @@ pub layer PoolState.Live: PoolState needs { std.sys.Net, std.sys.Poll } {
     fn reap() {
         let count = std.sync.Shared.with(pending) { a => a.load(.Acquire) }
         if count == 0 { return }
-        let running = std.sync.Shared.with(inflight) { a => a.load(.Acquire) }
-        if running > 0 { return }
         reap_dns_threads(pool, pending)
     }
     fn acquire_slot() -> bool {
@@ -1701,4 +1738,4 @@ priv layer OutboundClient: base.Outbound needs { bs3blk.BootClock, BoundedDns, s
 
 
 /// Bundle: connection pool state, bounded DNS helper service, and the HTTP client layer.
-pub layer Outbound.Bounded = { PoolState.Live, BoundedDns.Live, OutboundClient }
+pub layer Outbound.Bounded = { BoundedDns.Live, PoolState.Live, OutboundClient }
