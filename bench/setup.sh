@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Builds s0 and the pure-Blood bench binary, and takes the rivals from their official images. Needs Docker and Blood 0.0.26.
+# Builds s0 and the pure-Blood bench binary, and takes the rivals from their official images. Needs Docker and Blood 0.0.28.
 #   setup.sh DIR
 set -euo pipefail
 mkdir -p "$1"; bin=$(realpath "$1")

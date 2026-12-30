@@ -21,7 +21,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
         return read_object.run(args[1..])
     }
     if args[0] == "deploy-client" {
-        return provide { std.sys.TlsRoots.Test, http.DnsLookup, std.tasks.PoolTasks, http.Client.Reactor(deploy_client.client_config()) } {
+        return provide { tls.awslc.Sys, tls.awslc.Live, std.sys.TlsRoots.Test, http.DnsLookup, std.tasks.PoolTasks, http.Client.Reactor(deploy_client.client_config()) } {
             deploy_client.main(args[1..])
         }
     }
