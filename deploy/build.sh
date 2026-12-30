@@ -15,7 +15,7 @@ mkdir -p "$out/image/licenses" "$out/$name"
 
 bin="${BS3_BIN:-${S0_BIN:-}}"
 if [ -n "$bin" ]; then cp "$bin" "$out/image/bs3"
-# --release and --opt 3 are Blood 0.0.26's defaults (same bytes without them). Full LTO was measured: more than twice
+# --release and --opt 3 are Blood 0.0.28's defaults (same bytes without them). Full LTO was measured: more than twice
 # the build time of thin, a slightly larger binary and no clear throughput gain.
 # PGO is not wired in: on 0.0.24, `--pgo generate=DIR` needs clang's libclang_rt.profile and llvm-profdata. The
 # steps, not yet run end to end: build with `--pgo generate=DIR`, run a load, stop the server, then
@@ -28,7 +28,10 @@ box="$(docker create "$CADDY_IMAGE")"
 trap 'docker rm -f "$box" >/dev/null' EXIT
 docker cp -q "$box:/usr/bin/caddy" "$out/image/caddy"
 docker cp -q "$box:/etc/ssl/certs/ca-certificates.crt" "$out/image/ca-certificates.crt" # The base image has none.
-echo "caddy $CADDY_VERSION, Apache License 2.0, https://github.com/caddyserver/caddy" > "$out/image/licenses/NOTICE"
+printf '%s\n' \
+  "caddy $CADDY_VERSION, Apache License 2.0, https://github.com/caddyserver/caddy" \
+  "AWS-LC + Argon2 (static), Apache License 2.0 OR ISC / CC0-1.0, https://github.com/aws/aws-lc; see LICENSE.aws-lc, NOTICE.aws-lc, LICENSE.argon2" \
+  > "$out/image/licenses/NOTICE"
 cp "$here/licenses/"* "$out/image/licenses/"
 
 cp "$here/Caddyfile" "$here/Caddyfile.website" "$here/Caddyfile.cloudflare" "$here/entrypoint.sh" "$out/image/"

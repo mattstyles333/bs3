@@ -21,6 +21,12 @@ pub shareable extern service NbdSys {
     fn close_fd(fd: i32) -> i32 = "bs3_nbd_close_fd"
     fn sock_send_all(fd: i32, @ptr src: [u8], len: u64) -> i32 = "bs3_nbd_sock_send_all"
     fn sock_recv_some(fd: i32, @ptr mut dst: [u8], len: u64) -> i64 = "bs3_nbd_sock_recv_some"
+    fn sock_set_timeout(fd: i32, timeout_ms: i32) -> i32 = "bs3_nbd_sock_set_timeout"
+    fn unix_listen(@ptr path: [u8], path_len: u64, mode: i32, @ptr mut out_id: [u8], id_len: u64) -> i32 = "bs3_nbd_unix_listen"
+    fn unix_unlink_owned(@ptr path: [u8], path_len: u64, dev: u64, ino: u64) -> i32 = "bs3_nbd_unix_unlink_owned"
+    fn tcp_listen(@ptr host: [u8], host_len: u64, port: u16, backlog: i32) -> i32 = "bs3_nbd_tcp_listen"
+    fn tcp_local_port(fd: i32) -> i32 = "bs3_nbd_tcp_local_port"
+    fn accept_timeout(listen_fd: i32, timeout_ms: i32) -> i32 = "bs3_nbd_accept_timeout"
 }
 
 fn last_err(why: str) -> NbdErr needs { NbdSys } {
@@ -78,8 +84,10 @@ pub fn NbdDev.open(path: str) -> NbdDev needs { NbdSys } fails { NbdErr } {
     NbdDev { fd: rc }
 }
 
-/// Validates geometry/flags and configures the kernel NBD device (`NBD_CLEAR_SOCK`,
-/// `NBD_SET_BLKSIZE`, `NBD_SET_SIZE_BLOCKS`, `NBD_SET_FLAGS`, optional `NBD_SET_TIMEOUT` and `BLKROSET`).
+/// Validates geometry/flags and configures the kernel NBD device (`NBD_SET_BLKSIZE`,
+/// `NBD_SET_SIZE_BLOCKS`, `NBD_SET_FLAGS`, `NBD_SET_TIMEOUT` and `BLKROSET`).
+/// Call only after `add_sock` succeeds: on Linux, `NBD_SET_SOCK` establishes exclusive
+/// device ownership, while configuration ioctls must not touch an occupied device.
 pub fn NbdDev.configure(dev: NbdDev, blksize: u32, size_bytes: u64, nbd_flags: u32, timeout_s: u32) needs { NbdSys } fails { NbdErr } {
     if NbdSys.configure(dev.fd, blksize, size_bytes, nbd_flags, timeout_s) < 0 {
         fail last_err("nbd configure failed")
@@ -153,4 +161,88 @@ pub fn NbdSock.close(move sock: NbdSock) needs { NbdSys } {
     if fd >= 0 {
         let _ = NbdSys.close_fd(fd)
     }
+}
+
+/// Wraps an owned connected file descriptor as an `NbdSock`.
+pub fn NbdSock.from_fd(fd: i32) -> NbdSock {
+    NbdSock { fd }
+}
+
+/// Releases ownership of the descriptor without closing it.
+pub fn NbdSock.into_raw_fd(move sock: NbdSock) -> i32 {
+    let NbdSock { fd } = move sock
+    fd
+}
+
+/// Returns the underlying descriptor without consuming the handle.
+pub fn NbdSock.raw_fd(sock: NbdSock) -> i32 {
+    sock.fd
+}
+
+/// Sets socket send/receive timeouts in milliseconds so loops can poll `stop`.
+pub fn NbdSock.set_timeout_ms(sock: NbdSock, timeout_ms: i32) -> bool needs { NbdSys } {
+    NbdSys.sock_set_timeout(sock.fd, timeout_ms) == 0
+}
+
+/// Returns the underlying descriptor without consuming the handle.
+pub fn NbdDev.raw_fd(dev: NbdDev) -> i32 {
+    dev.fd
+}
+
+/// Identity of a bound Unix socket inode, used for ownership-safe cleanup.
+@derive(Copy, std.Show)
+pub struct UnixId {
+    pub dev: u64
+    pub ino: u64
+}
+
+/// Binds, chmods and listens on a non-blocking AF_UNIX stream socket, returning an owning
+/// `NbdSock` plus the bound socket's `(dev, ino)`. Fails `EADDRINUSE` instead of displacing
+/// a live listener or non-socket path; only a verified stale socket is replaced.
+pub fn unix_listen(path: str, mode: i32) -> (NbdSock, UnixId) needs { NbdSys } fails { NbdErr } {
+    let bytes = std.bytes.of_str(path)
+    let id_buf = std.bytes.Bytes.zeroed(16)
+    let id_mut = id_buf.slice_mut(0, 16)
+    let rc = NbdSys.unix_listen(bytes.view_of(), bytes.len(), mode, mut id_mut, 16)
+    if rc < 0 {
+        fail last_err("nbd unix_listen failed")
+    }
+    let dev = std.bytes.load_u64_le(id_buf.view_of(), 0)
+    let ino = std.bytes.load_u64_le(id_buf.view_of(), 8)
+    (NbdSock { fd: rc }, UnixId { dev, ino })
+}
+
+/// Unlinks `path` only if it is a socket still carrying `id`; missing or replaced paths are a no-op.
+pub fn unix_unlink_owned(path: str, id: UnixId) needs { NbdSys } fails { NbdErr } {
+    let bytes = std.bytes.of_str(path)
+    let rc = NbdSys.unix_unlink_owned(bytes.view_of(), bytes.len(), id.dev, id.ino)
+    if rc < 0 {
+        fail last_err("nbd unix_unlink_owned failed")
+    }
+}
+
+/// Binds and listens on a numeric IPv4/IPv6 TCP address, returning an owning `NbdSock`.
+pub fn tcp_listen(host: str, port: u16, backlog: i32) -> NbdSock needs { NbdSys } fails { NbdErr } {
+    let bytes = std.bytes.of_str(host)
+    let rc = NbdSys.tcp_listen(bytes.view_of(), bytes.len(), port, backlog)
+    if rc < 0 {
+        fail last_err("nbd tcp_listen failed")
+    }
+    NbdSock { fd: rc }
+}
+
+/// Returns the local bound TCP port of a listening socket.
+pub fn tcp_local_port(sock: NbdSock) -> u16 needs { NbdSys } fails { NbdErr } {
+    let port = NbdSys.tcp_local_port(sock.fd)
+    if port <= 0 || port > 65535 {
+        fail last_err("nbd tcp_local_port failed")
+    }
+    port.to_u16()
+}
+
+/// Waits up to `timeout_ms` for a connection and accepts it, or returns `.None` on timeout/error.
+pub fn accept_timeout(listener: NbdSock, timeout_ms: i32) -> Option<NbdSock> needs { NbdSys } {
+    let fd = NbdSys.accept_timeout(listener.fd, timeout_ms)
+    if fd < 0 { return .None }
+    .Some(NbdSock { fd })
 }

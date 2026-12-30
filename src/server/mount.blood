@@ -104,7 +104,7 @@ priv fn https_client() -> http.ClientReactorConfig {
     http.ClientReactorConfig.with_read_chunk_bytes(http.ClientReactorConfig.with_max_idle_per_host(c, 32), 1_048_576)
 }
 
-priv fn run_mount(args: [str]) -> u8 needs { fuse.Scm, std.tasks.Tasks, std.sys.Host, std.os.Libc } {
+priv fn run_mount(args: [str]) -> u8 needs { fuse.Scm, std.tasks.Tasks, std.sys.Host, std.os.Libc, tls.Tls } {
     provide { http.DnsLookup, http.Client.Reactor(https_client()), bs3fs.Outbound.Pooled } {
         try {
             let c = bs3fs.parse_mount_args(args)?

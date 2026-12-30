@@ -6,7 +6,7 @@ Containers also take `BS3_METRICS_TOKEN`, `BS3_ZONE`, `BS3_WEB_DOMAIN` (switches
 
 For Kubernetes with the BS3 names, use `kubernetes/bs3-single.yaml`, `bs3-cluster.yaml` or `bs3-multisite.yaml`, with secrets `bs3-root`, `bs3-keys`, `bs3-tls` in place of the `s0-` ones below, and optionally `kubectl create secret generic bs3-metrics --from-literal=token=$(openssl rand -hex 24)`.
 
-s0 is a preview, and nothing is published yet, so build the packages first. This needs Blood 0.0.26 and Docker:
+s0 is a preview, and nothing is published yet, so build the packages first. This needs Blood 0.0.28 and Docker:
 
 ```sh
 deploy/build.sh     # the image s0:0.1.0 and .blood/deploy/s0-0.1.0-linux-x86_64.tar.gz
