@@ -1,0 +1,736 @@
+namespace csi
+
+// Kubernetes COSI v1alpha1 (`cosi.v1alpha1.Identity` + `cosi.v1alpha1.Provisioner`)
+// protobuf v3 codec, strict validation layer, and gRPC dispatcher.
+
+/// Default COSI driver name reported by `DriverGetInfo`.
+pub const COSI_DRIVER_NAME: str = "s3.bs3.io"
+
+/// COSI v1alpha1 RPC paths.
+pub const PATH_COSI_DRIVER_GET_INFO: str = "/cosi.v1alpha1.Identity/DriverGetInfo"
+pub const PATH_COSI_CREATE_BUCKET: str = "/cosi.v1alpha1.Provisioner/DriverCreateBucket"
+pub const PATH_COSI_DELETE_BUCKET: str = "/cosi.v1alpha1.Provisioner/DriverDeleteBucket"
+pub const PATH_COSI_GRANT_ACCESS: str = "/cosi.v1alpha1.Provisioner/DriverGrantBucketAccess"
+pub const PATH_COSI_REVOKE_ACCESS: str = "/cosi.v1alpha1.Provisioner/DriverRevokeBucketAccess"
+
+// S3SignatureVersion enum values.
+pub const COSI_S3_SIGNATURE_UNKNOWN: i32 = 0
+pub const COSI_S3_SIGNATURE_V2: i32 = 1
+pub const COSI_S3_SIGNATURE_V4: i32 = 2
+
+// AuthenticationType enum values.
+pub const COSI_AUTH_UNKNOWN: i32 = 0
+pub const COSI_AUTH_KEY: i32 = 1
+pub const COSI_AUTH_IAM: i32 = 2
+
+/// Maximum map entries accepted in a COSI request (`parameters`, contexts, secrets).
+pub const COSI_MAX_MAP_ENTRIES: u64 = 64
+
+/// Structured gRPC error returned by a `CosiBackend`.
+@derive(std.Show)
+pub struct CosiErr {
+    pub code: u32
+    pub msg: str
+}
+
+/// Bucket created by `CosiBackend.create_bucket`.
+pub struct CosiBucketInfo {
+    pub bucket_id: str
+    pub r#region: str
+}
+
+/// S3 credentials and bucket coordinates returned by `CosiBackend.grant_bucket_access`.
+pub struct CosiAccessGrant {
+    pub account_id: str
+    pub endpoint: str
+    pub r#region: str
+    pub access_key_id: str
+    pub access_secret_key: str
+    pub bucket_name: str
+}
+
+/// Storage operations behind the COSI Provisioner service.
+pub shareable service CosiBackend {
+    fn driver_name() -> str;
+    fn create_bucket(name: str, parameters: Vec<(str, str)>) -> CosiBucketInfo fails { CosiErr };
+    fn delete_bucket(bucket_id: str, delete_context: Vec<(str, str)>) fails { CosiErr };
+    fn grant_bucket_access(bucket_id: str, name: str, parameters: Vec<(str, str)>) -> CosiAccessGrant fails { CosiErr };
+    fn revoke_bucket_access(bucket_id: str, account_id: str, revoke_context: Vec<(str, str)>) fails { CosiErr };
+}
+
+// ============================================================================
+// COSI v1alpha1 Wire Messages
+// ============================================================================
+
+pub struct CosiDriverGetInfoResponse {
+    pub name: str
+}
+
+pub struct CosiCreateBucketRequest {
+    pub name: str
+    pub parameters: Vec<(str, str)>
+}
+
+/// S3 member of the `Protocol.type` oneof.
+pub struct CosiS3 {
+    pub r#region: str
+    pub signature_version: i32
+}
+
+pub struct CosiCreateBucketResponse {
+    pub bucket_id: str
+    pub s3: Option<CosiS3>
+}
+
+pub struct CosiDeleteBucketRequest {
+    pub bucket_id: str
+    pub delete_context: Vec<(str, str)>
+}
+
+pub struct CosiGrantBucketAccessRequest {
+    pub bucket_id: str
+    pub name: str
+    pub authentication_type: i32
+    pub parameters: Vec<(str, str)>
+}
+
+pub struct CosiCredentialDetails {
+    pub secrets: Vec<(str, str)>
+}
+
+pub struct CosiGrantBucketAccessResponse {
+    pub account_id: str
+    pub credentials: Vec<(str, CosiCredentialDetails)>
+}
+
+pub struct CosiRevokeBucketAccessRequest {
+    pub bucket_id: str
+    pub account_id: str
+    pub revoke_access_context: Vec<(str, str)>
+}
+
+// ============================================================================
+// Private codec helpers
+// ============================================================================
+
+priv fn cosi_expect_wire(wire: u64, want: u64) fails { ProtoErr } {
+    if wire != want {
+        fail .BadWireType
+    }
+}
+
+priv fn cosi_upsert_cred_map(mut xs: Vec<(str, CosiCredentialDetails)>, move key: str, move val: CosiCredentialDetails) {
+    for i in 0..xs.len() {
+        if xs[i].0 == key {
+            xs[i].1 = CosiCredentialDetails { secrets: move val.secrets }
+            return
+        }
+    }
+    xs.push((move key, move val))
+}
+
+priv fn cosi_validate_empty_request(req: [u8]) -> bool {
+    let r = PbReader.from_slice(req)
+    while !r.is_eof() {
+        match try r.read_tag() {
+            .Ok((_, wire)) => {
+                let skipped = try r.skip_field(wire)
+                if skipped is .Err(_) {
+                    return false
+                }
+            }
+            .Err(_) => return false,
+        }
+    }
+    true
+}
+
+priv fn cosi_read_s3_sub(mut r: PbReader, move cur: Option<CosiS3>) -> CosiS3 fails { ProtoErr } {
+    let (prev_end, sub_end) = r.enter_sub()?
+    let base = cur ?? CosiS3 { r#region: "", signature_version: 0 }
+    let r#region = base.r#region
+    let signature_version = base.signature_version
+    while !r.is_eof() {
+        let (field, wire) = r.read_tag()?
+        if field == 1 {
+            cosi_expect_wire(wire, WIRE_LEN)?
+            r#region = r.read_str()?
+        } else if field == 2 {
+            cosi_expect_wire(wire, WIRE_VARINT)?
+            signature_version = r.read_i32()?
+        } else {
+            r.skip_field(wire)?
+        }
+    }
+    r.leave_sub(prev_end, sub_end)?
+    CosiS3 { r#region, signature_version }
+}
+
+priv fn cosi_read_protocol_sub(mut r: PbReader, move cur: Option<CosiS3>) -> Option<CosiS3> fails { ProtoErr } {
+    let (prev_end, sub_end) = r.enter_sub()?
+    let out = cur
+    while !r.is_eof() {
+        let (field, wire) = r.read_tag()?
+        if field == 1 {
+            cosi_expect_wire(wire, WIRE_LEN)?
+            out = .Some(cosi_read_s3_sub(mut r, move out)?)
+        } else if field == 2 || field == 3 {
+            cosi_expect_wire(wire, WIRE_LEN)?
+            r.skip_field(wire)?
+            out = .None
+        } else {
+            r.skip_field(wire)?
+        }
+    }
+    r.leave_sub(prev_end, sub_end)?
+    out
+}
+
+priv fn cosi_read_credential_entry(mut r: PbReader) -> (str, CosiCredentialDetails) fails { ProtoErr } {
+    let (prev_end, sub_end) = r.enter_sub()?
+    let key = ""
+    let secrets: Vec<(str, str)> = []
+    let secret_entries: u64 = 0
+    while !r.is_eof() {
+        let (field, wire) = r.read_tag()?
+        if field == 1 {
+            cosi_expect_wire(wire, WIRE_LEN)?
+            key = r.read_str()?
+        } else if field == 2 {
+            cosi_expect_wire(wire, WIRE_LEN)?
+            let (p2, s2) = r.enter_sub()?
+            while !r.is_eof() {
+                let (f2, w2) = r.read_tag()?
+                if f2 == 1 {
+                    cosi_expect_wire(w2, WIRE_LEN)?
+                    secret_entries += 1
+                    if secret_entries > COSI_MAX_MAP_ENTRIES {
+                        fail .FieldOverflow
+                    }
+                    upsert_str_map(mut secrets, r.read_map_entry()?)
+                } else {
+                    r.skip_field(w2)?
+                }
+            }
+            r.leave_sub(p2, s2)?
+        } else {
+            r.skip_field(wire)?
+        }
+    }
+    r.leave_sub(prev_end, sub_end)?
+    (key, CosiCredentialDetails { secrets })
+}
+
+// ============================================================================
+// Public encode/decode helpers
+// ============================================================================
+
+pub fn encode_cosi_driver_get_info_response(m: CosiDriverGetInfoResponse) -> Vec<u8> {
+    let w = PbWriter.with_capacity(m.name.len() + 8)
+    if !m.name.is_empty() {
+        w.write_str(1, m.name)
+    }
+    w.into_bytes()
+}
+
+pub fn decode_cosi_driver_get_info_response(b: [u8]) -> CosiDriverGetInfoResponse fails { ProtoErr } {
+    let r = PbReader.from_slice(b)
+    let name = ""
+    while !r.is_eof() {
+        let (field, wire) = r.read_tag()?
+        if field == 1 {
+            cosi_expect_wire(wire, WIRE_LEN)?
+            name = r.read_str()?
+        } else {
+            r.skip_field(wire)?
+        }
+    }
+    CosiDriverGetInfoResponse { name }
+}
+
+pub fn encode_cosi_create_bucket_request(m: CosiCreateBucketRequest) -> Vec<u8> {
+    let w = PbWriter.with_capacity(m.name.len() + m.parameters.len() * 32 + 16)
+    if !m.name.is_empty() {
+        w.write_str(1, m.name)
+    }
+    write_str_map(mut w, 2, m.parameters)
+    w.into_bytes()
+}
+
+pub fn decode_cosi_create_bucket_request(b: [u8]) -> CosiCreateBucketRequest fails { ProtoErr } {
+    let r = PbReader.from_slice(b)
+    let name = ""
+    let parameters: Vec<(str, str)> = []
+    let param_entries: u64 = 0
+    while !r.is_eof() {
+        let (field, wire) = r.read_tag()?
+        if field == 1 {
+            cosi_expect_wire(wire, WIRE_LEN)?
+            name = r.read_str()?
+        } else if field == 2 {
+            cosi_expect_wire(wire, WIRE_LEN)?
+            param_entries += 1
+            if param_entries > COSI_MAX_MAP_ENTRIES {
+                fail .FieldOverflow
+            }
+            upsert_str_map(mut parameters, r.read_map_entry()?)
+        } else {
+            r.skip_field(wire)?
+        }
+    }
+    CosiCreateBucketRequest { name, parameters }
+}
+
+pub fn encode_cosi_create_bucket_response(m: CosiCreateBucketResponse) -> Vec<u8> {
+    let w = PbWriter.with_capacity(m.bucket_id.len() + 40)
+    if !m.bucket_id.is_empty() {
+        w.write_str(1, m.bucket_id)
+    }
+    if m.s3 is .Some(s3) {
+        let s3w = PbWriter.with_capacity(s3.r#region.len() + 12)
+        if !s3.r#region.is_empty() {
+            s3w.write_str(1, s3.r#region)
+        }
+        if s3.signature_version != 0 {
+            s3w.write_i32(2, s3.signature_version)
+        }
+        let proto = PbWriter.with_capacity(s3w.len() + 4)
+        proto.write_msg(1, s3w.view_of())
+        w.write_msg(2, proto.view_of())
+    }
+    w.into_bytes()
+}
+
+pub fn decode_cosi_create_bucket_response(b: [u8]) -> CosiCreateBucketResponse fails { ProtoErr } {
+    let r = PbReader.from_slice(b)
+    let bucket_id = ""
+    let s3: Option<CosiS3> = .None
+    while !r.is_eof() {
+        let (field, wire) = r.read_tag()?
+        if field == 1 {
+            cosi_expect_wire(wire, WIRE_LEN)?
+            bucket_id = r.read_str()?
+        } else if field == 2 {
+            cosi_expect_wire(wire, WIRE_LEN)?
+            s3 = cosi_read_protocol_sub(mut r, move s3)?
+        } else {
+            r.skip_field(wire)?
+        }
+    }
+    CosiCreateBucketResponse { bucket_id, s3 }
+}
+
+pub fn encode_cosi_delete_bucket_request(m: CosiDeleteBucketRequest) -> Vec<u8> {
+    let w = PbWriter.with_capacity(m.bucket_id.len() + m.delete_context.len() * 32 + 16)
+    if !m.bucket_id.is_empty() {
+        w.write_str(1, m.bucket_id)
+    }
+    write_str_map(mut w, 2, m.delete_context)
+    w.into_bytes()
+}
+
+pub fn decode_cosi_delete_bucket_request(b: [u8]) -> CosiDeleteBucketRequest fails { ProtoErr } {
+    let r = PbReader.from_slice(b)
+    let bucket_id = ""
+    let delete_context: Vec<(str, str)> = []
+    let ctx_entries: u64 = 0
+    while !r.is_eof() {
+        let (field, wire) = r.read_tag()?
+        if field == 1 {
+            cosi_expect_wire(wire, WIRE_LEN)?
+            bucket_id = r.read_str()?
+        } else if field == 2 {
+            cosi_expect_wire(wire, WIRE_LEN)?
+            ctx_entries += 1
+            if ctx_entries > COSI_MAX_MAP_ENTRIES {
+                fail .FieldOverflow
+            }
+            upsert_str_map(mut delete_context, r.read_map_entry()?)
+        } else {
+            r.skip_field(wire)?
+        }
+    }
+    CosiDeleteBucketRequest { bucket_id, delete_context }
+}
+
+pub fn encode_cosi_grant_bucket_access_request(m: CosiGrantBucketAccessRequest) -> Vec<u8> {
+    let w = PbWriter.with_capacity(m.bucket_id.len() + m.name.len() + m.parameters.len() * 32 + 24)
+    if !m.bucket_id.is_empty() {
+        w.write_str(1, m.bucket_id)
+    }
+    if !m.name.is_empty() {
+        w.write_str(2, m.name)
+    }
+    if m.authentication_type != 0 {
+        w.write_i32(3, m.authentication_type)
+    }
+    write_str_map(mut w, 4, m.parameters)
+    w.into_bytes()
+}
+
+pub fn decode_cosi_grant_bucket_access_request(b: [u8]) -> CosiGrantBucketAccessRequest fails { ProtoErr } {
+    let r = PbReader.from_slice(b)
+    let bucket_id = ""
+    let name = ""
+    let authentication_type: i32 = 0
+    let parameters: Vec<(str, str)> = []
+    let param_entries: u64 = 0
+    while !r.is_eof() {
+        let (field, wire) = r.read_tag()?
+        if field == 1 {
+            cosi_expect_wire(wire, WIRE_LEN)?
+            bucket_id = r.read_str()?
+        } else if field == 2 {
+            cosi_expect_wire(wire, WIRE_LEN)?
+            name = r.read_str()?
+        } else if field == 3 {
+            cosi_expect_wire(wire, WIRE_VARINT)?
+            authentication_type = r.read_i32()?
+        } else if field == 4 {
+            cosi_expect_wire(wire, WIRE_LEN)?
+            param_entries += 1
+            if param_entries > COSI_MAX_MAP_ENTRIES {
+                fail .FieldOverflow
+            }
+            upsert_str_map(mut parameters, r.read_map_entry()?)
+        } else {
+            r.skip_field(wire)?
+        }
+    }
+    CosiGrantBucketAccessRequest { bucket_id, name, authentication_type, parameters }
+}
+
+priv fn cosi_encode_credential_details(secrets: [(str, str)]) -> Vec<u8> {
+    let w = PbWriter.with_capacity(secrets.len() * 48 + 8)
+    write_str_map(mut w, 1, secrets)
+    w.into_bytes()
+}
+
+pub fn encode_cosi_grant_bucket_access_response(m: CosiGrantBucketAccessResponse) -> Vec<u8> {
+    let w = PbWriter.with_capacity(m.account_id.len() + m.credentials.len() * 128 + 16)
+    if !m.account_id.is_empty() {
+        w.write_str(1, m.account_id)
+    }
+    for i in 0..m.credentials.len() {
+        let details = cosi_encode_credential_details(m.credentials[i].1.secrets)
+        let entry = PbWriter.with_capacity(m.credentials[i].0.len() + details.len() + 12)
+        if !m.credentials[i].0.is_empty() {
+            entry.write_str(1, m.credentials[i].0)
+        }
+        entry.write_msg(2, details.view_of())
+        w.write_msg(2, entry.view_of())
+    }
+    w.into_bytes()
+}
+
+pub fn decode_cosi_grant_bucket_access_response(b: [u8]) -> CosiGrantBucketAccessResponse fails { ProtoErr } {
+    let r = PbReader.from_slice(b)
+    let account_id = ""
+    let credentials: Vec<(str, CosiCredentialDetails)> = []
+    let cred_entries: u64 = 0
+    while !r.is_eof() {
+        let (field, wire) = r.read_tag()?
+        if field == 1 {
+            cosi_expect_wire(wire, WIRE_LEN)?
+            account_id = r.read_str()?
+        } else if field == 2 {
+            cosi_expect_wire(wire, WIRE_LEN)?
+            cred_entries += 1
+            if cred_entries > COSI_MAX_MAP_ENTRIES {
+                fail .FieldOverflow
+            }
+            let (k, v) = cosi_read_credential_entry(mut r)?
+            cosi_upsert_cred_map(mut credentials, move k, move v)
+        } else {
+            r.skip_field(wire)?
+        }
+    }
+    CosiGrantBucketAccessResponse { account_id, credentials }
+}
+
+pub fn encode_cosi_revoke_bucket_access_request(m: CosiRevokeBucketAccessRequest) -> Vec<u8> {
+    let w = PbWriter.with_capacity(m.bucket_id.len() + m.account_id.len() + m.revoke_access_context.len() * 32 + 24)
+    if !m.bucket_id.is_empty() {
+        w.write_str(1, m.bucket_id)
+    }
+    if !m.account_id.is_empty() {
+        w.write_str(2, m.account_id)
+    }
+    write_str_map(mut w, 3, m.revoke_access_context)
+    w.into_bytes()
+}
+
+pub fn decode_cosi_revoke_bucket_access_request(b: [u8]) -> CosiRevokeBucketAccessRequest fails { ProtoErr } {
+    let r = PbReader.from_slice(b)
+    let bucket_id = ""
+    let account_id = ""
+    let revoke_access_context: Vec<(str, str)> = []
+    let ctx_entries: u64 = 0
+    while !r.is_eof() {
+        let (field, wire) = r.read_tag()?
+        if field == 1 {
+            cosi_expect_wire(wire, WIRE_LEN)?
+            bucket_id = r.read_str()?
+        } else if field == 2 {
+            cosi_expect_wire(wire, WIRE_LEN)?
+            account_id = r.read_str()?
+        } else if field == 3 {
+            cosi_expect_wire(wire, WIRE_LEN)?
+            ctx_entries += 1
+            if ctx_entries > COSI_MAX_MAP_ENTRIES {
+                fail .FieldOverflow
+            }
+            upsert_str_map(mut revoke_access_context, r.read_map_entry()?)
+        } else {
+            r.skip_field(wire)?
+        }
+    }
+    CosiRevokeBucketAccessRequest { bucket_id, account_id, revoke_access_context }
+}
+
+// ============================================================================
+// Validation helpers
+// ============================================================================
+
+priv fn cosi_has_control_byte(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 0x20 || b == 0x7f {
+            return true
+        }
+    }
+    false
+}
+
+priv fn cosi_is_lower_alnum(b: u8) -> bool {
+    (b >= 97 && b <= 122) || (b >= 48 && b <= 57)
+}
+
+priv fn cosi_is_ip_like(name: str) -> bool {
+    let parts = name.split(".")
+    if parts.len() != 4 {
+        return false
+    }
+    for i in 0..parts.len() {
+        let p = parts[i]
+        if p.is_empty() || p.len() > 3 {
+            return false
+        }
+        for j in 0..p.len() {
+            let b = p.byte(j)
+            if b < 48 || b > 57 {
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// Validates an S3-compatible bucket name per COSI driver rules.
+priv fn cosi_validate_bucket_name(name: str) -> Result<(), str> {
+    let n = name.len()
+    if n < 3 || n > 63 {
+        return .Err("bucket name must be between 3 and 63 characters")
+    }
+    if cosi_has_control_byte(name) {
+        return .Err("bucket name contains a control character")
+    }
+    for i in 0..n {
+        let b = name.byte(i)
+        let is_dot_or_dash = b == 46 || b == 45
+        if !cosi_is_lower_alnum(b) && !is_dot_or_dash {
+            return .Err("bucket name must contain only lowercase letters, numbers, dots, and hyphens")
+        }
+    }
+    if !cosi_is_lower_alnum(name.byte(0)) || !cosi_is_lower_alnum(name.byte(n - 1)) {
+        return .Err("bucket name must begin and end with a lowercase letter or number")
+    }
+    for i in 0..(n - 1) {
+        if name.byte(i) == 46 && name.byte(i + 1) == 46 {
+            return .Err("bucket name must not contain consecutive dots")
+        }
+    }
+    if cosi_is_ip_like(name) {
+        return .Err("bucket name must not be formatted as an IP address")
+    }
+    .Ok(())
+}
+
+priv fn cosi_validate_map(entries: [(str, str)], label: str) -> Result<(), str> {
+    if entries.len() > COSI_MAX_MAP_ENTRIES {
+        return .Err("$label exceeds maximum of 64 entries")
+    }
+    for i in 0..entries.len() {
+        if cosi_has_control_byte(entries[i].0) || cosi_has_control_byte(entries[i].1) {
+            return .Err("$label contains a control character")
+        }
+    }
+    .Ok(())
+}
+
+// ============================================================================
+// RPC handlers
+// ============================================================================
+
+priv fn cosi_driver_get_info(req: [u8]) -> GrpcReply needs { CosiBackend } {
+    if !cosi_validate_empty_request(req) {
+        return GrpcReply.err(GRPC_INVALID_ARGUMENT, "invalid DriverGetInfoRequest protobuf")
+    }
+    let raw = CosiBackend.driver_name()
+    let name = if raw.is_empty() { COSI_DRIVER_NAME } else { raw }
+    let body = encode_cosi_driver_get_info_response(CosiDriverGetInfoResponse { name })
+    GrpcReply.ok(move body)
+}
+
+priv fn cosi_handle_create_bucket(req: [u8]) -> GrpcReply needs { CosiBackend } {
+    let r = match try decode_cosi_create_bucket_request(req) {
+        .Ok(v) => v,
+        .Err(_) => return GrpcReply.err(GRPC_INVALID_ARGUMENT, "invalid DriverCreateBucketRequest protobuf"),
+    }
+    match cosi_validate_bucket_name(r.name) {
+        .Ok(_) => {}
+        .Err(msg) => return GrpcReply.err(GRPC_INVALID_ARGUMENT, msg),
+    }
+    match cosi_validate_map(r.parameters, "parameters") {
+        .Ok(_) => {}
+        .Err(msg) => return GrpcReply.err(GRPC_INVALID_ARGUMENT, msg),
+    }
+    let info = try {
+        CosiBackend.create_bucket(r.name, r.parameters)?
+    } catch { CosiErr { code, msg } => return GrpcReply.err(code, msg) }
+    if info.bucket_id.is_empty() {
+        return GrpcReply.err(GRPC_INTERNAL, "backend returned empty bucket_id")
+    }
+    let body = encode_cosi_create_bucket_response(CosiCreateBucketResponse {
+        bucket_id: info.bucket_id,
+        s3: .Some(CosiS3 { r#region: info.r#region, signature_version: COSI_S3_SIGNATURE_V4 }),
+    })
+    GrpcReply.ok(move body)
+}
+
+priv fn cosi_handle_delete_bucket(req: [u8]) -> GrpcReply needs { CosiBackend } {
+    let r = match try decode_cosi_delete_bucket_request(req) {
+        .Ok(v) => v,
+        .Err(_) => return GrpcReply.err(GRPC_INVALID_ARGUMENT, "invalid DriverDeleteBucketRequest protobuf"),
+    }
+    if r.bucket_id.is_empty() {
+        return GrpcReply.err(GRPC_INVALID_ARGUMENT, "bucket_id must not be empty")
+    }
+    if cosi_has_control_byte(r.bucket_id) {
+        return GrpcReply.err(GRPC_INVALID_ARGUMENT, "bucket_id contains a control character")
+    }
+    match cosi_validate_map(r.delete_context, "delete_context") {
+        .Ok(_) => {}
+        .Err(msg) => return GrpcReply.err(GRPC_INVALID_ARGUMENT, msg),
+    }
+    try {
+        CosiBackend.delete_bucket(r.bucket_id, r.delete_context)?
+        GrpcReply.ok([])
+    } catch { CosiErr { code, msg } => GrpcReply.err(code, msg) }
+}
+
+priv fn cosi_handle_grant_bucket_access(req: [u8]) -> GrpcReply needs { CosiBackend } {
+    let r = match try decode_cosi_grant_bucket_access_request(req) {
+        .Ok(v) => v,
+        .Err(_) => return GrpcReply.err(GRPC_INVALID_ARGUMENT, "invalid DriverGrantBucketAccessRequest protobuf"),
+    }
+    if r.bucket_id.is_empty() {
+        return GrpcReply.err(GRPC_INVALID_ARGUMENT, "bucket_id must not be empty")
+    }
+    if r.name.is_empty() {
+        return GrpcReply.err(GRPC_INVALID_ARGUMENT, "name must not be empty")
+    }
+    if r.authentication_type != COSI_AUTH_KEY {
+        return GrpcReply.err(GRPC_INVALID_ARGUMENT, "only KEY authentication_type is supported")
+    }
+    if cosi_has_control_byte(r.bucket_id) {
+        return GrpcReply.err(GRPC_INVALID_ARGUMENT, "bucket_id contains a control character")
+    }
+    if cosi_has_control_byte(r.name) {
+        return GrpcReply.err(GRPC_INVALID_ARGUMENT, "name contains a control character")
+    }
+    match cosi_validate_map(r.parameters, "parameters") {
+        .Ok(_) => {}
+        .Err(msg) => return GrpcReply.err(GRPC_INVALID_ARGUMENT, msg),
+    }
+    let grant = try {
+        CosiBackend.grant_bucket_access(r.bucket_id, r.name, r.parameters)?
+    } catch { CosiErr { code, msg } => return GrpcReply.err(code, msg) }
+    if grant.account_id.is_empty() {
+        return GrpcReply.err(GRPC_INTERNAL, "backend returned empty account_id")
+    }
+    if grant.endpoint.is_empty() {
+        return GrpcReply.err(GRPC_INTERNAL, "backend returned empty endpoint")
+    }
+    if grant.access_key_id.is_empty() {
+        return GrpcReply.err(GRPC_INTERNAL, "backend returned empty access_key_id")
+    }
+    if grant.access_secret_key.is_empty() {
+        return GrpcReply.err(GRPC_INTERNAL, "backend returned empty access_secret_key")
+    }
+    let secrets: Vec<(str, str)> = []
+    secrets.push(("endpoint", grant.endpoint))
+    secrets.push(("accessKeyID", grant.access_key_id))
+    secrets.push(("accessSecretKey", grant.access_secret_key))
+    secrets.push(("region", grant.r#region))
+    if !grant.bucket_name.is_empty() {
+        secrets.push(("bucketName", grant.bucket_name))
+    }
+    let credentials: Vec<(str, CosiCredentialDetails)> = []
+    credentials.push(("s3", CosiCredentialDetails { secrets: move secrets }))
+    let body = encode_cosi_grant_bucket_access_response(CosiGrantBucketAccessResponse {
+        account_id: grant.account_id,
+        credentials: move credentials,
+    })
+    GrpcReply.ok(move body)
+}
+
+priv fn cosi_handle_revoke_bucket_access(req: [u8]) -> GrpcReply needs { CosiBackend } {
+    let r = match try decode_cosi_revoke_bucket_access_request(req) {
+        .Ok(v) => v,
+        .Err(_) => return GrpcReply.err(GRPC_INVALID_ARGUMENT, "invalid DriverRevokeBucketAccessRequest protobuf"),
+    }
+    if r.bucket_id.is_empty() {
+        return GrpcReply.err(GRPC_INVALID_ARGUMENT, "bucket_id must not be empty")
+    }
+    if r.account_id.is_empty() {
+        return GrpcReply.err(GRPC_INVALID_ARGUMENT, "account_id must not be empty")
+    }
+    if cosi_has_control_byte(r.bucket_id) {
+        return GrpcReply.err(GRPC_INVALID_ARGUMENT, "bucket_id contains a control character")
+    }
+    if cosi_has_control_byte(r.account_id) {
+        return GrpcReply.err(GRPC_INVALID_ARGUMENT, "account_id contains a control character")
+    }
+    match cosi_validate_map(r.revoke_access_context, "revoke_access_context") {
+        .Ok(_) => {}
+        .Err(msg) => return GrpcReply.err(GRPC_INVALID_ARGUMENT, msg),
+    }
+    try {
+        CosiBackend.revoke_bucket_access(r.bucket_id, r.account_id, r.revoke_access_context)?
+        GrpcReply.ok([])
+    } catch { CosiErr { code, msg } => GrpcReply.err(code, msg) }
+}
+
+priv fn cosi_route(path: str, req: [u8]) -> GrpcReply needs { CosiBackend } {
+    if path == PATH_COSI_DRIVER_GET_INFO {
+        cosi_driver_get_info(req)
+    } else if path == PATH_COSI_CREATE_BUCKET {
+        cosi_handle_create_bucket(req)
+    } else if path == PATH_COSI_DELETE_BUCKET {
+        cosi_handle_delete_bucket(req)
+    } else if path == PATH_COSI_GRANT_ACCESS {
+        cosi_handle_grant_bucket_access(req)
+    } else if path == PATH_COSI_REVOKE_ACCESS {
+        cosi_handle_revoke_bucket_access(req)
+    } else {
+        GrpcReply.err(GRPC_UNIMPLEMENTED, "unimplemented method: $path")
+    }
+}
+
+/// `GrpcHandler` layer serving COSI v1alpha1 Identity and Provisioner over `CosiBackend`.
+pub layer CosiGrpcHandler: GrpcHandler needs { CosiBackend } {
+    fn handle(path: str, req: [u8]) -> GrpcReply {
+        cosi_route(path, req)
+    }
+}
