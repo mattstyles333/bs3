@@ -156,8 +156,12 @@ pub fn PbWriter.write_msg(mut w: PbWriter, field: u64, payload: [u8]) {
 
 pub fn PbWriter.write_map_entry(mut w: PbWriter, field: u64, k: str, v: str) {
     let entry = PbWriter.with_capacity(k.len() + v.len() + 8)
-    entry.write_str(1, k)
-    entry.write_str(2, v)
+    if !k.is_empty() {
+        entry.write_str(1, k)
+    }
+    if !v.is_empty() {
+        entry.write_str(2, v)
+    }
     w.write_msg(field, entry.view_of())
 }
 
@@ -314,9 +318,11 @@ pub fn PbReader.read_map_entry(mut r: PbReader) -> (str, str) fails { ProtoErr }
     let val = ""
     while !r.is_eof() {
         let (field, wire) = r.read_tag()?
-        if field == 1 && wire == WIRE_LEN {
+        if field == 1 {
+            expect_wire(wire, WIRE_LEN)?
             key = r.read_str()?
-        } else if field == 2 && wire == WIRE_LEN {
+        } else if field == 2 {
+            expect_wire(wire, WIRE_LEN)?
             val = r.read_str()?
         } else {
             r.skip_field(wire)?
@@ -332,12 +338,14 @@ fn expect_wire(wire: u64, want: u64) fails { ProtoErr } {
     }
 }
 
-fn clone_str_pairs(xs: [(str, str)]) -> Vec<(str, str)> {
-    let out: Vec<(str, str)> = Vec.with_capacity(xs.len())
+priv fn upsert_str_map(mut xs: Vec<(str, str)>, move entry: (str, str)) {
     for i in 0..xs.len() {
-        out.push((xs[i].0.clone(), xs[i].1.clone()))
+        if xs[i].0 == entry.0 {
+            xs[i].1 = entry.1.clone()
+            return
+        }
     }
-    out
+    xs.push(move entry)
 }
 
 fn write_str_map(mut w: PbWriter, field: u64, entries: [(str, str)]) {
@@ -348,9 +356,9 @@ fn write_str_map(mut w: PbWriter, field: u64, entries: [(str, str)]) {
 
 // --- Common helper wrappers ---
 
-fn decode_bool_value(mut r: PbReader) -> bool fails { ProtoErr } {
+fn decode_bool_value_merge(mut r: PbReader, cur: bool) -> bool fails { ProtoErr } {
     let (prev_end, sub_end) = r.enter_sub()?
-    let v = false
+    let v = cur
     while !r.is_eof() {
         let (field, wire) = r.read_tag()?
         if field == 1 {
@@ -372,9 +380,9 @@ fn encode_bool_value(mut w: PbWriter, field: u64, v: bool) {
     w.write_msg(field, inner.view_of())
 }
 
-fn decode_timestamp_seconds(mut r: PbReader) -> i64 fails { ProtoErr } {
+fn decode_timestamp_seconds_merge(mut r: PbReader, cur: i64) -> i64 fails { ProtoErr } {
     let (prev_end, sub_end) = r.enter_sub()?
-    let secs: i64 = 0
+    let secs = cur
     while !r.is_eof() {
         let (field, wire) = r.read_tag()?
         if field == 1 {
@@ -590,7 +598,8 @@ pub fn decode_probe_response(b: [u8]) -> ProbeResponse fails { ProtoErr } {
         let (field, wire) = r.read_tag()?
         if field == 1 {
             expect_wire(wire, WIRE_LEN)?
-            ready = .Some(decode_bool_value(mut r)?)
+            let cur = ready ?? false
+            ready = .Some(decode_bool_value_merge(mut r, cur)?)
         } else {
             r.skip_field(wire)?
         }
@@ -617,10 +626,11 @@ fn encode_capacity_range_into(mut w: PbWriter, m: CapacityRange) {
     }
 }
 
-fn decode_capacity_range_sub(mut r: PbReader) -> CapacityRange fails { ProtoErr } {
+fn decode_capacity_range_sub(mut r: PbReader, cur: Option<CapacityRange>) -> CapacityRange fails { ProtoErr } {
     let (prev_end, sub_end) = r.enter_sub()?
-    let required_bytes: i64 = 0
-    let limit_bytes: i64 = 0
+    let base = cur ?? CapacityRange { required_bytes: 0, limit_bytes: 0 }
+    let required_bytes: i64 = base.required_bytes
+    let limit_bytes: i64 = base.limit_bytes
     while !r.is_eof() {
         let (field, wire) = r.read_tag()?
         if field == 1 {
@@ -719,10 +729,10 @@ fn encode_volume_capability_into(mut w: PbWriter, m: VolumeCapability) {
     }
 }
 
-fn decode_mount_volume_sub(mut r: PbReader) -> MountVolume fails { ProtoErr } {
+fn decode_mount_volume_sub(mut r: PbReader, move out: MountVolume) -> MountVolume fails { ProtoErr } {
     let (prev_end, sub_end) = r.enter_sub()?
-    let fs_type = ""
-    let mount_flags: Vec<str> = []
+    let fs_type = out.fs_type
+    let mount_flags = out.mount_flags
     while !r.is_eof() {
         let (field, wire) = r.read_tag()?
         if field == 1 {
@@ -739,33 +749,53 @@ fn decode_mount_volume_sub(mut r: PbReader) -> MountVolume fails { ProtoErr } {
     MountVolume { fs_type, mount_flags }
 }
 
-fn decode_volume_capability_sub(mut r: PbReader) -> VolumeCapability fails { ProtoErr } {
+fn decode_block_volume_sub(mut r: PbReader) fails { ProtoErr } {
+    let (p2, s2) = r.enter_sub()?
+    while !r.is_eof() {
+        let (_, w2) = r.read_tag()?
+        r.skip_field(w2)?
+    }
+    r.leave_sub(p2, s2)?
+}
+
+fn decode_access_mode_sub(mut r: PbReader, cur: i32) -> i32 fails { ProtoErr } {
+    let (p2, s2) = r.enter_sub()?
+    let mode = cur
+    while !r.is_eof() {
+        let (f2, w2) = r.read_tag()?
+        if f2 == 1 {
+            expect_wire(w2, WIRE_VARINT)?
+            mode = r.read_i32()?
+        } else {
+            r.skip_field(w2)?
+        }
+    }
+    r.leave_sub(p2, s2)?
+    mode
+}
+
+fn decode_volume_capability_sub(mut r: PbReader, move cur: Option<VolumeCapability>) -> VolumeCapability fails { ProtoErr } {
     let (prev_end, sub_end) = r.enter_sub()?
-    let access_type: VolumeAccessType = .None
-    let access_mode: i32 = 0
+    let (access_type, access_mode): (VolumeAccessType, i32) = match move cur {
+        .Some(c) => (c.access_type, c.access_mode)
+        .None => (.None, 0)
+    }
     while !r.is_eof() {
         let (field, wire) = r.read_tag()?
         if field == 1 {
             expect_wire(wire, WIRE_LEN)?
-            let (p2, s2) = r.enter_sub()?
-            r.leave_sub(p2, s2)?
+            decode_block_volume_sub(mut r)?
             access_type = .Block
         } else if field == 2 {
             expect_wire(wire, WIRE_LEN)?
-            access_type = .Mount { mount: decode_mount_volume_sub(mut r)? }
+            let base_mount = match move access_type {
+                .Mount { mount } => mount
+                _ => MountVolume { fs_type: "", mount_flags: [] }
+            }
+            access_type = .Mount { mount: decode_mount_volume_sub(mut r, move base_mount)? }
         } else if field == 3 {
             expect_wire(wire, WIRE_LEN)?
-            let (p2, s2) = r.enter_sub()?
-            while !r.is_eof() {
-                let (f2, w2) = r.read_tag()?
-                if f2 == 1 {
-                    expect_wire(w2, WIRE_VARINT)?
-                    access_mode = r.read_i32()?
-                } else {
-                    r.skip_field(w2)?
-                }
-            }
-            r.leave_sub(p2, s2)?
+            access_mode = decode_access_mode_sub(mut r, access_mode)?
         } else {
             r.skip_field(wire)?
         }
@@ -788,25 +818,18 @@ pub fn decode_volume_capability(b: [u8]) -> VolumeCapability fails { ProtoErr } 
         let (field, wire) = r.read_tag()?
         if field == 1 {
             expect_wire(wire, WIRE_LEN)?
-            let (p2, s2) = r.enter_sub()?
-            r.leave_sub(p2, s2)?
+            decode_block_volume_sub(mut r)?
             access_type = .Block
         } else if field == 2 {
             expect_wire(wire, WIRE_LEN)?
-            access_type = .Mount { mount: decode_mount_volume_sub(mut r)? }
+            let base_mount = match move access_type {
+                .Mount { mount } => mount
+                _ => MountVolume { fs_type: "", mount_flags: [] }
+            }
+            access_type = .Mount { mount: decode_mount_volume_sub(mut r, move base_mount)? }
         } else if field == 3 {
             expect_wire(wire, WIRE_LEN)?
-            let (p2, s2) = r.enter_sub()?
-            while !r.is_eof() {
-                let (f2, w2) = r.read_tag()?
-                if f2 == 1 {
-                    expect_wire(w2, WIRE_VARINT)?
-                    access_mode = r.read_i32()?
-                } else {
-                    r.skip_field(w2)?
-                }
-            }
-            r.leave_sub(p2, s2)?
+            access_mode = decode_access_mode_sub(mut r, access_mode)?
         } else {
             r.skip_field(wire)?
         }
@@ -838,41 +861,55 @@ fn encode_volume_content_source_into(mut w: PbWriter, m: VolumeContentSource) {
     }
 }
 
-fn decode_volume_content_source_sub(mut r: PbReader) -> Option<VolumeContentSource> fails { ProtoErr } {
+fn decode_volume_content_source_sub(mut r: PbReader, move cur: Option<VolumeContentSource>) -> Option<VolumeContentSource> fails { ProtoErr } {
     let (prev_end, sub_end) = r.enter_sub()?
-    let out: Option<VolumeContentSource> = .None
+    let out = cur
     while !r.is_eof() {
         let (field, wire) = r.read_tag()?
         if field == 1 {
             expect_wire(wire, WIRE_LEN)?
             let (p2, s2) = r.enter_sub()?
-            let id = ""
+            let id = match out {
+                .Some(.Snapshot { snapshot_id }) => snapshot_id.clone()
+                _ => ""
+            }
+            let saw_field = false
             while !r.is_eof() {
                 let (f2, w2) = r.read_tag()?
                 if f2 == 1 {
                     expect_wire(w2, WIRE_LEN)?
                     id = r.read_str()?
+                    saw_field = true
                 } else {
                     r.skip_field(w2)?
                 }
             }
             r.leave_sub(p2, s2)?
-            out = .Some(.Snapshot { snapshot_id: id })
+            if saw_field || out is .None || out is .Some(.Snapshot { .. }) {
+                out = .Some(.Snapshot { snapshot_id: id })
+            }
         } else if field == 2 {
             expect_wire(wire, WIRE_LEN)?
             let (p2, s2) = r.enter_sub()?
-            let id = ""
+            let id = match out {
+                .Some(.Volume { volume_id }) => volume_id.clone()
+                _ => ""
+            }
+            let saw_field = false
             while !r.is_eof() {
                 let (f2, w2) = r.read_tag()?
                 if f2 == 1 {
                     expect_wire(w2, WIRE_LEN)?
                     id = r.read_str()?
+                    saw_field = true
                 } else {
                     r.skip_field(w2)?
                 }
             }
             r.leave_sub(p2, s2)?
-            out = .Some(.Volume { volume_id: id })
+            if saw_field || out is .None || out is .Some(.Volume { .. }) {
+                out = .Some(.Volume { volume_id: id })
+            }
         } else {
             r.skip_field(wire)?
         }
@@ -903,12 +940,13 @@ fn encode_volume_into(mut w: PbWriter, m: Volume) {
     }
 }
 
-fn decode_volume_sub(mut r: PbReader) -> Volume fails { ProtoErr } {
+fn decode_volume_sub(mut r: PbReader, move cur: Option<Volume>) -> Volume fails { ProtoErr } {
     let (prev_end, sub_end) = r.enter_sub()?
-    let capacity_bytes: i64 = 0
-    let volume_id = ""
-    let volume_context: Vec<(str, str)> = []
-    let content_source: Option<VolumeContentSource> = .None
+    let base = cur ?? Volume { capacity_bytes: 0, volume_id: "", volume_context: [], content_source: .None }
+    let capacity_bytes: i64 = base.capacity_bytes
+    let volume_id = base.volume_id
+    let volume_context: Vec<(str, str)> = base.volume_context
+    let content_source: Option<VolumeContentSource> = base.content_source
     while !r.is_eof() {
         let (field, wire) = r.read_tag()?
         if field == 1 {
@@ -919,10 +957,10 @@ fn decode_volume_sub(mut r: PbReader) -> Volume fails { ProtoErr } {
             volume_id = r.read_str()?
         } else if field == 3 {
             expect_wire(wire, WIRE_LEN)?
-            volume_context.push(r.read_map_entry()?)
+            upsert_str_map(mut volume_context, r.read_map_entry()?)
         } else if field == 4 {
             expect_wire(wire, WIRE_LEN)?
-            content_source = decode_volume_content_source_sub(mut r)?
+            content_source = decode_volume_content_source_sub(mut r, move content_source)?
         } else {
             r.skip_field(wire)?
         }
@@ -953,10 +991,10 @@ pub fn decode_volume(b: [u8]) -> Volume fails { ProtoErr } {
             volume_id = r.read_str()?
         } else if field == 3 {
             expect_wire(wire, WIRE_LEN)?
-            volume_context.push(r.read_map_entry()?)
+            upsert_str_map(mut volume_context, r.read_map_entry()?)
         } else if field == 4 {
             expect_wire(wire, WIRE_LEN)?
-            content_source = decode_volume_content_source_sub(mut r)?
+            content_source = decode_volume_content_source_sub(mut r, move content_source)?
         } else {
             r.skip_field(wire)?
         }
@@ -990,13 +1028,14 @@ fn encode_snapshot_into(mut w: PbWriter, m: Snapshot) {
     }
 }
 
-fn decode_snapshot_sub(mut r: PbReader) -> Snapshot fails { ProtoErr } {
+fn decode_snapshot_sub(mut r: PbReader, move cur: Option<Snapshot>) -> Snapshot fails { ProtoErr } {
     let (prev_end, sub_end) = r.enter_sub()?
-    let size_bytes: i64 = 0
-    let snapshot_id = ""
-    let source_volume_id = ""
-    let creation_time_s: i64 = 0
-    let ready_to_use = false
+    let base = cur ?? Snapshot { size_bytes: 0, snapshot_id: "", source_volume_id: "", creation_time_s: 0, ready_to_use: false }
+    let size_bytes: i64 = base.size_bytes
+    let snapshot_id = base.snapshot_id
+    let source_volume_id = base.source_volume_id
+    let creation_time_s: i64 = base.creation_time_s
+    let ready_to_use = base.ready_to_use
     while !r.is_eof() {
         let (field, wire) = r.read_tag()?
         if field == 1 {
@@ -1010,7 +1049,7 @@ fn decode_snapshot_sub(mut r: PbReader) -> Snapshot fails { ProtoErr } {
             source_volume_id = r.read_str()?
         } else if field == 4 {
             expect_wire(wire, WIRE_LEN)?
-            creation_time_s = decode_timestamp_seconds(mut r)?
+            creation_time_s = decode_timestamp_seconds_merge(mut r, creation_time_s)?
         } else if field == 5 {
             expect_wire(wire, WIRE_VARINT)?
             ready_to_use = r.read_bool()?
@@ -1048,7 +1087,7 @@ pub fn decode_snapshot(b: [u8]) -> Snapshot fails { ProtoErr } {
             source_volume_id = r.read_str()?
         } else if field == 4 {
             expect_wire(wire, WIRE_LEN)?
-            creation_time_s = decode_timestamp_seconds(mut r)?
+            creation_time_s = decode_timestamp_seconds_merge(mut r, creation_time_s)?
         } else if field == 5 {
             expect_wire(wire, WIRE_VARINT)?
             ready_to_use = r.read_bool()?
@@ -1136,16 +1175,16 @@ pub fn decode_create_volume_request(b: [u8]) -> CreateVolumeRequest fails { Prot
             name = r.read_str()?
         } else if field == 2 {
             expect_wire(wire, WIRE_LEN)?
-            capacity_range = .Some(decode_capacity_range_sub(mut r)?)
+            capacity_range = .Some(decode_capacity_range_sub(mut r, capacity_range)?)
         } else if field == 3 {
             expect_wire(wire, WIRE_LEN)?
-            volume_capabilities.push(decode_volume_capability_sub(mut r)?)
+            volume_capabilities.push(decode_volume_capability_sub(mut r, .None)?)
         } else if field == 4 {
             expect_wire(wire, WIRE_LEN)?
-            parameters.push(r.read_map_entry()?)
+            upsert_str_map(mut parameters, r.read_map_entry()?)
         } else if field == 6 {
             expect_wire(wire, WIRE_LEN)?
-            volume_content_source = decode_volume_content_source_sub(mut r)?
+            volume_content_source = decode_volume_content_source_sub(mut r, move volume_content_source)?
         } else {
             r.skip_field(wire)?
         }
@@ -1174,7 +1213,7 @@ pub fn decode_create_volume_response(b: [u8]) -> CreateVolumeResponse fails { Pr
         let (field, wire) = r.read_tag()?
         if field == 1 {
             expect_wire(wire, WIRE_LEN)?
-            volume = .Some(decode_volume_sub(mut r)?)
+            volume = .Some(decode_volume_sub(mut r, move volume)?)
         } else {
             r.skip_field(wire)?
         }
@@ -1254,13 +1293,13 @@ pub fn decode_controller_publish_volume_request(b: [u8]) -> ControllerPublishVol
             node_id = r.read_str()?
         } else if field == 3 {
             expect_wire(wire, WIRE_LEN)?
-            volume_capability = .Some(decode_volume_capability_sub(mut r)?)
+            volume_capability = .Some(decode_volume_capability_sub(mut r, move volume_capability)?)
         } else if field == 4 {
             expect_wire(wire, WIRE_VARINT)?
             readonly = r.read_bool()?
         } else if field == 6 {
             expect_wire(wire, WIRE_LEN)?
-            volume_context.push(r.read_map_entry()?)
+            upsert_str_map(mut volume_context, r.read_map_entry()?)
         } else {
             r.skip_field(wire)?
         }
@@ -1274,7 +1313,7 @@ pub struct ControllerPublishVolumeResponse {
 
 pub fn encode_controller_publish_volume_response(m: ControllerPublishVolumeResponse) -> Vec<u8> {
     let w = PbWriter.with_capacity(32)
-    write_str_map(mut w, 1, clone_str_pairs(m.publish_context))
+    write_str_map(mut w, 1, m.publish_context)
     w.into_bytes()
 }
 
@@ -1285,7 +1324,7 @@ pub fn decode_controller_publish_volume_response(b: [u8]) -> ControllerPublishVo
         let (field, wire) = r.read_tag()?
         if field == 1 {
             expect_wire(wire, WIRE_LEN)?
-            publish_context.push(r.read_map_entry()?)
+            upsert_str_map(mut publish_context, r.read_map_entry()?)
         } else {
             r.skip_field(wire)?
         }
@@ -1363,13 +1402,13 @@ pub fn decode_validate_volume_capabilities_request(b: [u8]) -> ValidateVolumeCap
             volume_id = r.read_str()?
         } else if field == 2 {
             expect_wire(wire, WIRE_LEN)?
-            volume_context.push(r.read_map_entry()?)
+            upsert_str_map(mut volume_context, r.read_map_entry()?)
         } else if field == 3 {
             expect_wire(wire, WIRE_LEN)?
-            volume_capabilities.push(decode_volume_capability_sub(mut r)?)
+            volume_capabilities.push(decode_volume_capability_sub(mut r, .None)?)
         } else if field == 4 {
             expect_wire(wire, WIRE_LEN)?
-            parameters.push(r.read_map_entry()?)
+            upsert_str_map(mut parameters, r.read_map_entry()?)
         } else {
             r.skip_field(wire)?
         }
@@ -1416,20 +1455,21 @@ pub fn decode_validate_volume_capabilities_response(b: [u8]) -> ValidateVolumeCa
         if field == 1 {
             expect_wire(wire, WIRE_LEN)?
             let (p2, s2) = r.enter_sub()?
-            let volume_context: Vec<(str, str)> = []
-            let volume_capabilities: Vec<VolumeCapability> = []
-            let parameters: Vec<(str, str)> = []
+            let base = confirmed ?? ValidateVolumeCapabilitiesConfirmed { volume_context: [], volume_capabilities: [], parameters: [] }
+            let volume_context: Vec<(str, str)> = base.volume_context
+            let volume_capabilities: Vec<VolumeCapability> = base.volume_capabilities
+            let parameters: Vec<(str, str)> = base.parameters
             while !r.is_eof() {
                 let (f2, w2) = r.read_tag()?
                 if f2 == 1 {
                     expect_wire(w2, WIRE_LEN)?
-                    volume_context.push(r.read_map_entry()?)
+                    upsert_str_map(mut volume_context, r.read_map_entry()?)
                 } else if f2 == 2 {
                     expect_wire(w2, WIRE_LEN)?
-                    volume_capabilities.push(decode_volume_capability_sub(mut r)?)
+                    volume_capabilities.push(decode_volume_capability_sub(mut r, .None)?)
                 } else if f2 == 3 {
                     expect_wire(w2, WIRE_LEN)?
-                    parameters.push(r.read_map_entry()?)
+                    upsert_str_map(mut parameters, r.read_map_entry()?)
                 } else {
                     r.skip_field(w2)?
                 }
@@ -1479,7 +1519,7 @@ pub fn decode_create_snapshot_request(b: [u8]) -> CreateSnapshotRequest fails { 
             name = r.read_str()?
         } else if field == 4 {
             expect_wire(wire, WIRE_LEN)?
-            parameters.push(r.read_map_entry()?)
+            upsert_str_map(mut parameters, r.read_map_entry()?)
         } else {
             r.skip_field(wire)?
         }
@@ -1508,7 +1548,7 @@ pub fn decode_create_snapshot_response(b: [u8]) -> CreateSnapshotResponse fails 
         let (field, wire) = r.read_tag()?
         if field == 1 {
             expect_wire(wire, WIRE_LEN)?
-            snapshot = .Some(decode_snapshot_sub(mut r)?)
+            snapshot = .Some(decode_snapshot_sub(mut r, move snapshot)?)
         } else {
             r.skip_field(wire)?
         }
@@ -1579,10 +1619,10 @@ pub fn decode_controller_expand_volume_request(b: [u8]) -> ControllerExpandVolum
             volume_id = r.read_str()?
         } else if field == 2 {
             expect_wire(wire, WIRE_LEN)?
-            capacity_range = .Some(decode_capacity_range_sub(mut r)?)
+            capacity_range = .Some(decode_capacity_range_sub(mut r, capacity_range)?)
         } else if field == 4 {
             expect_wire(wire, WIRE_LEN)?
-            volume_capability = .Some(decode_volume_capability_sub(mut r)?)
+            volume_capability = .Some(decode_volume_capability_sub(mut r, move volume_capability)?)
         } else {
             r.skip_field(wire)?
         }
@@ -1732,16 +1772,16 @@ pub fn decode_node_stage_volume_request(b: [u8]) -> NodeStageVolumeRequest fails
             volume_id = r.read_str()?
         } else if field == 2 {
             expect_wire(wire, WIRE_LEN)?
-            publish_context.push(r.read_map_entry()?)
+            upsert_str_map(mut publish_context, r.read_map_entry()?)
         } else if field == 3 {
             expect_wire(wire, WIRE_LEN)?
             staging_target_path = r.read_str()?
         } else if field == 4 {
             expect_wire(wire, WIRE_LEN)?
-            volume_capability = .Some(decode_volume_capability_sub(mut r)?)
+            volume_capability = .Some(decode_volume_capability_sub(mut r, move volume_capability)?)
         } else if field == 6 {
             expect_wire(wire, WIRE_LEN)?
-            volume_context.push(r.read_map_entry()?)
+            upsert_str_map(mut volume_context, r.read_map_entry()?)
         } else {
             r.skip_field(wire)?
         }
@@ -1834,7 +1874,7 @@ pub fn decode_node_publish_volume_request(b: [u8]) -> NodePublishVolumeRequest f
             volume_id = r.read_str()?
         } else if field == 2 {
             expect_wire(wire, WIRE_LEN)?
-            publish_context.push(r.read_map_entry()?)
+            upsert_str_map(mut publish_context, r.read_map_entry()?)
         } else if field == 3 {
             expect_wire(wire, WIRE_LEN)?
             staging_target_path = r.read_str()?
@@ -1843,13 +1883,13 @@ pub fn decode_node_publish_volume_request(b: [u8]) -> NodePublishVolumeRequest f
             target_path = r.read_str()?
         } else if field == 5 {
             expect_wire(wire, WIRE_LEN)?
-            volume_capability = .Some(decode_volume_capability_sub(mut r)?)
+            volume_capability = .Some(decode_volume_capability_sub(mut r, move volume_capability)?)
         } else if field == 6 {
             expect_wire(wire, WIRE_VARINT)?
             readonly = r.read_bool()?
         } else if field == 8 {
             expect_wire(wire, WIRE_LEN)?
-            volume_context.push(r.read_map_entry()?)
+            upsert_str_map(mut volume_context, r.read_map_entry()?)
         } else {
             r.skip_field(wire)?
         }
@@ -1941,13 +1981,13 @@ pub fn decode_node_expand_volume_request(b: [u8]) -> NodeExpandVolumeRequest fai
             volume_path = r.read_str()?
         } else if field == 3 {
             expect_wire(wire, WIRE_LEN)?
-            capacity_range = .Some(decode_capacity_range_sub(mut r)?)
+            capacity_range = .Some(decode_capacity_range_sub(mut r, capacity_range)?)
         } else if field == 4 {
             expect_wire(wire, WIRE_LEN)?
             staging_target_path = r.read_str()?
         } else if field == 5 {
             expect_wire(wire, WIRE_LEN)?
-            volume_capability = .Some(decode_volume_capability_sub(mut r)?)
+            volume_capability = .Some(decode_volume_capability_sub(mut r, move volume_capability)?)
         } else {
             r.skip_field(wire)?
         }
