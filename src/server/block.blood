@@ -1444,6 +1444,17 @@ priv fn stop_set(stop: std.sync.Shared<std.sync.Atomic<bool>>) {
     std.sync.Shared.with(stop) { a => a.store(true, .Release) }
 }
 
+priv fn ublk_begin_teardown(
+    ublk_stop: std.sync.Shared<std.sync.Atomic<bool>>,
+    resize_mu: std.sync.Shared<std.sync.Mutex<()>>,
+    attached_id: std.sync.Shared<std.sync.Atomic<i32>>,
+) {
+    std.sync.Shared.with_mutex(resize_mu) { mut _u =>
+        std.sync.Shared.with(attached_id) { a => a.store(-1, .Release) }
+        std.sync.Shared.with(ublk_stop) { a => a.store(true, .Release) }
+    }
+}
+
 /// Sends one newline-terminated command to a Unix control socket and returns its reply line.
 priv fn ctrl_send_line(path: str, line: str) -> Result<str, str> needs { UnixConnect, std.os.Libc, std.sys.Fs } {
     if path.is_empty() {
@@ -1783,17 +1794,22 @@ priv fn ublk_ctrl_reply(
     line: str,
     stop: std.sync.Shared<std.sync.Atomic<bool>>,
     attached_id: std.sync.Shared<std.sync.Atomic<i32>>,
+    resize_mu: std.sync.Shared<std.sync.Mutex<()>>,
+    live_size: ublk.LiveSize,
     vol: bs3blk.Volume,
-) -> str {
+) -> str needs { bs3blk.BootClock, base.Outbound, ublk.UblkSys, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Threads } {
     let text = line.trim()
     if text == "" { return "ERR empty command\n" }
     if text == "STATUS" {
-        let size = bs3blk.Volume.size_bytes(vol)
         let ro: u32 = if bs3blk.Volume.is_read_only(vol) { 1 } else { 0 }
         let dev_id = std.sync.Shared.with(attached_id) { a => a.load(.Acquire) }
         if dev_id < 0 {
+            if stop_is_set(stop) || ublk.LiveSize.is_closed(live_size) {
+                return "ERR 19 detaching\n"
+            }
             return "ERR 11 attaching\n"
         }
+        let size = ublk.LiveSize.load(live_size)
         return "OK size=${size} ro=${ro} dev=/dev/ublkb${dev_id}\n"
     }
     if text == "DETACH" {
@@ -1802,7 +1818,54 @@ priv fn ublk_ctrl_reply(
     }
     let parts = text.split(" ")
     if parts.len() >= 1 && parts[0] == "RESIZE" {
-        return "ERR 95 online resize is not supported for ublk\n"
+        let reply = std.sync.Shared.with_mutex(resize_mu) { mut _u =>
+            if stop_is_set(stop) || ublk.LiveSize.is_closed(live_size) {
+                return "ERR 19 detaching\n"
+            }
+            let dev_id = std.sync.Shared.with(attached_id) { a => a.load(.Acquire) }
+            if dev_id < 0 {
+                return "ERR 11 attaching\n"
+            }
+            if bs3blk.Volume.is_read_only(vol) {
+                return "ERR 30 volume is read-only\n"
+            }
+            if parts.len() != 2 {
+                return "ERR 22 invalid size\n"
+            }
+            let new_size = std.num.parse_u64(parts[1].trim()) catch {
+                std.Malformed { .. } => return "ERR 22 invalid size\n",
+                std.Overflow { .. } => return "ERR 22 invalid size\n",
+            }
+            let current_size = ublk.LiveSize.load(live_size)
+            if new_size < 512 || new_size % 512 != 0 || new_size > std.i64.MAX.to_u64() || new_size <= current_size {
+                return "ERR 22 invalid size\n"
+            }
+            let current_vol_size = bs3blk.Volume.size_bytes(vol)
+            let resized: Result<u64, bs3blk.BlkErr> = if current_vol_size == new_size {
+                Result.Ok(new_size)
+            } else {
+                try {
+                    Result.Ok(bs3blk.Volume.resize_online(vol, new_size)?)
+                } catch { e => Result.Err(e) }
+            }
+            let outcome: Result<(), str> = match resized {
+                .Err(e) => Result.Err("ERR ${e.errno} ${e.msg}\n"),
+                .Ok(_) => {
+                    let update: Result<(), ublk.UblkErr> = try {
+                        Result.Ok(ublk.update_size_live(dev_id, new_size, live_size)?)
+                    } catch { e => Result.Err(e) }
+                    match update {
+                        .Ok(()) => Result.Ok(()),
+                        .Err(e) => Result.Err("ERR ${e.errno} s3 volume resized to ${new_size} but kernel ublk live resize failed (reattach to apply)\n"),
+                    }
+                },
+            }
+            match outcome {
+                .Ok(()) => "OK ${new_size}\n",
+                .Err(msg) => msg,
+            }
+        }
+        return reply
     }
     "ERR unknown command\n"
 }
@@ -1813,8 +1876,11 @@ priv fn serve_ublk_ctrl(
     id: nbd.UnixId,
     stop: std.sync.Shared<std.sync.Atomic<bool>>,
     attached_id: std.sync.Shared<std.sync.Atomic<i32>>,
+    resize_mu: std.sync.Shared<std.sync.Mutex<()>>,
+    move live_size: ublk.LiveSize,
     vol: bs3blk.Volume,
-) needs { nbd.NbdSys } {
+) needs { bs3blk.BootClock, base.Outbound, nbd.NbdSys, ublk.UblkSys, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Threads } {
+    defer ublk.LiveSize.close(move live_size)
     while !stop_is_set(stop) {
         match nbd.accept_timeout(listener, 100) {
             .Some(conn) => {
@@ -1843,6 +1909,10 @@ priv fn serve_ublk_ctrl(
                                 acc.push_bytes(buf.view_range(0, got))
                                 let lines_done = false
                                 while !lines_done {
+                                    if stop_is_set(stop) {
+                                        conn_done = true
+                                        break
+                                    }
                                     let idx: u64 = 0
                                     let found = false
                                     while idx < acc.len() {
@@ -1854,13 +1924,16 @@ priv fn serve_ublk_ctrl(
                                     } else {
                                         let text = std.text.from_utf8_lossy(acc.view_range(0, idx)).trim().clone()
                                         acc.consume(idx + 1)
-                                        let reply = ublk_ctrl_reply(text, stop, attached_id, vol)
+                                        let reply = ublk_ctrl_reply(text, stop, attached_id, resize_mu, live_size, vol)
                                         let reply_bytes = std.bytes.of_str(reply.clone())
                                         let sent = try { conn.send_all(reply_bytes.view_of())?; true } catch { nbd.NbdErr { .. } => false }
-                                        if !sent { conn_done = true }
+                                        if !sent || stop_is_set(stop) {
+                                            conn_done = true
+                                            break
+                                        }
                                     }
                                 }
-                                if !conn_done && acc.len() > 4096 {
+                                if !conn_done && !stop_is_set(stop) && acc.len() > 4096 {
                                     let reply_bytes = std.bytes.of_str("ERR line too long\n")
                                     let _ = try { conn.send_all(reply_bytes.view_of())?; true } catch { nbd.NbdErr { .. } => false }
                                     conn_done = true
@@ -2072,10 +2145,12 @@ priv fn ublk_attach_run(
     cfg: ublk.DriverConfig,
     stop: std.sync.Shared<std.sync.Atomic<bool>>,
     attached_id: std.sync.Shared<std.sync.Atomic<i32>>,
+    move live_size: ublk.LiveSize,
 ) -> Result<i32, ublk.UblkErr> needs { bs3blk.BlkSlots, base.Outbound, bs3blk.BootClock, ublk.UblkSys, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Threads, std.tasks.Tasks } {
+    defer ublk.LiveSize.close(move live_size)
     provide { Bs3UblkBackend } {
         try {
-            Result.Ok(ublk.attach_and_run_with_id(cfg, stop, attached_id)?)
+            Result.Ok(ublk.attach_and_run_resizable(cfg, stop, attached_id, live_size)?)
         } catch { e => Result.Err(e) }
     }
 }
@@ -2137,6 +2212,8 @@ priv fn attach_cmd(o: BlockOpts, bucket: str, vol: str) -> u8 needs { bs3blk.Blk
     }
     let lease_ttl_ms = opts.lease_ttl_ms
     let (vol_handle, guard) = open_volume(store_cfg, vol.clone(), o, opts)?
+    let live_size = ublk.LiveSize.new(bs3blk.Volume.size_bytes(vol_handle))
+    defer ublk.LiveSize.close(move live_size)
     let signals = try { std.sys.Signals.open([.Int, .Term])? } catch {
         std.sys.IoError { .. } => {
             cleanup_open_guard(move guard, vol_handle, timeout_ms)
@@ -2174,11 +2251,14 @@ priv fn attach_cmd(o: BlockOpts, bucket: str, vol: str) -> u8 needs { bs3blk.Blk
     }
     let stop = std.sync.Shared.new_atomic<bool>(false)
     let attached_id = std.sync.Shared.new_atomic<i32>(-1)
+    let ublk_stop = std.sync.Shared.new_atomic<bool>(false)
+    let resize_mu = std.sync.Shared.new_mutex<()>(())
     let do_hydrate = o.hydrate
     let watch_vol = bs3blk.Volume.clone_handle(vol_handle)
     let renew_vol = bs3blk.Volume.clone_handle(vol_handle)
     let hydrate_vol = bs3blk.Volume.clone_handle(vol_handle)
     let code: u8 = 0
+    let teardown_handled = false
     scope {
         let renewer = fork { run_renewer_stoppable(renew_vol, stop, lease_ttl_ms) }
         let hydrator = fork {
@@ -2190,7 +2270,7 @@ priv fn attach_cmd(o: BlockOpts, bucket: str, vol: str) -> u8 needs { bs3blk.Blk
         let ctrl_task = fork {
             if ctrl_fd >= 0 {
                 let ctrl_listener = nbd.NbdSock.from_fd(ctrl_fd)
-                serve_ublk_ctrl(move ctrl_listener, ctrl_sock_for_task, ctrl_id, stop, attached_id, vol_handle)
+                serve_ublk_ctrl(move ctrl_listener, ctrl_sock_for_task, ctrl_id, stop, attached_id, resize_mu, move ublk.LiveSize.clone_handle(live_size), vol_handle)
             }
         }
         let attach_task = fork {
@@ -2209,7 +2289,7 @@ priv fn attach_cmd(o: BlockOpts, bucket: str, vol: str) -> u8 needs { bs3blk.Blk
                     queue_depth: queue_depth.to_u16(),
                     max_io_buf_bytes: (max_io_kb * 1024).to_u32(),
                 }
-                let attach_res = ublk_attach_run(driver_cfg, stop, attached_id)
+                let attach_res = ublk_attach_run(driver_cfg, ublk_stop, attached_id, move ublk.LiveSize.clone_handle(live_size))
                 match attach_res {
                     .Ok(_id) => 0u8,
                     .Err(e) => {
@@ -2222,8 +2302,15 @@ priv fn attach_cmd(o: BlockOpts, bucket: str, vol: str) -> u8 needs { bs3blk.Blk
         let running = true
         let announced = false
         while running {
-            if stop_is_set(stop) || bs3blk.Volume.is_fenced(watch_vol) {
+            let fenced_now = bs3blk.Volume.is_fenced(watch_vol)
+            let got = try { std.sys.Signals.try_recv(signals)? } catch { std.sys.IoError { .. } => .None }
+            if got.is_some() { stop_set(stop) }
+            if stop_is_set(stop) || fenced_now {
                 stop_set(stop)
+                if !teardown_handled {
+                    ublk_begin_teardown(ublk_stop, resize_mu, attached_id)
+                    teardown_handled = true
+                }
             }
             if driver == "ublk" && !announced {
                 let id = std.sync.Shared.with(attached_id) { a => a.load(.Acquire) }
@@ -2232,8 +2319,6 @@ priv fn attach_cmd(o: BlockOpts, bucket: str, vol: str) -> u8 needs { bs3blk.Blk
                     announced = true
                 }
             }
-            let got = try { std.sys.Signals.try_recv(signals)? } catch { std.sys.IoError { .. } => .None }
-            if got.is_some() { stop_set(stop) }
             if std.tasks.Task.is_finished(attach_task) {
                 running = false
             } else {
@@ -2248,6 +2333,10 @@ priv fn attach_cmd(o: BlockOpts, bucket: str, vol: str) -> u8 needs { bs3blk.Blk
         }
         code = std.tasks.Task.join_ok(move attach_task)
         stop_set(stop)
+        if !teardown_handled {
+            ublk_begin_teardown(ublk_stop, resize_mu, attached_id)
+            teardown_handled = true
+        }
         std.tasks.Task.join_ok(move ctrl_task)
         std.tasks.Task.join_ok(move hydrator)
         std.tasks.Task.join_ok(move renewer)
@@ -2267,6 +2356,8 @@ priv fn attach_cmd(o: BlockOpts, bucket: str, vol: str) -> u8 needs { bs3blk.Blk
             }
         }
         std.sync.Shared.release_atomic(move attached_id)
+        std.sync.Shared.release_atomic(move ublk_stop)
+        std.sync.Shared.release_mutex(move resize_mu)
         std.sync.Shared.release_atomic(move stop)
     }
     block_unpublish_volume()
