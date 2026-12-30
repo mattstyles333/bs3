@@ -77,10 +77,6 @@ priv fn cache_err(errno: i32, msg: str) -> BlkErr {
     BlkErr { errno, msg: msg.clone() }
 }
 
-priv fn remove_quiet(path: str) needs { std.sys.Fs } {
-    let _ = try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { .. } => false }
-}
-
 /// Removes `path`, treating already-absent (`NotFound`) as success.
 /// Returns `false` on any other I/O failure (for example `Denied`).
 priv fn remove_ok(path: str) -> bool needs { std.sys.Fs } {
@@ -307,7 +303,9 @@ pub fn NvmeCache.open(dir: str, max_bytes: u64) -> NvmeCache needs { std.sys.Fs 
         for f in files {
             let path = std.path.join(sdir, f.name)
             if f.name.starts_with(".tmp-") {
-                remove_quiet(path)
+                if !remove_ok(path) {
+                    fail cache_err(EIO, "failed to remove stale temp cache file")
+                }
                 continue
             }
             if !f.name.ends_with(".chk") { continue }
@@ -517,16 +515,18 @@ pub fn NvmeCache.put(c: NvmeCache, cid: ChunkId, data: Vec<u8>) -> bool
         std.sys.IoError { .. } => false,
     }
     if !wrote {
-        remove_quiet(tmp_path)
+        if !remove_ok(tmp_path) {
+            fail cache_err(EIO, "failed to remove temp cache file")
+        }
         return false
     }
     let cb = chunk_bytes.to_u64()
-    // Outcome: 0 = not stored, 1 = stored, 2 = eviction failed.
+    // Outcome: 0 = not stored, 1 = stored, 2 = eviction failed,
+    // 3 = temp cleanup failed.
     let outcome: i32 = c.state.with { mut s =>
         if s.entries.lookup(name) is .Some(e) {
             state_touch(mut s, name, e.chunk_bytes)
-            remove_quiet(tmp_path)
-            1
+            if remove_ok(tmp_path) { 1 } else { 3 }
         } else {
             let evict_ok = true
             while s.used_bytes + cb > max_bytes && evict_ok {
@@ -543,15 +543,13 @@ pub fn NvmeCache.put(c: NvmeCache, cid: ChunkId, data: Vec<u8>) -> bool
                 }
             }
             if !evict_ok {
-                remove_quiet(tmp_path)
-                2
+                if remove_ok(tmp_path) { 2 } else { 3 }
             } else {
                 let renamed = try { std.sys.Fs.rename(tmp_path, final_path)?; true } catch {
                     std.sys.IoError { .. } => false,
                 }
                 if !renamed {
-                    remove_quiet(tmp_path)
-                    0
+                    if remove_ok(tmp_path) { 0 } else { 3 }
                 } else {
                     state_add(mut s, name, chunk_bytes, true)
                     1
@@ -561,6 +559,9 @@ pub fn NvmeCache.put(c: NvmeCache, cid: ChunkId, data: Vec<u8>) -> bool
     }
     if outcome == 2 {
         fail cache_err(EIO, "failed to evict cache entry to meet max_bytes")
+    }
+    if outcome == 3 {
+        fail cache_err(EIO, "failed to remove temp cache file")
     }
     outcome == 1
 }
@@ -604,30 +605,34 @@ pub fn NvmeCache.put_if_fits(c: NvmeCache, cid: ChunkId, data: [u8]) -> bool
         std.sys.IoError { .. } => false,
     }
     if !wrote {
-        remove_quiet(tmp_path)
+        if !remove_ok(tmp_path) {
+            fail cache_err(EIO, "failed to remove temp cache file")
+        }
         return false
     }
-    c.state.with { mut s =>
+    // Outcome: 0 = not stored, 1 = stored, 2 = temp cleanup failed.
+    let outcome: i32 = c.state.with { mut s =>
         if s.entries.lookup(name) is .Some(e) {
             state_touch(mut s, name, e.chunk_bytes)
-            remove_quiet(tmp_path)
-            false
+            if remove_ok(tmp_path) { 0 } else { 2 }
         } else if s.used_bytes + len > max_bytes {
-            remove_quiet(tmp_path)
-            false
+            if remove_ok(tmp_path) { 0 } else { 2 }
         } else {
             let renamed = try { std.sys.Fs.rename(tmp_path, final_path)?; true } catch {
                 std.sys.IoError { .. } => false,
             }
             if !renamed {
-                remove_quiet(tmp_path)
-                false
+                if remove_ok(tmp_path) { 0 } else { 2 }
             } else {
                 state_add(mut s, name, chunk_bytes, true)
-                true
+                1
             }
         }
     }
+    if outcome == 2 {
+        fail cache_err(EIO, "failed to remove temp cache file")
+    }
+    outcome == 1
 }
 
 /// Drops a corrupt entry from the index and unlinks its file under the mutex,
