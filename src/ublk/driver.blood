@@ -1,0 +1,1066 @@
+namespace ublk
+
+/// `EIO` fallback for backend errors whose errno is missing or non-positive.
+pub const EIO: i32 = 5
+/// `EINVAL` for malformed requests or configuration.
+pub const EINVAL: i32 = 22
+/// `EROFS` for writes against a read-only backend.
+pub const EROFS: i32 = 30
+/// `EBUSY` when a queue still has in-flight fetches to drain.
+priv const EBUSY: i32 = 16
+/// `ENODEV` for a request arriving while an unstarted device is being torn down.
+priv const ENODEV: i32 = 19
+
+/// Decoupled block storage contract served by a ublk device.
+///
+/// Queue workers own their kernel rings and round-trip DMA payloads to the controller
+/// thread, which executes these operations against the backend.
+pub shareable service BlockBackend {
+    /// Volume capacity in bytes (a multiple of 512).
+    fn size_bytes() -> u64
+    /// Backend-preferred I/O block size in bytes.
+    fn preferred_block_size() -> u32
+    /// Whether mutation requests must fail with `EROFS`.
+    fn is_read_only() -> bool
+    /// Reads exactly `len` bytes at `off`.
+    fn read(off: u64, len: u64) -> Vec<u8> fails { UblkErr }
+    /// Writes `data` at `off`, honouring FUA when requested.
+    fn write(off: u64, data: [u8], fua: bool) fails { UblkErr }
+    /// Discards `[off, off + len)`, honouring FUA when requested.
+    fn trim(off: u64, len: u64, fua: bool) fails { UblkErr }
+    /// Zeroes `[off, off + len)`, honouring FUA when requested.
+    fn write_zeroes(off: u64, len: u64, fua: bool) fails { UblkErr }
+    /// Durably flushes prior writes.
+    fn flush() fails { UblkErr }
+}
+
+/// Configuration for one ublk device and its queue workers.
+@derive(Copy)
+pub struct DriverConfig {
+    /// `-1` asks the kernel to allocate a free device id.
+    pub dev_id: i32 = -1
+    /// Number of hardware queues (`1..=128`).
+    pub nr_hw_queues: u16 = 2
+    /// Ring depth per queue (`1..=4096`).
+    pub queue_depth: u16 = 64
+    /// Maximum DMA buffer per request, page-aligned (`4096..=16 MiB`).
+    pub max_io_buf_bytes: u32 = 262_144
+}
+
+/// Default ublk driver configuration: auto device id, 2 queues, depth 64, 256 KiB buffers.
+pub fn DriverConfig.default() -> DriverConfig {
+    DriverConfig {
+        dev_id: -1,
+        nr_hw_queues: 2,
+        queue_depth: 64,
+        max_io_buf_bytes: 262_144,
+    }
+}
+
+/// Computes the kernel `ublk_params` for a backend geometry.
+///
+/// Pure and callable without `/dev/ublk-control`. Rejects sizes below 512 bytes, sizes
+/// not aligned to 512, and `max_io_buf_bytes` below 512 or not a multiple of 512.
+pub fn build_params(size_bytes: u64, preferred_bs: u32, max_io_buf_bytes: u32, read_only: bool) -> UblkParams fails { UblkErr } {
+    if size_bytes < 512 || size_bytes % 512 != 0 {
+        fail UblkErr { errno: EINVAL }
+    }
+    if max_io_buf_bytes < 512 || max_io_buf_bytes % 512 != 0 {
+        fail UblkErr { errno: EINVAL }
+    }
+    let dev_sectors = size_bytes / 512
+    let io_opt_shift = log2_shift_clamped(preferred_bs)
+    let max_sectors = max_io_buf_bytes / 512
+    let attrs: u32 = if read_only { ATTR_READ_ONLY } else { ATTR_VOLATILE_CACHE | ATTR_FUA }
+    let io_opt_bytes: u32 = 1u32 << io_opt_shift
+    let discard_granularity: u32 = if read_only { 0 } else { std.num.min(io_opt_bytes, max_io_buf_bytes) }
+    let max_discard_sectors: u32 = if read_only { 0 } else { max_sectors }
+    let max_write_zeroes_sectors: u32 = if read_only { 0 } else { max_sectors }
+    UblkParams {
+        dev_sectors,
+        logical_bs_shift: 9,
+        physical_bs_shift: 12,
+        io_opt_shift,
+        max_sectors,
+        attrs,
+        discard_granularity,
+        max_discard_sectors,
+        max_write_zeroes_sectors,
+    }
+}
+
+/// Exact `log2(preferred_bs)` clamped to `12..=20` (4 KiB..1 MiB).
+priv fn log2_shift_clamped(preferred_bs: u32) -> u32 {
+    if preferred_bs <= 4096 {
+        return 12
+    }
+    if preferred_bs >= 1_048_576 {
+        return 20
+    }
+    let shift: u32 = 12
+    while shift < 20 && (1u32 << (shift + 1)) <= preferred_bs {
+        shift += 1
+    }
+    shift
+}
+
+/// Validates a request's geometry, bounds, capability and operation code.
+///
+/// Returns `0` when the request may be dispatched, otherwise the negative Linux errno:
+/// `-EINVAL` for malformed/out-of-range requests and `-EROFS` for mutating operations
+/// on a read-only volume.
+pub fn check_io_req(req: IoReq, dev_size_bytes: u64, read_only: bool, max_io_buf_bytes: u32) -> i32 {
+    // Checked multiplication: start_sector * 512 and nr_sectors * 512.
+    if req.start_sector > std.u64.MAX / 512 {
+        return -EINVAL
+    }
+    let off = req.start_sector * 512
+    if req.nr_sectors.to_u64() > std.u64.MAX / 512 {
+        return -EINVAL
+    }
+    let len = req.nr_sectors.to_u64() * 512
+    if off > dev_size_bytes || len > dev_size_bytes - off {
+        return -EINVAL
+    }
+    match req.op {
+        OP_READ | OP_WRITE => {
+            if len > max_io_buf_bytes.to_u64() || len > std.i32.MAX.to_u64() {
+                return -EINVAL
+            }
+            if req.op == OP_WRITE && read_only {
+                return -EROFS
+            }
+        }
+        OP_FLUSH | OP_DISCARD | OP_WRITE_ZEROES => {
+            if read_only {
+                return -EROFS
+            }
+        }
+        _ => return -EINVAL,
+    }
+    0
+}
+
+/// Maps a backend/FFI failure to a negative Linux errno, falling back to `-EIO`.
+priv fn fail_errno(errno: i32) -> i32 {
+    if errno > 0 { -errno } else { -EIO }
+}
+
+/// Pure request dispatcher over a `BlockBackend` using caller-owned data buffers.
+///
+/// `read_buf` receives bytes for a successful `OP_READ`; `write_buf[0..len]` supplies bytes
+/// for `OP_WRITE`. Returns the byte count for reads/writes, `0` for flush/discard/write-zeroes,
+/// or the negative Linux errno on rejection/failure.
+pub fn dispatch_io_req(
+    req: IoReq,
+    dev_size_bytes: u64,
+    read_only: bool,
+    max_io_buf_bytes: u32,
+    mut read_buf: std.bytes.Bytes,
+    write_buf: [u8],
+) -> i32 needs { BlockBackend } {
+    let verdict = check_io_req(req, dev_size_bytes, read_only, max_io_buf_bytes)
+    if verdict != 0 {
+        return verdict
+    }
+    let off = req.start_sector * 512
+    let len = req.nr_sectors.to_u64() * 512
+    let fua = (req.flags & FUA) != 0
+    match req.op {
+        OP_READ => {
+            let got = match try { BlockBackend.read(off, len)? } {
+                .Ok(bytes) => bytes,
+                .Err(UblkErr { errno }) => return fail_errno(errno),
+            }
+            if got.len() != len {
+                return -EIO
+            }
+            read_buf.clear()
+            read_buf.push_bytes(got)
+            len.to_i32()
+        }
+        OP_WRITE => {
+            if write_buf.len() < len {
+                return -EINVAL
+            }
+            match try { BlockBackend.write(off, write_buf[0..len], fua)? } {
+                .Ok(_) => {}
+                .Err(UblkErr { errno }) => return fail_errno(errno),
+            }
+            len.to_i32()
+        }
+        OP_FLUSH => {
+            match try { BlockBackend.flush()? } {
+                .Ok(_) => {}
+                .Err(UblkErr { errno }) => return fail_errno(errno),
+            }
+            0
+        }
+        OP_DISCARD => {
+            match try { BlockBackend.trim(off, len, fua)? } {
+                .Ok(_) => {}
+                .Err(UblkErr { errno }) => return fail_errno(errno),
+            }
+            0
+        }
+        OP_WRITE_ZEROES => {
+            match try { BlockBackend.write_zeroes(off, len, fua)? } {
+                .Ok(_) => {}
+                .Err(UblkErr { errno }) => return fail_errno(errno),
+            }
+            0
+        }
+        _ => -EINVAL,
+    }
+}
+
+/// Executes one kernel I/O request against the DMA tag buffer of `q`.
+pub fn execute_req(q: Queue, req: IoReq, dev_size_bytes: u64, read_only: bool, max_io_buf_bytes: u32) -> i32 needs { BlockBackend, UblkSys } {
+    let verdict = check_io_req(req, dev_size_bytes, read_only, max_io_buf_bytes)
+    if verdict != 0 {
+        return verdict
+    }
+    let len = req.nr_sectors.to_u64() * 512
+    let read_buf = std.bytes.Bytes.new()
+    let write_bytes = if req.op == OP_WRITE { std.bytes.Bytes.zeroed(len) } else { std.bytes.Bytes.new() }
+    if req.op == OP_WRITE {
+        let dst = write_bytes.slice_mut(0, len)
+        match try { Queue.read_buf(q, req.tag, mut dst)? } {
+            .Ok(_) => {}
+            .Err(UblkErr { errno }) => return fail_errno(errno),
+        }
+    }
+    let result = dispatch_io_req(req, dev_size_bytes, read_only, max_io_buf_bytes, mut read_buf, write_bytes.view_of())
+    if req.op == OP_READ && result >= 0 {
+        match try { Queue.write_buf(q, req.tag, read_buf.view_of())? } {
+            .Ok(_) => {}
+            .Err(UblkErr { errno }) => return fail_errno(errno),
+        }
+    }
+    result
+}
+
+/// One request passed from a queue thread to the controller thread, which owns `BlockBackend`.
+struct WorkReq {
+    q_id: u16,
+    req: IoReq,
+    data: Vec<u8>,
+}
+
+/// The controller thread's reply to one queue thread.
+struct WorkRsp {
+    result: i32,
+    data: Vec<u8>,
+}
+
+/// Per-queue synchronization state shared across queue threads and the controller thread.
+@derive(Copy)
+struct RunState {
+    opened: u64,
+    failed_errno: i32,
+    abort: bool,
+    unstarted: bool,
+    io_error: i32,
+    alive: u64,
+}
+
+/// One queue worker's movable argument bundle. Every linear field is released by the worker.
+struct QueueArg {
+    q_id: u16,
+    dev_size_bytes: u64,
+    read_only: bool,
+    max_io_buf_bytes: u32,
+    dev_s: Shared<Mutex<Dev>>,
+    state_s: Shared<Mutex<RunState>>,
+    req_sink: std.sync.Sink<WorkReq>,
+    rsp_ch: std.sync.Channel<WorkRsp>,
+}
+
+/// Marks a fatal queue error and wakes the controller to stop the device.
+priv fn record_worker_fatal(state_s: Shared<Mutex<RunState>>, errno: i32) {
+    Shared.with_mutex(state_s) { mut st => {
+        st.abort = true
+        if st.io_error == 0 { st.io_error = errno }
+    } }
+}
+
+/// Pre-start or poisoned queue teardown on its owning thread, with bounded retries.
+priv fn abandon_queue(move q: Queue) needs { UblkSys, std.sys.Clock } {
+    loop (cur: Queue = move q, tries: u32 = 0) {
+        match Queue.abandon(move cur) {
+            .Ok(()) => break,
+            .Err((left, _)) => {
+                if tries >= 100 {
+                    let Queue { handle: _ } = move left
+                    break
+                }
+                std.sys.Clock.sleep(std.time.millis(1))
+                continue(left, tries + 1)
+            }
+        }
+    }
+}
+
+/// Best-effort close for a queue whose ring failed, falling back to bounded abandon.
+priv fn close_or_abandon(move q: Queue) needs { UblkSys, std.sys.Clock } {
+    match Queue.close(move q) {
+        .Ok(()) => {}
+        .Err((left, _)) => abandon_queue(move left),
+    }
+}
+
+/// Marks one queue worker exited and releases its share of the run state.
+priv fn worker_exit(move state_s: Shared<Mutex<RunState>>) {
+    Shared.with_mutex(state_s) { mut st => { st.alive -= 1 } }
+    Shared.release_mutex(move state_s)
+}
+
+/// Handles one live request on its owning queue thread, returning `0` or a fatal errno.
+priv fn handle_req(
+    q: Queue,
+    q_id: u16,
+    req: IoReq,
+    state_s: Shared<Mutex<RunState>>,
+    req_sink: std.sync.Sink<WorkReq>,
+    rsp_ch: std.sync.Channel<WorkRsp>,
+    dev_size_bytes: u64,
+    read_only: bool,
+    max_io_buf_bytes: u32,
+) -> i32 needs { UblkSys } {
+    let unstarted = Shared.with_mutex(state_s) { st => st.unstarted }
+    if unstarted {
+        match try Queue.commit(q, req.tag, -ENODEV) {
+            .Ok(_) => {}
+            .Err(UblkErr { errno }) => return errno,
+        }
+        return 0
+    }
+    let verdict = check_io_req(req, dev_size_bytes, read_only, max_io_buf_bytes)
+    let data: Vec<u8> = []
+    if verdict == 0 && req.op == OP_WRITE {
+        let len = req.nr_sectors.to_u64() * 512
+        let buf = std.bytes.Bytes.zeroed(len)
+        let dst = buf.slice_mut(0, len)
+        match try { Queue.read_buf(q, req.tag, mut dst)? } {
+            .Ok(_) => { data = std.bytes.Bytes.into_vec(move buf) }
+            .Err(UblkErr { errno }) => return errno,
+        }
+    }
+    let work = WorkReq { q_id, req, data: move data }
+    match std.sync.Sink.send(req_sink, move work) {
+        .Ok(_) => {}
+        .Err(_) => return EIO,
+    }
+    let rsp: WorkRsp = match try rsp_ch.recv() {
+        .Ok(r) => r,
+        .Err(_) => return EIO,
+    }
+    let result = rsp.result
+    if result >= 0 && req.op == OP_READ {
+        match try { Queue.write_buf(q, req.tag, rsp.data.view_of())? } {
+            .Ok(_) => {}
+            .Err(UblkErr { errno }) => return errno,
+        }
+    }
+    match try Queue.commit(q, req.tag, result) {
+        .Ok(_) => {}
+        .Err(UblkErr { errno }) => return errno,
+    }
+    0
+}
+
+/// Drains remaining abort CQEs after `Queue.wait` returns `None`, then closes cleanly.
+priv fn close_after_abort(
+    move q: Queue,
+    q_id: u16,
+    state_s: Shared<Mutex<RunState>>,
+    req_sink: std.sync.Sink<WorkReq>,
+    rsp_ch: std.sync.Channel<WorkRsp>,
+    dev_size_bytes: u64,
+    read_only: bool,
+    max_io_buf_bytes: u32,
+) -> i32 needs { UblkSys, std.sys.Clock } {
+    let fatal: i32 = 0
+    loop (cur: Queue = move q) {
+        match Queue.close(move cur) {
+            .Ok(()) => break,
+            .Err((left, UblkErr { errno })) => {
+                if errno == EBUSY {
+                    match try Queue.wait(left) {
+                        .Ok(.None) => continue(left),
+                        .Ok(.Some(req)) => {
+                            let f = handle_req(left, q_id, req, state_s, req_sink, rsp_ch, dev_size_bytes, read_only, max_io_buf_bytes)
+                            if f != 0 {
+                                fatal = f
+                                abandon_queue(move left)
+                                break
+                            }
+                            continue(left)
+                        }
+                        .Err(UblkErr { errno: wait_errno }) => {
+                            fatal = wait_errno
+                            abandon_queue(move left)
+                            break
+                        }
+                    }
+                } else {
+                    fatal = errno
+                    abandon_queue(move left)
+                    break
+                }
+            }
+        }
+    }
+    fatal
+}
+
+/// Dedicated OS-thread queue loop. Opens its ring on this thread, immediately enters
+/// `Queue.wait` so `START_DEV` partition-scan I/O is served, and keeps serving until the
+/// kernel aborts the queue (`.None`) or a fatal ring error occurs.
+///
+/// `BlockBackend` may be a stateful layer whose state lives on the controller's `provide`
+/// frame, which a dedicated OS thread cannot reach. This worker therefore handles ring and
+/// DMA ownership, and round-trips each request through `req_sink`/`rsp_ch` so the controller
+/// thread executes the backend operation.
+priv fn queue_worker(move arg: QueueArg) needs { UblkSys, std.sys.Clock } {
+    let QueueArg { q_id, dev_size_bytes, read_only, max_io_buf_bytes, dev_s, state_s, req_sink, rsp_ch } = move arg
+    defer worker_exit(move state_s)
+    defer close_shared_dev(move dev_s)
+    defer std.sync.Channel.release(move rsp_ch)
+    defer std.sync.Sink.release(move req_sink)
+
+    if (Shared.with_mutex(state_s) { st => st.abort }) {
+        Shared.with_mutex(state_s) { mut st => { st.opened += 1 } }
+        return
+    }
+
+    let opened = Shared.with_mutex(dev_s) { mut d => try Queue.open(d, q_id) }
+    let q: Queue = match opened {
+        .Ok(q) => q,
+        .Err(UblkErr { errno }) => {
+            Shared.with_mutex(state_s) { mut st => {
+                st.opened += 1
+                if st.failed_errno == 0 { st.failed_errno = errno }
+            } }
+            return
+        }
+    }
+    Shared.with_mutex(state_s) { mut st => { st.opened += 1 } }
+
+    let fatal: i32 = 0
+    let abort_seen = false
+    let running = true
+    while running {
+        match try Queue.wait(q) {
+            .Ok(.Some(req)) => {
+                let f = handle_req(q, q_id, req, state_s, req_sink, rsp_ch, dev_size_bytes, read_only, max_io_buf_bytes)
+                if f != 0 {
+                    fatal = f
+                    running = false
+                }
+            }
+            .Ok(.None) => {
+                abort_seen = true
+                running = false
+            }
+            .Err(UblkErr { errno }) => {
+                fatal = errno
+                running = false
+            }
+        }
+    }
+    if fatal != 0 {
+        record_worker_fatal(state_s, fatal)
+        close_or_abandon(move q)
+    } else {
+        if abort_seen {
+            let drain_errno = close_after_abort(move q, q_id, state_s, req_sink, rsp_ch, dev_size_bytes, read_only, max_io_buf_bytes)
+            if drain_errno != 0 {
+                record_worker_fatal(state_s, drain_errno)
+            }
+        } else {
+            close_or_abandon(move q)
+        }
+    }
+}
+
+/// Joins every worker thread.
+priv fn join_all(move threads: Vec<std.sys.Thread<()>>) {
+    threads.drain_with { move t => { let _ = std.sys.Thread.join(move t) } }
+}
+
+/// Releases one `Shared<Mutex<Dev>>` reference, closing the descriptor on the last one.
+priv fn close_shared_dev(move dev_s: Shared<Mutex<Dev>>) needs { UblkSys, std.sys.Clock } {
+    Shared.release_mutex_with(move dev_s) { move d => close_dev(move d) }
+}
+
+/// Closes the shared device descriptor, with bounded retries while queues wind down.
+priv fn close_dev(move dev: Dev) needs { UblkSys, std.sys.Clock } {
+    loop (cur: Dev = move dev, tries: u32 = 0) {
+        match Dev.close(move cur) {
+            .Ok(()) => break,
+            .Err((left, _)) => {
+                if tries >= 100 {
+                    let Dev { handle: _ } = move left
+                    break
+                }
+                std.sys.Clock.sleep(std.time.millis(1))
+                continue(left, tries + 1)
+            }
+        }
+    }
+}
+
+/// Calls `Ctrl.del_dev` and returns its errno (0 on success).
+priv fn del_dev(ctrl: Ctrl, dev_id: i32) -> i32 needs { UblkSys } {
+    match try { Ctrl.del_dev(ctrl, dev_id)? } {
+        .Ok(_) => 0,
+        .Err(UblkErr { errno }) => errno,
+    }
+}
+
+/// Argument for the dedicated `START_DEV` helper thread.
+struct StartArg {
+    ctrl: Ctrl,
+    dev_id: i32,
+    pid: i32,
+}
+
+/// Argument for the dedicated `STOP_DEV`/`DEL_DEV` helper threads.
+struct CtrlDevArg {
+    ctrl: Ctrl,
+    dev_id: i32,
+}
+
+/// Runs `START_DEV` off the controller thread and returns `Ctrl` with its errno.
+priv fn start_dev_task(move arg: StartArg) -> (Ctrl, i32) needs { UblkSys } {
+    let StartArg { ctrl, dev_id, pid } = move arg
+    let errno = match try { Ctrl.start_dev(ctrl, dev_id, pid)? } {
+        .Ok(()) => 0,
+        .Err(UblkErr { errno }) => errno,
+    }
+    (ctrl, errno)
+}
+
+/// Runs `STOP_DEV` off the controller thread and returns `Ctrl` with its errno.
+priv fn stop_dev_task(move arg: CtrlDevArg) -> (Ctrl, i32) needs { UblkSys } {
+    let CtrlDevArg { ctrl, dev_id } = move arg
+    let errno = match try { Ctrl.stop_dev(ctrl, dev_id)? } {
+        .Ok(()) => 0,
+        .Err(UblkErr { errno }) => errno,
+    }
+    (ctrl, errno)
+}
+
+/// Runs `DEL_DEV` off the controller thread and returns `Ctrl` with its errno.
+priv fn del_dev_task(move arg: CtrlDevArg) -> (Ctrl, i32) needs { UblkSys } {
+    let CtrlDevArg { ctrl, dev_id } = move arg
+    let errno = match try { Ctrl.del_dev(ctrl, dev_id)? } {
+        .Ok(()) => 0,
+        .Err(UblkErr { errno }) => errno,
+    }
+    (ctrl, errno)
+}
+
+/// Maps a `Thread.spawn` failure kind to an errno for the caller.
+priv fn spawn_failure_errno(err: std.sys.IoError) -> i32 {
+    match err.kind {
+        .Other { code } => if code > 0 { code } else { EIO },
+        .Invalid => EINVAL,
+        .Denied => 13,
+        .NotPermitted => 1,
+        .WouldBlock => 11,
+        _ => EIO,
+    }
+}
+
+/// Spawns the `START_DEV` helper thread with bounded retries.
+priv fn spawn_start_dev(move ctrl: Ctrl, dev_id: i32, pid: i32) -> Result<std.sys.Thread<(Ctrl, i32)>, (Ctrl, i32)> needs { UblkSys, std.sys.Threads, std.sys.Clock } {
+    loop (cur: Ctrl = move ctrl, attempts: u32 = 0) {
+        match std.sys.Thread.spawn(StartArg { ctrl: move cur, dev_id, pid }, .{ stack_bytes: .Some(256 * 1024) }, { move a => start_dev_task(move a) }) {
+            .Ok(t) => return .Ok(t),
+            .Err(e) => {
+                let errno = spawn_failure_errno(e.error)
+                let leftover = e.arg
+                let StartArg { ctrl: left, dev_id: _, pid: _ } = move leftover
+                if attempts >= 4 {
+                    return .Err((move left, errno))
+                }
+                std.sys.Clock.sleep(std.time.millis(1))
+                continue(move left, attempts + 1)
+            }
+        }
+    }
+}
+
+/// Spawns the `STOP_DEV` helper thread with bounded retries.
+priv fn spawn_stop_dev(move ctrl: Ctrl, dev_id: i32) -> Result<std.sys.Thread<(Ctrl, i32)>, (Ctrl, i32)> needs { UblkSys, std.sys.Threads, std.sys.Clock } {
+    loop (cur: Ctrl = move ctrl, attempts: u32 = 0) {
+        match std.sys.Thread.spawn(CtrlDevArg { ctrl: move cur, dev_id }, .{ stack_bytes: .Some(256 * 1024) }, { move a => stop_dev_task(move a) }) {
+            .Ok(t) => return .Ok(t),
+            .Err(e) => {
+                let errno = spawn_failure_errno(e.error)
+                let leftover = e.arg
+                let CtrlDevArg { ctrl: left, dev_id: _ } = move leftover
+                if attempts >= 4 {
+                    return .Err((move left, errno))
+                }
+                std.sys.Clock.sleep(std.time.millis(1))
+                continue(move left, attempts + 1)
+            }
+        }
+    }
+}
+
+/// Spawns the `DEL_DEV` helper thread with bounded retries.
+priv fn spawn_del_dev(move ctrl: Ctrl, dev_id: i32) -> Result<std.sys.Thread<(Ctrl, i32)>, (Ctrl, i32)> needs { UblkSys, std.sys.Threads, std.sys.Clock } {
+    loop (cur: Ctrl = move ctrl, attempts: u32 = 0) {
+        match std.sys.Thread.spawn(CtrlDevArg { ctrl: move cur, dev_id }, .{ stack_bytes: .Some(256 * 1024) }, { move a => del_dev_task(move a) }) {
+            .Ok(t) => return .Ok(t),
+            .Err(e) => {
+                let errno = spawn_failure_errno(e.error)
+                let leftover = e.arg
+                let CtrlDevArg { ctrl: left, dev_id: _ } = move leftover
+                if attempts >= 4 {
+                    return .Err((move left, errno))
+                }
+                std.sys.Clock.sleep(std.time.millis(1))
+                continue(move left, attempts + 1)
+            }
+        }
+    }
+}
+
+/// Releases the controller's request channel and per-queue reply sinks after workers are done.
+priv fn release_channels(move req_ch: std.sync.Channel<WorkReq>, move rsp_sinks: Vec<std.sync.Sink<WorkRsp>>) {
+    std.sync.Channel.release(move req_ch)
+    rsp_sinks.drain_with { move s => std.sync.Sink.release(move s) }
+}
+
+/// Closes `Dev` before deleting an unstarted device and closes `Ctrl`. Returns `DEL_DEV` errno.
+priv fn discard_created(move ctrl: Ctrl, dev_id: i32, move dev: Dev) -> i32 needs { UblkSys, std.sys.Clock } {
+    close_dev(move dev)
+    let del_errno = del_dev(ctrl, dev_id)
+    Ctrl.close(move ctrl)
+    del_errno
+}
+
+/// Joins all queue workers, closes `Dev` before `Ctrl.del_dev`, closes `Ctrl`, and releases
+/// the shared run state. Returns the `del_dev` errno (0 on success).
+priv fn finish_device(
+    move ctrl: Ctrl,
+    dev_id: i32,
+    move dev_s: Shared<Mutex<Dev>>,
+    move state_s: Shared<Mutex<RunState>>,
+    move threads: Vec<std.sys.Thread<()>>,
+) -> i32 needs { UblkSys, std.sys.Clock } {
+    join_all(move threads)
+    close_shared_dev(move dev_s)
+    let del_errno = del_dev(ctrl, dev_id)
+    Ctrl.close(move ctrl)
+    Shared.release_mutex(move state_s)
+    del_errno
+}
+
+/// Deletes the kernel device on a helper thread so pending queue fetches abort, keeps the
+/// controller answering worker requests while they drain and exit, then joins workers,
+/// closes `Dev` (letting `DEL_DEV` complete), closes `Ctrl`, and releases the run state.
+/// Returns the `DEL_DEV` errno (0 on success).
+priv fn finish_with_del(
+    move ctrl: Ctrl,
+    dev_id: i32,
+    move dev_s: Shared<Mutex<Dev>>,
+    move state_s: Shared<Mutex<RunState>>,
+    move threads: Vec<std.sys.Thread<()>>,
+    move req_ch: std.sync.Channel<WorkReq>,
+    move rsp_sinks: Vec<std.sync.Sink<WorkRsp>>,
+    dev_size_bytes: u64,
+    read_only: bool,
+    max_io_buf_bytes: u32,
+) -> i32 needs { BlockBackend, UblkSys, std.sys.Threads, std.sys.Clock } {
+    let alive = Shared.with_mutex(state_s) { st => st.alive }
+    if alive == 0 || threads.is_empty() {
+        // No live workers: tear down synchronously without spawning a helper thread.
+        join_all(move threads)
+        close_shared_dev(move dev_s)
+        release_channels(move req_ch, move rsp_sinks)
+        let del_errno = del_dev(ctrl, dev_id)
+        Ctrl.close(move ctrl)
+        Shared.release_mutex(move state_s)
+        return del_errno
+    }
+    match spawn_del_dev(move ctrl, dev_id) {
+        .Ok(del_thread) => {
+            let done = false
+            while !done {
+                let alive = Shared.with_mutex(state_s) { st => st.alive }
+                if alive == 0 {
+                    done = true
+                } else {
+                    pump_work(req_ch, rsp_sinks, dev_size_bytes, read_only, max_io_buf_bytes)
+                }
+            }
+            join_all(move threads)
+            close_shared_dev(move dev_s)
+            let (ctrl_done, del_errno) = std.sys.Thread.join(move del_thread)
+            release_channels(move req_ch, move rsp_sinks)
+            Ctrl.close(move ctrl_done)
+            Shared.release_mutex(move state_s)
+            del_errno
+        }
+        .Err((ctrl_left, _)) => {
+            // Spawn retries exhausted: release both channels so workers waiting on replies or
+            // sends unblock, release our device reference, then delete synchronously while the
+            // workers drain and close their rings.
+            release_channels(move req_ch, move rsp_sinks)
+            close_shared_dev(move dev_s)
+            let del_errno = del_dev(ctrl_left, dev_id)
+            join_all(move threads)
+            Ctrl.close(move ctrl_left)
+            Shared.release_mutex(move state_s)
+            del_errno
+        }
+    }
+}
+
+/// Serves at most one queued worker request on the controller thread.
+priv fn pump_work(
+    req_ch: std.sync.Channel<WorkReq>,
+    rsp_sinks: Vec<std.sync.Sink<WorkRsp>>,
+    dev_size_bytes: u64,
+    read_only: bool,
+    max_io_buf_bytes: u32,
+) needs { BlockBackend, std.sys.Clock } {
+    let got = req_ch.recv_timeout(1_000_000)
+    match move got {
+        .Ok(work) => serve_work(work, rsp_sinks, dev_size_bytes, read_only, max_io_buf_bytes),
+        .Err(.Timeout) => {}
+        .Err(.Closed) => std.sys.Clock.sleep(std.time.millis(1)),
+    }
+}
+
+/// Validates driver configuration before touching `/dev/ublk-control`.
+priv fn validate_config(cfg: DriverConfig) -> Option<UblkErr> {
+    if cfg.nr_hw_queues == 0 || cfg.nr_hw_queues > 128 {
+        return .Some(UblkErr { errno: EINVAL })
+    }
+    if cfg.queue_depth == 0 || cfg.queue_depth > 4096 {
+        return .Some(UblkErr { errno: EINVAL })
+    }
+    if cfg.max_io_buf_bytes < 4096 || cfg.max_io_buf_bytes > 16 * 1024 * 1024 || cfg.max_io_buf_bytes % 4096 != 0 {
+        return .Some(UblkErr { errno: EINVAL })
+    }
+    .None
+}
+
+/// Serves one worker request on the controller thread, where `BlockBackend` is reachable.
+priv fn serve_work(work: WorkReq, rsp_sinks: Vec<std.sync.Sink<WorkRsp>>, dev_size_bytes: u64, read_only: bool, max_io_buf_bytes: u32) needs { BlockBackend } {
+    let q_id = work.q_id
+    let req = work.req
+    let read_buf = std.bytes.Bytes.new()
+    let result = dispatch_io_req(req, dev_size_bytes, read_only, max_io_buf_bytes, mut read_buf, work.data.view_of())
+    let out = std.bytes.Bytes.into_vec(move read_buf)
+    let rsp = WorkRsp { result, data: move out }
+    match std.sync.Sink.send(rsp_sinks[q_id.to_u64()], move rsp) {
+        .Ok(_) => {}
+        .Err(_) => {}
+    }
+}
+
+/// Attaches a multi-queue ublk device backed by `BlockBackend`, runs its queue workers until
+/// `stop` becomes true (or a worker fails), then tears the device down cleanly.
+///
+/// Returns the kernel-assigned device id after a clean stop; fails with `UblkErr` otherwise.
+/// All configuration and parameter validation happen before `/dev/ublk-control` is opened.
+pub fn attach_and_run(cfg: DriverConfig, stop: Shared<Atomic<bool>>) -> i32 needs { BlockBackend, UblkSys, std.sys.Threads, std.sys.Clock } fails { UblkErr } {
+    match validate_config(cfg) {
+        .Some(e) => fail e,
+        .None => {}
+    }
+    validate_dev_args(cfg.nr_hw_queues, cfg.queue_depth, cfg.max_io_buf_bytes, 0)?
+
+    let size_bytes = BlockBackend.size_bytes()
+    let preferred_bs = BlockBackend.preferred_block_size()
+    let read_only = BlockBackend.is_read_only()
+    let _ = build_params(size_bytes, preferred_bs, cfg.max_io_buf_bytes, read_only)?
+
+    let ctrl = Ctrl.open()?
+
+    let dev = match try { Ctrl.add_dev(ctrl, cfg.dev_id, cfg.nr_hw_queues, cfg.queue_depth, cfg.max_io_buf_bytes, 0)? } {
+        .Ok(d) => d,
+        .Err(e) => {
+            Ctrl.close(move ctrl)
+            fail e
+        }
+    }
+    let dev_id = Dev.id(dev)
+
+    // Re-read kernel-negotiated geometry rather than trusting the requested values.
+    let actual_queues = Dev.nr_hw_queues(dev)
+    let actual_depth = Dev.queue_depth(dev)
+    let actual_max_buf = Dev.max_io_buf_bytes(dev)
+    let actual_cfg = DriverConfig {
+        dev_id: cfg.dev_id,
+        nr_hw_queues: actual_queues,
+        queue_depth: actual_depth,
+        max_io_buf_bytes: actual_max_buf,
+    }
+    if validate_config(actual_cfg).is_some() {
+        let _ = discard_created(move ctrl, dev_id, move dev)
+        fail UblkErr { errno: EINVAL }
+    }
+    let params = match try { build_params(size_bytes, preferred_bs, actual_max_buf, read_only)? } {
+        .Ok(p) => p,
+        .Err(e) => {
+            let _ = discard_created(move ctrl, dev_id, move dev)
+            fail e
+        }
+    }
+
+    match try { Ctrl.set_params(ctrl, dev_id, params)? } {
+        .Ok(_) => {}
+        .Err(e) => {
+            let _ = discard_created(move ctrl, dev_id, move dev)
+            fail e
+        }
+    }
+
+    let dev_s = Shared.new_mutex<Dev>(move dev)
+    let state_s = Shared.new_mutex<RunState>(RunState {
+        opened: 0,
+        failed_errno: 0,
+        abort: false,
+        unstarted: false,
+        io_error: 0,
+        alive: actual_queues.to_u64(),
+    })
+    let req_ch = std.sync.Channel.unbounded<WorkReq>()
+    let rsp_sinks: Vec<std.sync.Sink<WorkRsp>> = Vec.new_linear<std.sync.Sink<WorkRsp>>()
+    let threads: Vec<std.sys.Thread<()>> = Vec.new_linear<std.sys.Thread<()>>()
+    let spawn_failed = false
+    for q_id in 0..actual_queues {
+        if spawn_failed { break }
+        let rsp_ch = std.sync.Channel.unbounded<WorkRsp>()
+        let rsp_sink = rsp_ch.sink()
+        rsp_sinks.push_linear(move rsp_sink)
+        let arg = QueueArg {
+            q_id,
+            dev_size_bytes: size_bytes,
+            read_only,
+            max_io_buf_bytes: actual_max_buf,
+            dev_s: dev_s.share(),
+            state_s: state_s.share(),
+            req_sink: req_ch.sink(),
+            rsp_ch: move rsp_ch,
+        }
+        match std.sys.Thread.spawn(arg, .{ stack_bytes: .Some(1 * 1024 * 1024) }, { move a => queue_worker(move a) }) {
+            .Ok(t) => threads.push_linear(t),
+            .Err(e) => {
+                spawn_failed = true
+                let unspawned = actual_queues.to_u64() - q_id.to_u64()
+                Shared.with_mutex(state_s) { mut st => { st.alive -= unspawned } }
+                let leftover = e.arg
+                std.sync.Sink.release(move leftover.req_sink)
+                std.sync.Channel.release(move leftover.rsp_ch)
+                close_shared_dev(move leftover.dev_s)
+                Shared.release_mutex(move leftover.state_s)
+            }
+        }
+    }
+    if spawn_failed {
+        Shared.with_mutex(state_s) { mut st => {
+            st.abort = true
+            st.unstarted = true
+        } }
+        // Wait until every spawned worker has either opened its ring or seen `abort` and
+        // bailed, so no worker submits a fetch after teardown begins.
+        let spawned_count = threads.len()
+        let all_opened = false
+        while !all_opened {
+            let opened = Shared.with_mutex(state_s) { st => st.opened }
+            if opened == spawned_count {
+                all_opened = true
+            } else {
+                std.sys.Clock.sleep(std.time.millis(1))
+            }
+        }
+        let alive = Shared.with_mutex(state_s) { st => st.alive }
+        if alive == 0 {
+            let _ = finish_device(move ctrl, dev_id, move dev_s, move state_s, move threads)
+            release_channels(move req_ch, move rsp_sinks)
+            fail UblkErr { errno: EIO }
+        }
+        let _ = finish_with_del(move ctrl, dev_id, move dev_s, move state_s, move threads, move req_ch, move rsp_sinks, size_bytes, read_only, actual_max_buf)
+        fail UblkErr { errno: EIO }
+    }
+
+    // Startup barrier: wait until every queue ring finished Queue.open (and submitted FETCH_REQs).
+    let open_errno: i32 = 0
+    let early_stop = false
+    let opened_all = false
+    while !opened_all {
+        let (opened, failed_errno) = Shared.with_mutex(state_s) { st => (st.opened, st.failed_errno) }
+        if failed_errno != 0 && open_errno == 0 { open_errno = failed_errno }
+        if opened == actual_queues.to_u64() {
+            opened_all = true
+            break
+        }
+        if (Shared.with(stop) { s => s.load(.Acquire) }) {
+            early_stop = true
+        }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    let open_failed = open_errno != 0
+    if !open_failed && (Shared.with(stop) { s => s.load(.Acquire) }) {
+        early_stop = true
+    }
+    if open_failed || early_stop {
+        Shared.with_mutex(state_s) { mut st => {
+            st.abort = true
+            st.unstarted = true
+        } }
+        let del_errno = finish_with_del(move ctrl, dev_id, move dev_s, move state_s, move threads, move req_ch, move rsp_sinks, size_bytes, read_only, actual_max_buf)
+        if open_failed { fail UblkErr { errno: open_errno } }
+        if del_errno != 0 { fail UblkErr { errno: del_errno } }
+        return dev_id
+    }
+
+    // Workers are already in `Queue.wait`; `START_DEV`'s partition scan needs this controller
+    // to keep serving their requests while the command runs on a helper thread.
+    let pid = std.os.current_pid().to_i32()
+    let start_thread = match spawn_start_dev(move ctrl, dev_id, pid) {
+        .Ok(t) => t,
+        .Err((ctrl_left, spawn_errno)) => {
+            Shared.with_mutex(state_s) { mut st => {
+                st.abort = true
+                st.unstarted = true
+            } }
+            let _ = finish_with_del(move ctrl_left, dev_id, move dev_s, move state_s, move threads, move req_ch, move rsp_sinks, size_bytes, read_only, actual_max_buf)
+            fail UblkErr { errno: spawn_errno }
+        }
+    }
+    let start_done = false
+    while !start_done {
+        if std.sys.Thread.is_finished(start_thread) {
+            start_done = true
+        } else {
+            pump_work(req_ch, rsp_sinks, size_bytes, read_only, actual_max_buf)
+        }
+    }
+    let (ctrl_after_start, start_errno) = std.sys.Thread.join(move start_thread)
+    if start_errno != 0 {
+        Shared.with_mutex(state_s) { mut st => {
+            st.abort = true
+            st.unstarted = true
+        } }
+        let _ = finish_with_del(move ctrl_after_start, dev_id, move dev_s, move state_s, move threads, move req_ch, move rsp_sinks, size_bytes, read_only, actual_max_buf)
+        fail UblkErr { errno: start_errno }
+    }
+
+    let result = run_and_finish(move ctrl_after_start, dev_id, stop, move dev_s, move state_s, move threads, move req_ch, move rsp_sinks, size_bytes, read_only, actual_max_buf)
+    if result != 0 {
+        fail UblkErr { errno: result }
+    }
+    dev_id
+}
+
+/// Runs a started device: services requests on the controller thread, stops the device on a
+/// helper thread while continuing to answer I/O, then tears down and releases all resources.
+/// Returns the first fatal errno (`0` on a clean stop).
+priv fn run_and_finish(
+    move ctrl: Ctrl,
+    dev_id: i32,
+    stop: Shared<Atomic<bool>>,
+    move dev_s: Shared<Mutex<Dev>>,
+    move state_s: Shared<Mutex<RunState>>,
+    move threads: Vec<std.sys.Thread<()>>,
+    move req_ch: std.sync.Channel<WorkReq>,
+    move rsp_sinks: Vec<std.sync.Sink<WorkRsp>>,
+    dev_size_bytes: u64,
+    read_only: bool,
+    max_io_buf_bytes: u32,
+) -> i32 needs { BlockBackend, UblkSys, std.sys.Threads, std.sys.Clock } {
+    let worker_errno: i32 = 0
+    let stop_errno: i32 = 0
+    let stop_started = false
+    let workers_gone = false
+    while !stop_started && !workers_gone {
+        let (abort, io_error, alive) = Shared.with_mutex(state_s) { st => (st.abort, st.io_error, st.alive) }
+        if io_error != 0 && worker_errno == 0 { worker_errno = io_error }
+        if alive == 0 {
+            workers_gone = true
+        } else {
+            let ext_stop = Shared.with(stop) { s => s.load(.Acquire) }
+            if abort || io_error != 0 || ext_stop {
+                stop_started = true
+            } else {
+                pump_work(req_ch, rsp_sinks, dev_size_bytes, read_only, max_io_buf_bytes)
+            }
+        }
+    }
+    if workers_gone {
+        let final_io = Shared.with_mutex(state_s) { st => st.io_error }
+        if worker_errno == 0 && final_io != 0 { worker_errno = final_io }
+        stop_errno = stop_dev_once(ctrl, dev_id)
+        let del_errno = finish_device(move ctrl, dev_id, move dev_s, move state_s, move threads)
+        release_channels(move req_ch, move rsp_sinks)
+        if worker_errno != 0 { return worker_errno }
+        if stop_errno != 0 { return stop_errno }
+        return del_errno
+    }
+    // `STOP_DEV` blocks until in-flight block I/O completes; keep serving requests while it
+    // runs on a helper thread, and let kernel abort CQEs drive clean worker shutdown.
+    let stop_thread = match spawn_stop_dev(move ctrl, dev_id) {
+        .Ok(t) => t,
+        .Err((ctrl_left, spawn_errno)) => {
+            let del_errno = finish_with_del(move ctrl_left, dev_id, move dev_s, move state_s, move threads, move req_ch, move rsp_sinks, dev_size_bytes, read_only, max_io_buf_bytes)
+            if worker_errno != 0 { return worker_errno }
+            if spawn_errno != 0 { return spawn_errno }
+            return del_errno
+        }
+    }
+    let stop_done = false
+    while !stop_done {
+        if std.sys.Thread.is_finished(stop_thread) {
+            stop_done = true
+        } else {
+            pump_work(req_ch, rsp_sinks, dev_size_bytes, read_only, max_io_buf_bytes)
+        }
+    }
+    let (ctrl_after_stop, code) = std.sys.Thread.join(move stop_thread)
+    stop_errno = code
+    if stop_errno != 0 {
+        // `STOP_DEV` failed: use `DEL_DEV` on a helper thread to abort the queues, keep
+        // answering I/O until workers exit, then close `Dev` so `DEL_DEV` can complete.
+        let final_io = Shared.with_mutex(state_s) { st => st.io_error }
+        if worker_errno == 0 && final_io != 0 { worker_errno = final_io }
+        let del_errno = finish_with_del(move ctrl_after_stop, dev_id, move dev_s, move state_s, move threads, move req_ch, move rsp_sinks, dev_size_bytes, read_only, max_io_buf_bytes)
+        if worker_errno != 0 { return worker_errno }
+        if stop_errno != 0 { return stop_errno }
+        return del_errno
+    }
+    let all_gone = false
+    while !all_gone {
+        let alive = Shared.with_mutex(state_s) { st => st.alive }
+        if alive == 0 {
+            all_gone = true
+        } else {
+            pump_work(req_ch, rsp_sinks, dev_size_bytes, read_only, max_io_buf_bytes)
+        }
+    }
+    let late_error = Shared.with_mutex(state_s) { st => st.io_error }
+    if worker_errno == 0 && late_error != 0 { worker_errno = late_error }
+    let del_errno = finish_device(move ctrl_after_stop, dev_id, move dev_s, move state_s, move threads)
+    release_channels(move req_ch, move rsp_sinks)
+    if worker_errno != 0 { return worker_errno }
+    if stop_errno != 0 { return stop_errno }
+    return del_errno
+}
+
+/// Calls `Ctrl.stop_dev` synchronously when every queue worker has already exited.
+priv fn stop_dev_once(ctrl: Ctrl, dev_id: i32) -> i32 needs { UblkSys } {
+    match try { Ctrl.stop_dev(ctrl, dev_id)? } {
+        .Ok(()) => 0,
+        .Err(UblkErr { errno }) => errno,
+    }
+}
