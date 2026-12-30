@@ -105,26 +105,31 @@ pub fn resolve_volume_capacity(cr: CapacityRange) -> Result<i64, CsiErr> {
     if required > 0 && limit > 0 && required > limit {
         return .Err(CsiErr { code: GRPC_INVALID_ARGUMENT, msg: "required_bytes exceeds limit_bytes" })
     }
-    let target: i64 = if required == 0 && limit > 0 && limit < DEFAULT_VOLUME_BYTES {
-        limit
+    if required > 0 {
+        if required > MAX_VOLUME_BYTES {
+            return .Err(CsiErr { code: GRPC_OUT_OF_RANGE, msg: "requested capacity exceeds maximum volume size" })
+        }
+        let base = std.num.max(required, MIN_VOLUME_BYTES)
+        let rem = base % CAPACITY_ALIGN_BYTES
+        let aligned = if rem == 0 { base } else { base + (CAPACITY_ALIGN_BYTES - rem) }
+        if aligned > MAX_VOLUME_BYTES {
+            return .Err(CsiErr { code: GRPC_OUT_OF_RANGE, msg: "aligned capacity exceeds maximum volume size" })
+        }
+        if limit > 0 && aligned > limit {
+            return .Err(CsiErr { code: GRPC_OUT_OF_RANGE, msg: "aligned capacity exceeds limit_bytes" })
+        }
+        .Ok(aligned)
     } else {
-        std.num.max(required, DEFAULT_VOLUME_BYTES)
+        if limit == 0 || limit >= DEFAULT_VOLUME_BYTES {
+            .Ok(DEFAULT_VOLUME_BYTES)
+        } else {
+            let floored = limit - (limit % CAPACITY_ALIGN_BYTES)
+            if floored < MIN_VOLUME_BYTES {
+                return .Err(CsiErr { code: GRPC_OUT_OF_RANGE, msg: "requested capacity is below minimum volume size" })
+            }
+            .Ok(floored)
+        }
     }
-    if target > MAX_VOLUME_BYTES {
-        return .Err(CsiErr { code: GRPC_OUT_OF_RANGE, msg: "requested capacity exceeds maximum volume size" })
-    }
-    let rem = target % CAPACITY_ALIGN_BYTES
-    let aligned = if rem == 0 { target } else { target + (CAPACITY_ALIGN_BYTES - rem) }
-    if aligned > MAX_VOLUME_BYTES {
-        return .Err(CsiErr { code: GRPC_OUT_OF_RANGE, msg: "aligned capacity exceeds maximum volume size" })
-    }
-    if limit > 0 && aligned > limit {
-        return .Err(CsiErr { code: GRPC_OUT_OF_RANGE, msg: "aligned capacity exceeds limit_bytes" })
-    }
-    if aligned < MIN_VOLUME_BYTES {
-        return .Err(CsiErr { code: GRPC_OUT_OF_RANGE, msg: "requested capacity is below minimum volume size" })
-    }
-    .Ok(aligned)
 }
 
 /// Resolves a ControllerExpandVolume `capacity_range` into a 4 KiB-aligned target.
