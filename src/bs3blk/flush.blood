@@ -56,10 +56,14 @@ priv struct fl_SliceCommit {
     compacted_root: Option<RootMap>
 }
 
-priv fn fl_snapshot_handoff(st: ChunkState) -> st_Slice needs { std.sys.Clock } {
+priv fn fl_snapshot_handoff(st: ChunkState, target_seq: u64) -> st_Slice needs { std.sys.Clock } fails { BlkErr } {
     st_rw_write_lock(st.mutate_rwlock)
     let locked = true
     defer if locked { st_rw_write_unlock(st.mutate_rwlock) }
+    let exceeds_dirty = std.sync.Shared.with_mutex(st.cap) { mut c => target_seq > c.dirty_seq }
+    if exceeds_dirty {
+        fail BlkErr { errno: EINVAL, msg: "flush target exceeds dirty_seq" }
+    }
     let items: Vec<st_SliceMeta> = []
     let cb = st.chunk_bytes.to_u64()
     let moved_entries: u64 = 0
@@ -670,7 +674,11 @@ priv fn fl_flush_to_locked(st: ChunkState, target_seq: u64) -> () needs { base.O
         st_lease_check(st)?
         let durable = st_cap_durable_seq(st)
         if durable >= target_seq { return }
-        let slice = fl_snapshot_handoff(st)
+        let dirty_seq_now = st_cap_dirty_seq(st)
+        if target_seq > dirty_seq_now {
+            fail BlkErr { errno: EINVAL, msg: "flush target exceeds dirty_seq" }
+        }
+        let slice = fl_snapshot_handoff(st, target_seq)?
         if slice.items.is_empty() {
             let (dirty_entries, dirty_seq, durable_now) = st_cap_view(st)
             if dirty_entries == 0 {
