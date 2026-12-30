@@ -185,7 +185,8 @@ priv fn write_traces(dir: str, traces: [(str, Vec<Op>)]) needs { std.sys.Fs, std
 
 pub fn read_trace(path: str) -> Vec<Op> needs { std.sys.Fs } fails { Prob } {
     let text = read_text_or(path, "")
-    if text.is_empty() && !file_exists(path) { fail Prob { why: "cannot read trace $path" } }
+    let exists = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+    if text.is_empty() && !exists { fail Prob { why: "cannot read trace $path" } }
     let ops: Vec<Op> = []
     for line in text.split("\n") {
         if line.is_empty() { continue }

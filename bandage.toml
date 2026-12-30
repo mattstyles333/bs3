@@ -4,9 +4,6 @@
 # upcoming `bs3 block` work; keep their public APIs even while closed-world.
 public_packages = ["bs3blk", "nbd", "ublk", "csi"]
 
-# The parallel `bench block` PR is rewriting `src/bench`; check it after it lands.
-ignore = ["src/bench/**"]
-
 # Package layers from the top down: each may use only the packages after it.
 # Computed from the workspace dependency graph (including test_deps).
 layers = [
@@ -14,6 +11,7 @@ layers = [
     "tools",
     "suite",
     "speed",
+    "bench",
     "nbd",
     "fuzz",
     "csi",
@@ -52,7 +50,6 @@ layers = [
     "proof",
     "fake",
     "place",
-    "bench",
     "auth",
     "coding",
     "base",

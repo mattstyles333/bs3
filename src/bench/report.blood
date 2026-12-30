@@ -22,10 +22,6 @@ priv fn jhas(c: std.json.Cursor, key: str) -> bool {
     got.is_some()
 }
 
-priv fn rec_put(mut r: Rec, key: str, v: f64) {
-    r.vals.insert(key.clone(), v)
-}
-
 priv fn median_of(mut v: Vec<f64>) -> f64 {
     if v.is_empty() { return 0.0 }
     v.sort()

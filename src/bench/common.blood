@@ -8,14 +8,6 @@ pub fn out(s: str) needs { std.sys.Stdio } {
     let _ = ok
 }
 
-/// Writes text to stdout without a newline.
-pub fn out_raw(s: str) needs { std.sys.Stdio } {
-    let ok = std.sys.Stdio.write_out_or_broken_pipe(std.bytes.of_str(s)) catch {
-        std.sys.IoError { .. } => false
-    }
-    let _ = ok
-}
-
 pub fn err_line(s: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(s) }
 
 pub fn f64_text(x: f64, decimals: u8) -> str {
@@ -74,8 +66,6 @@ pub fn grouped_i64(v: i64) -> str {
     }
     out
 }
-
-pub fn grouped_u64(v: u64) -> str { grouped_i64(v.to_i64()) }
 
 pub fn md5_hex(data: [u8]) -> str {
     let h = coding.Md5.new()
@@ -293,11 +283,6 @@ pub fn Json.f64(mut j: Json, k: str, v: f64, decimals: u8) {
     j.b.push_str(f64_text(v, decimals))
 }
 
-pub fn Json.raw(mut j: Json, k: str, raw: str) {
-    j.key(k)
-    j.b.push_str(raw)
-}
-
 pub fn Json.take(move j: Json) -> str { j.b.to_str() ?? "" }
 
 pub fn append_line(path: str, line: str) needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -312,10 +297,6 @@ pub fn read_text_or(path: str, fallback: str) -> str needs { std.sys.Fs } {
         std.Malformed { .. } => fallback.clone(),
     }
     t
-}
-
-pub fn file_exists(path: str) -> bool needs { std.sys.Fs } {
-    std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
 }
 
 pub fn join_path(a: str, b: str) -> str { std.path.join(a, b) }
@@ -334,41 +315,12 @@ pub fn proc_cpu_seconds(pid: str) -> f64 needs { std.sys.Fs } {
     (u + s) / 100.0
 }
 
-pub fn proc_mem_kb(pid: str, field_name: str) -> f64 needs { std.sys.Fs } {
-    if pid.is_empty() || pid == "0" { return 0.0 }
-    let path = "/proc/${pid}/status"
-    let text = read_text_or(path, "")
-    if text.is_empty() { return 0.0 }
-    for line in text.split("\n") {
-        if line.starts_with(field_name) {
-            let rest = line[field_name.len()..].trim()
-            let kb = parse_f64_or(rest.split("\t")[0].trim(), 0.0)
-            return kb
-        }
-    }
-    0.0
-}
-
 pub fn proc_rss_mb(pid: str) -> f64 needs { std.sys.Fs } {
     if pid.is_empty() || pid == "0" { return 0.0 }
     let path = "/proc/${pid}/status"
     let text = read_text_or(path, "")
     for line in text.split("\n") {
         if line.starts_with("VmRSS:") {
-            let rest = line[6..].trim()
-            let kb = parse_f64_or(rest.split(" ")[0], 0.0)
-            return kb / 1024.0
-        }
-    }
-    0.0
-}
-
-pub fn proc_peak_rss_mb(pid: str) -> f64 needs { std.sys.Fs } {
-    if pid.is_empty() || pid == "0" { return 0.0 }
-    let path = "/proc/${pid}/status"
-    let text = read_text_or(path, "")
-    for line in text.split("\n") {
-        if line.starts_with("VmHWM:") {
             let rest = line[6..].trim()
             let kb = parse_f64_or(rest.split(" ")[0], 0.0)
             return kb / 1024.0
@@ -478,18 +430,11 @@ pub fn Flags.i64(f: Flags, name: str, fallback: i64) -> i64 {
     if v is .Some(x) { parse_i64_or(x, fallback) } else { fallback }
 }
 
-pub fn Flags.f64(f: Flags, name: str, fallback: f64) -> f64 {
-    let v = f.values.lookup_str(name)
-    if v is .Some(x) { parse_f64_or(x, fallback) } else { fallback }
-}
-
 pub fn Flags.bool(f: Flags, name: str, fallback: bool) -> bool {
     let .Some(v) = f.values.lookup_str(name) else { return fallback }
     let l = std.text.ascii_lower_str(v)
     if l == "" || l == "1" || l == "true" || l == "t" || l == "yes" { true } else { false }
 }
-
-pub fn Flags.has(f: Flags, name: str) -> bool { f.values.contains_str(name) }
 
 pub fn flag_in(list: [str], name: str) -> bool {
     for x in list {
@@ -524,15 +469,6 @@ pub fn drop_caches() -> f64 needs { std.sys.Fs, std.sys.Clock } {
     let _ = ok
     std.sys.Fs.close_quiet(move fd)
     (std.sys.Clock.now() - t0).to_f64() / 1e9
-}
-
-/// Sorted quantile of microsecond latencies, Go `q(p)` in ms over the same index rule.
-pub fn quantile_ms(mut v: Vec<u64>, p: f64) -> f64 {
-    if v.is_empty() { return 0.0 }
-    v.sort()
-    let idx = (p * v.len().to_f64()).to_u64()
-    let at = if idx >= v.len() { v.len() - 1 } else { idx }
-    v[at].to_f64() / 1000.0
 }
 
 pub fn quantile_ms_sorted(v: [u64], p: f64) -> f64 {
