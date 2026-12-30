@@ -621,9 +621,26 @@ priv fn queue_worker(move arg: QueueArg) needs { UblkSys, std.sys.Clock } {
                     running = false
                 }
             }
+        } else if inflight >= queue_depth.to_u64() {
+            // Every kernel tag is in flight, so no new request CQE can arrive until a reply
+            // commits and recycles a tag: block directly on a backend reply with no polling.
+            let rsp: WorkRsp = match try rsp_ch.recv() {
+                .Ok(r) => r,
+                .Err(_) => {
+                    fatal = EIO
+                    running = false
+                    break
+                }
+            }
+            if inflight > 0 { inflight -= 1 }
+            let f = finish_reply(q, move rsp, mut scratch)
+            if f != 0 {
+                fatal = f
+                running = false
+            }
         } else {
-            // Backend requests are in flight: wake immediately on a reply, otherwise
-            // re-poll kernel CQEs at short intervals to keep the pipeline full.
+            // Some tags are still free: wake immediately on a reply, otherwise re-poll kernel
+            // CQEs at short intervals to keep the pipeline full.
             let waited = rsp_ch.recv_timeout(50_000)
             if waited is .Err(.Timeout) {
             } else if waited is .Err(.Closed) {
@@ -943,11 +960,31 @@ priv fn discard_work(move work: WorkReq) {
 
 /// One parallel `BlockBackend` worker: pulls `WorkReq`s until every queue thread drops its
 /// request sink (closing the channel), then exits cleanly.
-priv fn backend_worker(req_ch: std.sync.Channel<WorkReq>) needs { BlockBackend } {
-    loop {
+priv fn backend_worker(req_ch: std.sync.Channel<WorkReq>) needs { BlockBackend, std.sys.Clock } {
+    // Normal fast path: block for work until `recv` fails (channel closed, or the calling task's
+    // scope was cancelled — which happens even while the queue threads still hold `req_ch` open).
+    let blocking = true
+    while blocking {
         match try std.sync.Channel.recv(req_ch) {
             .Ok(work) => serve_work(move work),
-            .Err(_) => break,
+            .Err(_) => blocking = false,
+        }
+    }
+    // An enclosing `std.tasks` scope cancellation makes `recv` fail `ChannelClosed` while
+    // `req_ch` stays open and OS-thread queue workers keep sending. Never exit on that: serve
+    // every queued request with cancellation-immune `try_recv` until all producers close and
+    // drain the channel, otherwise teardown wedges in `STOP_DEV`/`DEL_DEV` and `rsp_ch.recv`.
+    loop {
+        match std.sync.Channel.try_recv(req_ch) {
+            .Ok(work) => serve_work(move work),
+            .Err(.Closed) => break,
+            .Err(.Empty) => {
+                if std.sync.Channel.is_closed(req_ch) {
+                    // Close raced our empty probe; re-probe for `.Closed` (or a last item).
+                    continue
+                }
+                std.sys.Clock.sleep(std.time.millis(1))
+            }
         }
     }
 }
@@ -1028,6 +1065,9 @@ pub fn attach_and_run(cfg: DriverConfig, stop: Shared<Atomic<bool>>) -> i32 need
         alive: actual_queues.to_u64(),
     })
     let req_ch = std.sync.Channel.unbounded<WorkReq>()
+    // Hold a controller-side sink across the spawn loop and until teardown completes so
+    // `req_ch` cannot close prematurely if one queue thread exits before its siblings spawn.
+    let controller_req_sink = req_ch.sink()
     let threads: Vec<std.sys.Thread<()>> = Vec.new_linear<std.sys.Thread<()>>()
     let spawn_failed = false
     for q_id in 0..actual_queues {
@@ -1067,6 +1107,9 @@ pub fn attach_and_run(cfg: DriverConfig, stop: Shared<Atomic<bool>>) -> i32 need
             }
         }
         outcome = drive_attached(move ctrl, dev_id, stop, move dev_s, move state_s, move threads, spawn_failed, actual_queues)
+        // All queue threads have exited and released their sinks: release ours to close `req_ch`
+        // so the backend workers drain any leftovers and exit, then join them.
+        std.sync.Sink.release(move controller_req_sink)
         std.tasks.Task.join_ok(move backend_task)
         std.sync.Channel.close_drain(move req_ch) { move work => discard_work(move work) }
     }
@@ -1074,6 +1117,12 @@ pub fn attach_and_run(cfg: DriverConfig, stop: Shared<Atomic<bool>>) -> i32 need
         .Ok(id) => id,
         .Err(e) => fail e,
     }
+}
+
+/// Whether the controller should begin teardown: either the caller set `stop` or an enclosing
+/// `std.tasks` scope was cancelled.
+priv fn teardown_requested(stop: Shared<Atomic<bool>>) -> bool {
+    Shared.with(stop) { s => s.load(.Acquire) } || std.tasks.scope_cancelled()
 }
 
 /// Drives a spawned device from startup barrier through `START_DEV` and `STOP_DEV` to full
@@ -1126,13 +1175,13 @@ priv fn drive_attached(
             opened_all = true
             break
         }
-        if (Shared.with(stop) { s => s.load(.Acquire) }) {
+        if teardown_requested(stop) {
             early_stop = true
         }
         std.sys.Clock.sleep(std.time.millis(1))
     }
     let open_failed = open_errno != 0
-    if !open_failed && (Shared.with(stop) { s => s.load(.Acquire) }) {
+    if !open_failed && teardown_requested(stop) {
         early_stop = true
     }
     if open_failed || early_stop {
@@ -1206,7 +1255,7 @@ priv fn run_and_finish(
         if alive == 0 {
             workers_gone = true
         } else {
-            let ext_stop = Shared.with(stop) { s => s.load(.Acquire) }
+            let ext_stop = teardown_requested(stop)
             if abort || io_error != 0 || ext_stop {
                 stop_started = true
             } else {
