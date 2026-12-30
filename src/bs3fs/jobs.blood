@@ -240,10 +240,8 @@ fn Vfs.finish_deleted_batch(v: Vfs, keys: Vec<str>, dirs: Map<str, bool>) needs 
     for d in dirs.keys_view() {
         let has_live = v.meta.with { mut m =>
             let live = false
-            if m.children.get_view(d) is .Some(kids) {
-                for name in kids.keys_view() {
-                    if kids.lookup_str(name) is .Some(id) && m.nodes.get_view(id) is .Some(c) && !c.prefetched { live = true }
-                }
+            for id in m.below_nodes(d) {
+                if m.nodes.get_view(id) is .Some(c) && !c.prefetched { live = true }
             }
             live
         }

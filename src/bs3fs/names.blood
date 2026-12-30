@@ -129,10 +129,8 @@ fn Vfs.delete_held(v: Vfs, parent: u64, ino: u64, n: Node) -> bool needs { base.
 fn Meta.sibling(m: Meta, key: str, now: u64, ttl: u64) -> bool {
     let dir = parent_of(key)
     if dir.is_empty() { return false }
-    if m.children.get_view(dir) is .Some(kids) {
-        for name in kids.keys_view() {
-            if kids.lookup_str(name) is .Some(id) && m.nodes.get_view(id) is .Some(c) && !c.local && !c.dir && !c.prefetched && !c.etag.is_empty() && c.at_epoch == m.expire_epoch && now < c.at_ms + ttl { return true }
-        }
+    for id in m.below_nodes(dir) {
+        if m.nodes.get_view(id) is .Some(c) && !c.local && !c.dir && !c.prefetched && !c.etag.is_empty() && c.at_ms > 0 && c.at_epoch == m.expire_epoch && now < c.at_ms + ttl { return true }
     }
     false
 }
@@ -178,12 +176,8 @@ pub fn Vfs.mkdir(v: Vfs, parent: u64, name: str, mode: u32) -> FsEntry needs { b
 
 /// Whether any named inode below `dir` has content that lives only here (not yet on the server).
 fn Meta.has_local_below(m: Meta, dir: str) -> bool {
-    if m.children.get_view(dir) is .Some(kids) {
-        for name in kids.keys_view() {
-            if kids.lookup_str(name) is .Some(id) && m.nodes.get_view(id) is .Some(c) {
-                if c.local || m.has_local_below(c.key) { return true }
-            }
-        }
+    for id in m.below_nodes(dir) {
+        if m.nodes.get_view(id) is .Some(c) && c.local { return true }
     }
     false
 }
