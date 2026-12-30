@@ -1,7 +1,8 @@
 /* Raw Linux io_uring + ublk UAPI shim for BS3 Block.
  * Zero external C library dependencies (no liburing); talks directly to
  * syscall(__NR_io_uring_setup/enter/register) and <linux/ublk_cmd.h>.
- * Compatible with Linux >= 6.0 (audited against Linux 6.8 UAPI) and glibc/busybox.
+ * Compatible with Linux 6.8+ (requires UBLK_F_CMD_IOCTL_ENCODE and 112-byte
+ * struct ublk_params) and glibc/busybox.
  */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -44,11 +45,11 @@ _Static_assert(sizeof(struct ublk_params) == 112, "ublk_params must be 112 bytes
 #endif
 
 /* Wire size for serialized io_desc returned by bs3_ublk_queue_wait:
- *   0..1:  tag (u16 LE)
- *   2:     op (u8)
- *   3:     pad (u8 = 0)
- *   4..7:  flags (u32 LE)
- *   8..15: start_sector (u64 LE)
+ *   0..1:   tag (u16 LE)
+ *   2:      op (u8)
+ *   3:      pad (u8 = 0)
+ *   4..7:   flags (u32 LE)
+ *   8..15:  start_sector (u64 LE)
  *   16..19: nr_sectors (u32 LE)
  *   20..23: cqe_res (i32 LE)
  */
@@ -56,10 +57,30 @@ _Static_assert(sizeof(struct ublk_params) == 112, "ublk_params must be 112 bytes
 
 #define BS3_UBLK_CTRL_RING_ENTRIES 4U
 #define BS3_UBLK_CTRL_DEV_PATH "/dev/ublk-control"
-#define BS3_UBLK_MAX_IO_BUF_BYTES (32U * 1024U * 1024U)
+
+#define BS3_UBLK_MAX_NR_QUEUES 128U
+#define BS3_UBLK_MAX_QUEUE_DEPTH 4096U
+#define BS3_UBLK_MIN_IO_BUF_BYTES 4096U
+#define BS3_UBLK_MAX_IO_BUF_BYTES (16U * 1024U * 1024U)
+
+/* Only ioctl-encoded commands over mmap cmd_buf + page-aligned tag buffers are implemented. */
+#define BS3_UBLK_ALLOWED_FLAGS ((uint64_t)UBLK_F_CMD_IOCTL_ENCODE)
+#define BS3_UBLK_UNSUPPORTED_KERNEL_FLAGS \
+    ((uint64_t)UBLK_F_USER_COPY | (uint64_t)UBLK_F_NEED_GET_DATA | (uint64_t)UBLK_F_SUPPORT_ZERO_COPY)
+
+/* Sentinel user_data for IORING_OP_ASYNC_CANCEL CQEs during queue teardown. */
+#define BS3_UBLK_CANCEL_USER_DATA UINT64_MAX
+
+/* Per-thread saved errno for pointer-returning open/add functions. */
+static _Thread_local int g_bs3_ublk_saved_errno = 0;
+
+int bs3_ublk_last_errno(void) {
+    return g_bs3_ublk_saved_errno;
+}
 
 struct bs3_uring {
     int ring_fd;
+    int poisoned;
     void *sq_ring;
     size_t sq_ring_sz;
     void *cq_ring;
@@ -84,14 +105,34 @@ struct bs3_uring {
 struct bs3_ublk_ctrl {
     int dev_fd;
     struct bs3_uring ring;
+    /* Heap-owned scratch buffers live as long as ctrl so an abandoned/poisoned
+     * SQE can never point into reclaimed stack memory. */
+    struct ublksrv_ctrl_dev_info scratch_info;
+    struct ublk_params scratch_params;
+};
+
+struct bs3_ublk_dev {
+    int ch_fd;
+    int32_t dev_id;
+    uint16_t nr_hw_queues;
+    uint16_t queue_depth;
+    uint32_t max_io_buf_bytes;
+    uint64_t flags;
+    size_t page_sz;
+    size_t tag_stride;
+    uint32_t active_queues;
+    uint64_t opened_mask[2]; /* Covers q_id 0..127 (BS3_UBLK_MAX_NR_QUEUES). */
 };
 
 struct bs3_ublk_queue {
-    int dev_fd;
+    struct bs3_ublk_dev *dev;
     int32_t dev_id;
     uint16_t q_id;
     uint16_t queue_depth;
     uint32_t max_io_buf_bytes;
+    size_t tag_stride;
+    pid_t owner_tid;
+    uint32_t in_flight_fetches;
     struct bs3_uring ring;
     struct ublksrv_io_desc *cmd_buf;
     size_t cmd_buf_sz;
@@ -112,6 +153,10 @@ static int sys_io_uring_register(int fd, unsigned opcode, const void *arg, unsig
     return (int)syscall(__NR_io_uring_register, fd, opcode, arg, nr_args);
 }
 
+static pid_t current_tid(void) {
+    return (pid_t)syscall(__NR_gettid);
+}
+
 static uint32_t next_pow2_u32(uint32_t n) {
     if (n <= 1U) {
         return 1U;
@@ -127,6 +172,11 @@ static uint32_t next_pow2_u32(uint32_t n) {
 
 static size_t align_up(size_t n, size_t align) {
     return (n + align - 1U) & ~(align - 1U);
+}
+
+static size_t system_page_size(void) {
+    long raw = sysconf(_SC_PAGESIZE);
+    return (raw > 0) ? (size_t)raw : 4096U;
 }
 
 static void put_u16_le(uint8_t *dst, uint16_t v) {
@@ -164,6 +214,7 @@ static void uring_destroy(struct bs3_uring *r) {
         close(r->ring_fd);
         r->ring_fd = -1;
     }
+    r->poisoned = 1;
 }
 
 static int uring_init(struct bs3_uring *r, uint32_t entries, uint32_t setup_flags, int fixed_fd) {
@@ -256,6 +307,10 @@ static int uring_init(struct bs3_uring *r, uint32_t entries, uint32_t setup_flag
 }
 
 static struct io_uring_sqe *uring_get_sqe(struct bs3_uring *r) {
+    if (r->poisoned || r->ring_fd < 0) {
+        errno = EIO;
+        return NULL;
+    }
     uint32_t head = __atomic_load_n(r->sq_head, __ATOMIC_ACQUIRE);
     uint32_t tail = *r->sq_tail;
     uint32_t mask = *r->sq_mask;
@@ -278,19 +333,62 @@ static void uring_push_sqe(struct bs3_uring *r, struct io_uring_sqe *sqe) {
     __atomic_store_n(r->sq_tail, tail + 1U, __ATOMIC_RELEASE);
 }
 
-static int uring_enter_retry(int ring_fd, unsigned to_submit, unsigned min_complete, unsigned flags) {
-    int ret;
-    do {
-        ret = sys_io_uring_enter(ring_fd, to_submit, min_complete, flags, NULL, 0);
-        if (ret >= 0) {
-            return ret;
+/* Submits all pending SQEs (tracked via sq_head vs sq_tail) and optionally waits
+ * for min_complete CQEs. Retries on EINTR without double-submitting consumed SQEs.
+ * Poisons the ring if unconsumed SQEs cannot be flushed on fatal error/EAGAIN. */
+static int ring_submit_all(struct bs3_uring *r, uint32_t to_submit, uint32_t min_complete, uint32_t flags) {
+    if (r->poisoned || r->ring_fd < 0) {
+        errno = EIO;
+        return -1;
+    }
+
+    uint32_t sq_tail_target = *r->sq_tail;
+    uint32_t remaining = to_submit;
+
+    for (;;) {
+        uint32_t enter_flags = flags;
+        if (min_complete > 0U) {
+            enter_flags |= IORING_ENTER_GETEVENTS;
         }
-        /* Once submitted, do not re-submit on EINTR; only wait for completions. */
-        if (to_submit > 0U && min_complete > 0U) {
-            to_submit = 0U;
+        int ret = sys_io_uring_enter(r->ring_fd, remaining, min_complete, enter_flags, NULL, 0);
+        uint32_t now_head = __atomic_load_n(r->sq_head, __ATOMIC_ACQUIRE);
+        uint32_t unconsumed = sq_tail_target - now_head;
+
+        if (ret < 0) {
+            int e = errno;
+            if (e == EINTR) {
+                remaining = unconsumed;
+                if (remaining == 0U && min_complete > 0U &&
+                    __atomic_load_n(r->cq_tail, __ATOMIC_ACQUIRE) != *r->cq_head) {
+                    return 0;
+                }
+                continue;
+            }
+            if (unconsumed > 0U) {
+                r->poisoned = 1;
+            }
+            errno = e;
+            return -1;
         }
-    } while (errno == EINTR && min_complete > 0U);
-    return -1;
+
+        if (unconsumed == 0U) {
+            if (min_complete == 0U ||
+                __atomic_load_n(r->cq_tail, __ATOMIC_ACQUIRE) != *r->cq_head) {
+                return 0;
+            }
+            remaining = 0U;
+            continue;
+        }
+
+        if (ret == 0) {
+            /* Kernel made no progress consuming SQEs; poison to avoid stale ring reuse. */
+            r->poisoned = 1;
+            errno = EIO;
+            return -1;
+        }
+
+        remaining = unconsumed;
+    }
 }
 
 static int uring_wait_cqe(struct bs3_uring *r, struct io_uring_cqe *out) {
@@ -304,7 +402,7 @@ static int uring_wait_cqe(struct bs3_uring *r, struct io_uring_cqe *out) {
             __atomic_store_n(r->cq_head, head + 1U, __ATOMIC_RELEASE);
             return 0;
         }
-        if (uring_enter_retry(r->ring_fd, 0U, 1U, IORING_ENTER_GETEVENTS) < 0) {
+        if (ring_submit_all(r, 0U, 1U, IORING_ENTER_GETEVENTS) < 0) {
             return -1;
         }
     }
@@ -324,11 +422,13 @@ static int ctrl_issue_cmd(struct bs3_ublk_ctrl *ctrl, uint32_t cmd_op,
     memcpy(sqe->cmd, cmd, sizeof(*cmd));
     uring_push_sqe(&ctrl->ring, sqe);
 
-    if (uring_enter_retry(ctrl->ring.ring_fd, 1U, 1U, IORING_ENTER_GETEVENTS) < 0) {
+    if (ring_submit_all(&ctrl->ring, 1U, 1U, IORING_ENTER_GETEVENTS) < 0) {
+        ctrl->ring.poisoned = 1;
         return -1;
     }
     struct io_uring_cqe cqe;
     if (uring_wait_cqe(&ctrl->ring, &cqe) < 0) {
+        ctrl->ring.poisoned = 1;
         return -1;
     }
     if (cqe.res < 0) {
@@ -336,6 +436,32 @@ static int ctrl_issue_cmd(struct bs3_ublk_ctrl *ctrl, uint32_t cmd_op,
         return -1;
     }
     return cqe.res;
+}
+
+/* Validates device geometry and feature flags before issuing UBLK_U_CMD_ADD_DEV.
+ * Returns 0 if valid, -1 with errno=EINVAL otherwise. */
+int bs3_ublk_validate_dev_args(uint16_t nr_hw_queues, uint16_t queue_depth,
+                               uint32_t max_io_buf_bytes, uint64_t flags) {
+    if (nr_hw_queues == 0U || nr_hw_queues > BS3_UBLK_MAX_NR_QUEUES) {
+        errno = EINVAL;
+        return -1;
+    }
+    if (queue_depth == 0U || queue_depth > BS3_UBLK_MAX_QUEUE_DEPTH) {
+        errno = EINVAL;
+        return -1;
+    }
+    size_t page_sz = system_page_size();
+    if (max_io_buf_bytes < BS3_UBLK_MIN_IO_BUF_BYTES ||
+        max_io_buf_bytes > BS3_UBLK_MAX_IO_BUF_BYTES ||
+        ((size_t)max_io_buf_bytes % page_sz) != 0U) {
+        errno = EINVAL;
+        return -1;
+    }
+    if ((flags & ~BS3_UBLK_ALLOWED_FLAGS) != 0ULL) {
+        errno = EINVAL;
+        return -1;
+    }
+    return 0;
 }
 
 /* Pure C ABI self-check callable without root or /dev/ublk-control. Returns 0 on match. */
@@ -387,13 +513,6 @@ int bs3_ublk_abi_check(void) {
     return 0;
 }
 
-/* Per-thread saved errno for pointer-returning open functions (ctrl_open / queue_open). */
-static _Thread_local int g_bs3_ublk_saved_errno = 0;
-
-int bs3_ublk_last_errno(void) {
-    return g_bs3_ublk_saved_errno;
-}
-
 void *bs3_ublk_ctrl_open(void) {
     int fd = open(BS3_UBLK_CTRL_DEV_PATH, O_RDWR | O_CLOEXEC);
     if (fd < 0) {
@@ -436,36 +555,148 @@ void bs3_ublk_ctrl_close(void *ctrl_ptr) {
     free(ctrl);
 }
 
-int bs3_ublk_add_dev(void *ctrl_ptr, int32_t dev_id, uint16_t nr_hw_queues, uint16_t queue_depth,
-                     uint32_t max_io_buf_bytes, uint64_t flags, int32_t *out_dev_id) {
+static void ctrl_best_effort_del(struct bs3_ublk_ctrl *ctrl, int32_t dev_id) {
+    if (ctrl->ring.poisoned || dev_id < 0) {
+        return;
+    }
+    struct ublksrv_ctrl_cmd cmd;
+    memset(&cmd, 0, sizeof(cmd));
+    cmd.dev_id = (uint32_t)dev_id;
+    cmd.queue_id = (uint16_t)-1;
+    (void)ctrl_issue_cmd(ctrl, UBLK_U_CMD_DEL_DEV, &cmd);
+}
+
+/* Creates a ublk device, validates kernel-negotiated geometry and flags, and opens
+ * the shared /dev/ublkc<dev_id> descriptor once inside the returned bs3_ublk_dev. */
+void *bs3_ublk_add_dev(void *ctrl_ptr, int32_t dev_id, uint16_t nr_hw_queues, uint16_t queue_depth,
+                       uint32_t max_io_buf_bytes, uint64_t flags) {
     struct bs3_ublk_ctrl *ctrl = (struct bs3_ublk_ctrl *)ctrl_ptr;
-    if (ctrl == NULL || out_dev_id == NULL || nr_hw_queues == 0U || nr_hw_queues > UBLK_MAX_NR_QUEUES ||
-        queue_depth == 0U || queue_depth > UBLK_MAX_QUEUE_DEPTH ||
-        max_io_buf_bytes == 0U || max_io_buf_bytes > BS3_UBLK_MAX_IO_BUF_BYTES) {
+    if (ctrl == NULL) {
+        g_bs3_ublk_saved_errno = EINVAL;
         errno = EINVAL;
-        return -1;
+        return NULL;
+    }
+    if (bs3_ublk_validate_dev_args(nr_hw_queues, queue_depth, max_io_buf_bytes, flags) < 0) {
+        g_bs3_ublk_saved_errno = errno;
+        return NULL;
     }
 
-    struct ublksrv_ctrl_dev_info info;
-    memset(&info, 0, sizeof(info));
-    info.nr_hw_queues = nr_hw_queues;
-    info.queue_depth = queue_depth;
-    info.max_io_buf_bytes = max_io_buf_bytes;
-    info.dev_id = (uint32_t)dev_id;
-    info.ublksrv_pid = getpid();
-    info.flags = flags | UBLK_F_CMD_IOCTL_ENCODE;
+    struct ublksrv_ctrl_dev_info *info = &ctrl->scratch_info;
+    memset(info, 0, sizeof(*info));
+    info->nr_hw_queues = nr_hw_queues;
+    info->queue_depth = queue_depth;
+    info->max_io_buf_bytes = max_io_buf_bytes;
+    info->dev_id = (uint32_t)dev_id;
+    info->ublksrv_pid = getpid();
+    info->flags = flags | (uint64_t)UBLK_F_CMD_IOCTL_ENCODE;
 
     struct ublksrv_ctrl_cmd cmd;
     memset(&cmd, 0, sizeof(cmd));
     cmd.dev_id = (uint32_t)dev_id;
     cmd.queue_id = (uint16_t)-1;
-    cmd.len = (uint16_t)sizeof(info);
-    cmd.addr = (uint64_t)(uintptr_t)&info;
+    cmd.len = (uint16_t)sizeof(*info);
+    cmd.addr = (uint64_t)(uintptr_t)info;
 
     if (ctrl_issue_cmd(ctrl, UBLK_U_CMD_ADD_DEV, &cmd) < 0) {
+        g_bs3_ublk_saved_errno = errno;
+        return NULL;
+    }
+
+    int32_t neg_dev_id = (int32_t)info->dev_id;
+    if (neg_dev_id < 0 ||
+        (info->flags & BS3_UBLK_UNSUPPORTED_KERNEL_FLAGS) != 0ULL ||
+        info->nr_hw_queues == 0U || info->nr_hw_queues > BS3_UBLK_MAX_NR_QUEUES ||
+        info->queue_depth == 0U || info->queue_depth > BS3_UBLK_MAX_QUEUE_DEPTH ||
+        info->max_io_buf_bytes == 0U || info->max_io_buf_bytes > BS3_UBLK_MAX_IO_BUF_BYTES) {
+        ctrl_best_effort_del(ctrl, neg_dev_id);
+        g_bs3_ublk_saved_errno = EPROTO;
+        errno = EPROTO;
+        return NULL;
+    }
+
+    size_t page_sz = system_page_size();
+    size_t tag_stride = align_up((size_t)info->max_io_buf_bytes, page_sz);
+    if ((size_t)info->queue_depth > SIZE_MAX / tag_stride) {
+        ctrl_best_effort_del(ctrl, neg_dev_id);
+        g_bs3_ublk_saved_errno = ENOMEM;
+        errno = ENOMEM;
+        return NULL;
+    }
+
+    char path[64];
+    int plen = snprintf(path, sizeof(path), "/dev/ublkc%d", (int)neg_dev_id);
+    if (plen <= 0 || (size_t)plen >= sizeof(path)) {
+        ctrl_best_effort_del(ctrl, neg_dev_id);
+        g_bs3_ublk_saved_errno = EINVAL;
+        errno = EINVAL;
+        return NULL;
+    }
+
+    int ch_fd = open(path, O_RDWR | O_CLOEXEC);
+    if (ch_fd < 0) {
+        int e = errno;
+        ctrl_best_effort_del(ctrl, neg_dev_id);
+        g_bs3_ublk_saved_errno = e;
+        errno = e;
+        return NULL;
+    }
+
+    struct bs3_ublk_dev *dev = calloc(1, sizeof(*dev));
+    if (dev == NULL) {
+        int e = errno;
+        close(ch_fd);
+        ctrl_best_effort_del(ctrl, neg_dev_id);
+        g_bs3_ublk_saved_errno = e;
+        errno = e;
+        return NULL;
+    }
+    dev->ch_fd = ch_fd;
+    dev->dev_id = neg_dev_id;
+    dev->nr_hw_queues = info->nr_hw_queues;
+    dev->queue_depth = info->queue_depth;
+    dev->max_io_buf_bytes = info->max_io_buf_bytes;
+    dev->flags = info->flags;
+    dev->page_sz = page_sz;
+    dev->tag_stride = tag_stride;
+
+    g_bs3_ublk_saved_errno = 0;
+    return dev;
+}
+
+int32_t bs3_ublk_dev_id(const void *dev_ptr) {
+    const struct bs3_ublk_dev *dev = (const struct bs3_ublk_dev *)dev_ptr;
+    return dev ? dev->dev_id : -1;
+}
+
+uint16_t bs3_ublk_dev_nr_hw_queues(const void *dev_ptr) {
+    const struct bs3_ublk_dev *dev = (const struct bs3_ublk_dev *)dev_ptr;
+    return dev ? dev->nr_hw_queues : 0U;
+}
+
+uint16_t bs3_ublk_dev_queue_depth(const void *dev_ptr) {
+    const struct bs3_ublk_dev *dev = (const struct bs3_ublk_dev *)dev_ptr;
+    return dev ? dev->queue_depth : 0U;
+}
+
+uint32_t bs3_ublk_dev_max_io_buf_bytes(const void *dev_ptr) {
+    const struct bs3_ublk_dev *dev = (const struct bs3_ublk_dev *)dev_ptr;
+    return dev ? dev->max_io_buf_bytes : 0U;
+}
+
+int bs3_ublk_dev_close(void *dev_ptr) {
+    struct bs3_ublk_dev *dev = (struct bs3_ublk_dev *)dev_ptr;
+    if (dev == NULL) {
+        return 0;
+    }
+    if (__atomic_load_n(&dev->active_queues, __ATOMIC_ACQUIRE) != 0U) {
+        errno = EBUSY;
         return -1;
     }
-    *out_dev_id = (int32_t)info.dev_id;
+    if (dev->ch_fd >= 0) {
+        close(dev->ch_fd);
+        dev->ch_fd = -1;
+    }
+    free(dev);
     return 0;
 }
 
@@ -481,34 +712,34 @@ int bs3_ublk_set_params(void *ctrl_ptr, int32_t dev_id, uint64_t dev_sectors,
         return -1;
     }
 
-    struct ublk_params params;
-    memset(&params, 0, sizeof(params));
-    params.len = (uint32_t)sizeof(params);
-    params.types = UBLK_PARAM_TYPE_BASIC;
+    struct ublk_params *params = &ctrl->scratch_params;
+    memset(params, 0, sizeof(*params));
+    params->len = (uint32_t)sizeof(*params);
+    params->types = UBLK_PARAM_TYPE_BASIC;
 
-    params.basic.attrs = attrs;
-    params.basic.logical_bs_shift = (uint8_t)logical_bs_shift;
-    params.basic.physical_bs_shift = (uint8_t)physical_bs_shift;
-    params.basic.io_opt_shift = (uint8_t)io_opt_shift;
-    params.basic.io_min_shift = (uint8_t)logical_bs_shift;
-    params.basic.max_sectors = max_sectors;
-    params.basic.dev_sectors = dev_sectors;
+    params->basic.attrs = attrs;
+    params->basic.logical_bs_shift = (uint8_t)logical_bs_shift;
+    params->basic.physical_bs_shift = (uint8_t)physical_bs_shift;
+    params->basic.io_opt_shift = (uint8_t)io_opt_shift;
+    params->basic.io_min_shift = (uint8_t)logical_bs_shift;
+    params->basic.max_sectors = max_sectors;
+    params->basic.dev_sectors = dev_sectors;
 
     if (discard_granularity > 0U || max_discard_sectors > 0U || max_write_zeroes_sectors > 0U) {
-        params.types |= UBLK_PARAM_TYPE_DISCARD;
-        params.discard.discard_alignment = 0U;
-        params.discard.discard_granularity = discard_granularity;
-        params.discard.max_discard_sectors = max_discard_sectors;
-        params.discard.max_write_zeroes_sectors = max_write_zeroes_sectors;
-        params.discard.max_discard_segments = 1U;
+        params->types |= UBLK_PARAM_TYPE_DISCARD;
+        params->discard.discard_alignment = 0U;
+        params->discard.discard_granularity = discard_granularity;
+        params->discard.max_discard_sectors = max_discard_sectors;
+        params->discard.max_write_zeroes_sectors = max_write_zeroes_sectors;
+        params->discard.max_discard_segments = 1U;
     }
 
     struct ublksrv_ctrl_cmd cmd;
     memset(&cmd, 0, sizeof(cmd));
     cmd.dev_id = (uint32_t)dev_id;
     cmd.queue_id = (uint16_t)-1;
-    cmd.len = (uint16_t)sizeof(params);
-    cmd.addr = (uint64_t)(uintptr_t)&params;
+    cmd.len = (uint16_t)sizeof(*params);
+    cmd.addr = (uint64_t)(uintptr_t)params;
 
     return ctrl_issue_cmd(ctrl, UBLK_U_CMD_SET_PARAMS, &cmd) < 0 ? -1 : 0;
 }
@@ -563,7 +794,7 @@ int bs3_ublk_del_dev(void *ctrl_ptr, int32_t dev_id) {
 }
 
 static uint8_t *queue_tag_buf(const struct bs3_ublk_queue *q, uint16_t tag) {
-    return q->io_bufs + (size_t)tag * (size_t)q->max_io_buf_bytes;
+    return q->io_bufs + (size_t)tag * q->tag_stride;
 }
 
 static int queue_submit_io_cmd(struct bs3_ublk_queue *q, uint32_t cmd_op, uint16_t tag, int32_t result) {
@@ -588,11 +819,74 @@ static int queue_submit_io_cmd(struct bs3_ublk_queue *q, uint32_t cmd_op, uint16
     return 0;
 }
 
-void bs3_ublk_queue_close(void *q_ptr) {
+/* Attempts to cancel and drain all in-flight FETCH_REQ commands before freeing
+ * io_bufs / unmapping cmd_buf. Returns 0 when in_flight_fetches reaches 0, else -1. */
+static int queue_cancel_and_drain(struct bs3_ublk_queue *q) {
+    if (q->in_flight_fetches == 0U) {
+        return 0;
+    }
+    if (q->ring.poisoned || q->ring.ring_fd < 0) {
+        errno = EBUSY;
+        return -1;
+    }
+
+    struct io_uring_sqe *sqe = uring_get_sqe(&q->ring);
+    if (sqe == NULL) {
+        errno = EBUSY;
+        return -1;
+    }
+    sqe->opcode = IORING_OP_ASYNC_CANCEL;
+    sqe->cancel_flags = IORING_ASYNC_CANCEL_ALL | IORING_ASYNC_CANCEL_ANY;
+    sqe->user_data = BS3_UBLK_CANCEL_USER_DATA;
+    uring_push_sqe(&q->ring, sqe);
+
+    if (ring_submit_all(&q->ring, 1U, 0U, 0U) < 0) {
+        errno = EBUSY;
+        return -1;
+    }
+
+    int saw_cancel_cqe = 0;
+    while (q->in_flight_fetches > 0U || !saw_cancel_cqe) {
+        struct io_uring_cqe cqe;
+        if (uring_wait_cqe(&q->ring, &cqe) < 0) {
+            errno = EBUSY;
+            return -1;
+        }
+        if (cqe.user_data == BS3_UBLK_CANCEL_USER_DATA) {
+            saw_cancel_cqe = 1;
+            continue;
+        }
+        if (q->in_flight_fetches > 0U) {
+            q->in_flight_fetches--;
+        }
+    }
+    return 0;
+}
+
+static void dev_release_queue_slot(struct bs3_ublk_dev *dev, uint16_t q_id) {
+    uint64_t bit = 1ULL << (q_id % 64U);
+    __atomic_fetch_and(&dev->opened_mask[q_id / 64U], ~bit, __ATOMIC_RELEASE);
+    __atomic_fetch_sub(&dev->active_queues, 1U, __ATOMIC_RELEASE);
+}
+
+int bs3_ublk_queue_close(void *q_ptr) {
     struct bs3_ublk_queue *q = (struct bs3_ublk_queue *)q_ptr;
     if (q == NULL) {
-        return;
+        return 0;
     }
+    if (q->owner_tid != current_tid()) {
+        errno = EPERM;
+        return -1;
+    }
+
+    /* Fail-closed UAF guard: never free io_bufs / unmap cmd_buf while kernel
+     * FETCH_REQ commands may still reference them. */
+    if (queue_cancel_and_drain(q) < 0) {
+        uring_destroy(&q->ring);
+        errno = EBUSY;
+        return -1;
+    }
+
     if (q->cmd_buf != NULL && q->cmd_buf != MAP_FAILED) {
         munmap(q->cmd_buf, q->cmd_buf_sz);
         q->cmd_buf = NULL;
@@ -600,88 +894,79 @@ void bs3_ublk_queue_close(void *q_ptr) {
     free(q->io_bufs);
     q->io_bufs = NULL;
     uring_destroy(&q->ring);
-    if (q->dev_fd >= 0) {
-        close(q->dev_fd);
-        q->dev_fd = -1;
-    }
+    dev_release_queue_slot(q->dev, q->q_id);
     free(q);
+    return 0;
 }
 
-void *bs3_ublk_queue_open(int32_t dev_id, uint16_t q_id, uint16_t queue_depth, uint32_t max_io_buf_bytes) {
-    if (dev_id < 0 || q_id >= UBLK_MAX_NR_QUEUES || queue_depth == 0U ||
-        queue_depth > UBLK_MAX_QUEUE_DEPTH || max_io_buf_bytes == 0U ||
-        max_io_buf_bytes > BS3_UBLK_MAX_IO_BUF_BYTES) {
+void *bs3_ublk_queue_open(void *dev_ptr, uint16_t q_id) {
+    struct bs3_ublk_dev *dev = (struct bs3_ublk_dev *)dev_ptr;
+    if (dev == NULL || q_id >= dev->nr_hw_queues || dev->ch_fd < 0) {
         g_bs3_ublk_saved_errno = EINVAL;
         errno = EINVAL;
         return NULL;
     }
 
-    char path[64];
-    int plen = snprintf(path, sizeof(path), "/dev/ublkc%d", (int)dev_id);
-    if (plen <= 0 || (size_t)plen >= sizeof(path)) {
-        g_bs3_ublk_saved_errno = EINVAL;
-        errno = EINVAL;
+    uint64_t bit = 1ULL << (q_id % 64U);
+    uint64_t prev = __atomic_fetch_or(&dev->opened_mask[q_id / 64U], bit, __ATOMIC_ACQ_REL);
+    if ((prev & bit) != 0ULL) {
+        g_bs3_ublk_saved_errno = EBUSY;
+        errno = EBUSY;
         return NULL;
     }
-
-    int fd = open(path, O_RDWR | O_CLOEXEC);
-    if (fd < 0) {
-        g_bs3_ublk_saved_errno = errno;
-        return NULL;
-    }
+    __atomic_fetch_add(&dev->active_queues, 1U, __ATOMIC_ACQ_REL);
 
     struct bs3_ublk_queue *q = calloc(1, sizeof(*q));
     if (q == NULL) {
         int e = errno;
-        close(fd);
+        dev_release_queue_slot(dev, q_id);
         g_bs3_ublk_saved_errno = e;
         errno = e;
         return NULL;
     }
-    q->dev_fd = fd;
-    q->dev_id = dev_id;
+    q->dev = dev;
+    q->dev_id = dev->dev_id;
     q->q_id = q_id;
-    q->queue_depth = queue_depth;
-    q->max_io_buf_bytes = max_io_buf_bytes;
+    q->queue_depth = dev->queue_depth;
+    q->max_io_buf_bytes = dev->max_io_buf_bytes;
+    q->tag_stride = dev->tag_stride;
+    q->owner_tid = current_tid();
     q->ring.ring_fd = -1;
 
-    uint32_t ring_entries = next_pow2_u32((uint32_t)queue_depth);
-    if (uring_init(&q->ring, ring_entries, IORING_SETUP_COOP_TASKRUN, fd) < 0) {
+    uint32_t ring_entries = next_pow2_u32((uint32_t)q->queue_depth);
+    if (uring_init(&q->ring, ring_entries, IORING_SETUP_COOP_TASKRUN, dev->ch_fd) < 0) {
         int e = errno;
-        bs3_ublk_queue_close(q);
+        (void)bs3_ublk_queue_close(q);
         g_bs3_ublk_saved_errno = e;
         errno = e;
         return NULL;
     }
 
-    long page_sz_raw = sysconf(_SC_PAGESIZE);
-    size_t page_sz = (page_sz_raw > 0) ? (size_t)page_sz_raw : 4096U;
-    q->cmd_buf_sz = align_up((size_t)queue_depth * sizeof(struct ublksrv_io_desc), page_sz);
+    q->cmd_buf_sz = align_up((size_t)q->queue_depth * sizeof(struct ublksrv_io_desc), dev->page_sz);
     off_t cmd_off = (off_t)UBLKSRV_CMD_BUF_OFFSET +
                     (off_t)q_id * (off_t)(UBLK_MAX_QUEUE_DEPTH * sizeof(struct ublksrv_io_desc));
-    void *cmd_map = mmap(NULL, q->cmd_buf_sz, PROT_READ, MAP_SHARED | MAP_POPULATE, fd, cmd_off);
+    void *cmd_map = mmap(NULL, q->cmd_buf_sz, PROT_READ, MAP_SHARED | MAP_POPULATE, dev->ch_fd, cmd_off);
     if (cmd_map == MAP_FAILED) {
         int e = errno;
-        bs3_ublk_queue_close(q);
+        (void)bs3_ublk_queue_close(q);
         g_bs3_ublk_saved_errno = e;
         errno = e;
         return NULL;
     }
     q->cmd_buf = (struct ublksrv_io_desc *)cmd_map;
 
-    /* Check for overflow before allocating tag buffers. */
-    if ((size_t)queue_depth > SIZE_MAX / (size_t)max_io_buf_bytes) {
-        bs3_ublk_queue_close(q);
+    if ((size_t)q->queue_depth > SIZE_MAX / q->tag_stride) {
+        (void)bs3_ublk_queue_close(q);
         g_bs3_ublk_saved_errno = ENOMEM;
         errno = ENOMEM;
         return NULL;
     }
-    q->io_bufs_sz = (size_t)queue_depth * (size_t)max_io_buf_bytes;
+    q->io_bufs_sz = (size_t)q->queue_depth * q->tag_stride;
     void *bufs = NULL;
-    int aerr = posix_memalign(&bufs, page_sz, q->io_bufs_sz);
+    int aerr = posix_memalign(&bufs, dev->page_sz, q->io_bufs_sz);
     if (aerr != 0 || bufs == NULL) {
         int e = (aerr != 0) ? aerr : ENOMEM;
-        bs3_ublk_queue_close(q);
+        (void)bs3_ublk_queue_close(q);
         g_bs3_ublk_saved_errno = e;
         errno = e;
         return NULL;
@@ -689,18 +974,20 @@ void *bs3_ublk_queue_open(int32_t dev_id, uint16_t q_id, uint16_t queue_depth, u
     memset(bufs, 0, q->io_bufs_sz);
     q->io_bufs = (uint8_t *)bufs;
 
-    for (uint16_t tag = 0; tag < queue_depth; tag++) {
+    for (uint16_t tag = 0; tag < q->queue_depth; tag++) {
         if (queue_submit_io_cmd(q, UBLK_U_IO_FETCH_REQ, tag, 0) < 0) {
             int e = errno;
-            bs3_ublk_queue_close(q);
+            q->ring.poisoned = 1;
+            (void)bs3_ublk_queue_close(q);
             g_bs3_ublk_saved_errno = e;
             errno = e;
             return NULL;
         }
     }
-    if (uring_enter_retry(q->ring.ring_fd, (unsigned)queue_depth, 0U, 0U) < 0) {
+    q->in_flight_fetches = (uint32_t)q->queue_depth;
+    if (ring_submit_all(&q->ring, (uint32_t)q->queue_depth, 0U, 0U) < 0) {
         int e = errno;
-        bs3_ublk_queue_close(q);
+        (void)bs3_ublk_queue_close(q);
         g_bs3_ublk_saved_errno = e;
         errno = e;
         return NULL;
@@ -721,10 +1008,17 @@ int bs3_ublk_queue_wait(void *q_ptr, uint8_t *out_req, size_t out_len) {
         errno = EINVAL;
         return -1;
     }
+    if (q->owner_tid != current_tid()) {
+        errno = EPERM;
+        return -1;
+    }
 
     struct io_uring_cqe cqe;
     if (uring_wait_cqe(&q->ring, &cqe) < 0) {
         return -1;
+    }
+    if (q->in_flight_fetches > 0U) {
+        q->in_flight_fetches--;
     }
     if (cqe.res == UBLK_IO_RES_ABORT) {
         return 0;
@@ -762,6 +1056,10 @@ int bs3_ublk_queue_read_buf(void *q_ptr, uint16_t tag, uint8_t *dst, size_t len)
         errno = EINVAL;
         return -1;
     }
+    if (q->owner_tid != current_tid()) {
+        errno = EPERM;
+        return -1;
+    }
     if (len == 0U) {
         return 0;
     }
@@ -777,6 +1075,10 @@ int bs3_ublk_queue_write_buf(void *q_ptr, uint16_t tag, const uint8_t *src, size
     struct bs3_ublk_queue *q = (struct bs3_ublk_queue *)q_ptr;
     if (q == NULL || tag >= q->queue_depth || len > q->max_io_buf_bytes) {
         errno = EINVAL;
+        return -1;
+    }
+    if (q->owner_tid != current_tid()) {
+        errno = EPERM;
         return -1;
     }
     if (len == 0U) {
@@ -796,10 +1098,15 @@ int bs3_ublk_queue_commit(void *q_ptr, uint16_t tag, int32_t result) {
         errno = EINVAL;
         return -1;
     }
+    if (q->owner_tid != current_tid()) {
+        errno = EPERM;
+        return -1;
+    }
     if (queue_submit_io_cmd(q, UBLK_U_IO_COMMIT_AND_FETCH_REQ, tag, result) < 0) {
         return -1;
     }
-    if (uring_enter_retry(q->ring.ring_fd, 1U, 0U, 0U) < 0) {
+    q->in_flight_fetches++;
+    if (ring_submit_all(&q->ring, 1U, 0U, 0U) < 0) {
         return -1;
     }
     return 0;

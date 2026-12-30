@@ -19,7 +19,7 @@ pub const ATTR_FUA: u32 = 8
 /// Serialized wire length of `IoReq` written by `bs3_ublk_queue_wait`.
 pub const IO_REQ_WIRE_LEN: u64 = 24
 
-/// Linux errno returned by `Ctrl`/`Queue` operations.
+/// Linux errno returned by `Ctrl`/`Dev`/`Queue` operations.
 @derive(Copy, std.Show)
 pub struct UblkErr {
     pub errno: i32
@@ -54,29 +54,44 @@ pub struct IoReq {
 pub shareable extern service UblkSys {
     fn abi_check() -> i32 = "bs3_ublk_abi_check"
     fn last_errno() -> i32 = "bs3_ublk_last_errno"
+    fn validate_dev_args(nr_hw_queues: u16, queue_depth: u16, max_io_buf_bytes: u32, flags: u64) -> i32 fails { std.os.Errno } = "bs3_ublk_validate_dev_args"
     fn ctrl_open() -> u64 = "bs3_ublk_ctrl_open"
     fn ctrl_close(ctrl: u64) = "bs3_ublk_ctrl_close"
-    fn add_dev(ctrl: u64, dev_id: i32, nr_hw_queues: u16, queue_depth: u16, max_io_buf_bytes: u32, flags: u64, @ptr mut out_dev_id: [u8]) -> i32 fails { std.os.Errno } = "bs3_ublk_add_dev"
+    fn add_dev(ctrl: u64, dev_id: i32, nr_hw_queues: u16, queue_depth: u16, max_io_buf_bytes: u32, flags: u64) -> u64 = "bs3_ublk_add_dev"
+    fn dev_id(dev: u64) -> i32 = "bs3_ublk_dev_id"
+    fn dev_nr_hw_queues(dev: u64) -> u16 = "bs3_ublk_dev_nr_hw_queues"
+    fn dev_queue_depth(dev: u64) -> u16 = "bs3_ublk_dev_queue_depth"
+    fn dev_max_io_buf_bytes(dev: u64) -> u32 = "bs3_ublk_dev_max_io_buf_bytes"
+    fn dev_close(dev: u64) -> i32 fails { std.os.Errno } = "bs3_ublk_dev_close"
     fn set_params(ctrl: u64, dev_id: i32, dev_sectors: u64, logical_bs_shift: u32, physical_bs_shift: u32, io_opt_shift: u32, max_sectors: u32, attrs: u32, discard_granularity: u32, max_discard_sectors: u32, max_write_zeroes_sectors: u32) -> i32 fails { std.os.Errno } = "bs3_ublk_set_params"
     fn start_dev(ctrl: u64, dev_id: i32, daemon_pid: i32) -> i32 fails { std.os.Errno } = "bs3_ublk_start_dev"
     fn stop_dev(ctrl: u64, dev_id: i32) -> i32 fails { std.os.Errno } = "bs3_ublk_stop_dev"
     fn del_dev(ctrl: u64, dev_id: i32) -> i32 fails { std.os.Errno } = "bs3_ublk_del_dev"
-    fn queue_open(dev_id: i32, q_id: u16, queue_depth: u16, max_io_buf_bytes: u32) -> u64 = "bs3_ublk_queue_open"
+    fn queue_open(dev: u64, q_id: u16) -> u64 = "bs3_ublk_queue_open"
     fn queue_wait(q: u64, @ptr mut out_req: [u8], out_len: u64) -> i32 fails { std.os.Errno } = "bs3_ublk_queue_wait"
     fn queue_read_buf(q: u64, tag: u16, @ptr mut dst: [u8], len: u64) -> i32 fails { std.os.Errno } = "bs3_ublk_queue_read_buf"
     fn queue_write_buf(q: u64, tag: u16, @ptr src: [u8], len: u64) -> i32 fails { std.os.Errno } = "bs3_ublk_queue_write_buf"
     fn queue_commit(q: u64, tag: u16, result: i32) -> i32 fails { std.os.Errno } = "bs3_ublk_queue_commit"
-    fn queue_close(q: u64) = "bs3_ublk_queue_close"
+    fn queue_close(q: u64) -> i32 fails { std.os.Errno } = "bs3_ublk_queue_close"
 }
 
-/// Runs the pure-C ABI layout and constant check. Returns `0` when all Linux UAPI invariants hold.
+/// Runs the pure-C ABI layout and constant check. Returns `0` when all Linux 6.8+ UAPI invariants hold.
 pub fn abi_check() -> i32 needs { UblkSys } {
     UblkSys.abi_check()
 }
 
-/// Handle to `/dev/ublk-control` and its SQE128 `io_uring` control ring.
-pub struct Ctrl {
-    handle: u64
+/// Validates device geometry and feature flags before creating a ublk device.
+pub fn validate_dev_args(nr_hw_queues: u16, queue_depth: u16, max_io_buf_bytes: u32, flags: u64) needs { UblkSys } fails { UblkErr } {
+    let r = try UblkSys.validate_dev_args(nr_hw_queues, queue_depth, max_io_buf_bytes, flags)
+    match r {
+        .Ok(_) => {}
+        .Err(std.os.Errno { code }) => fail UblkErr { errno: code },
+    }
+}
+
+/// Opaque linear handle to `/dev/ublk-control` and its SQE128 `io_uring` control ring.
+pub linear struct Ctrl {
+    priv handle: u64
 }
 
 pub fn Ctrl.open() -> Ctrl needs { UblkSys } fails { UblkErr } {
@@ -88,14 +103,13 @@ pub fn Ctrl.open() -> Ctrl needs { UblkSys } fails { UblkErr } {
     Ctrl { handle: ptr }
 }
 
-pub fn Ctrl.add_dev(ctrl: Ctrl, dev_id: i32, nr_hw_queues: u16, queue_depth: u16, max_io_buf_bytes: u32, flags: u64) -> i32 needs { UblkSys } fails { UblkErr } {
-    let out = std.bytes.Bytes.zeroed(4)
-    let mut_out = out.slice_mut(0, 4)
-    let r = try UblkSys.add_dev(ctrl.handle, dev_id, nr_hw_queues, queue_depth, max_io_buf_bytes, flags, mut mut_out)
-    match r {
-        .Ok(_) => std.bytes.load_u32_le(out.view_of(), 0).to_i32(),
-        .Err(std.os.Errno { code }) => fail UblkErr { errno: code },
+pub fn Ctrl.add_dev(ctrl: Ctrl, dev_id: i32, nr_hw_queues: u16, queue_depth: u16, max_io_buf_bytes: u32, flags: u64) -> Dev needs { UblkSys } fails { UblkErr } {
+    let ptr = UblkSys.add_dev(ctrl.handle, dev_id, nr_hw_queues, queue_depth, max_io_buf_bytes, flags)
+    if ptr == 0 {
+        let code = UblkSys.last_errno()
+        fail UblkErr { errno: if code > 0 { code } else { 5 } }
     }
+    Dev { handle: ptr }
 }
 
 pub fn Ctrl.set_params(ctrl: Ctrl, dev_id: i32, p: UblkParams) needs { UblkSys } fails { UblkErr } {
@@ -143,18 +157,52 @@ pub fn Ctrl.del_dev(ctrl: Ctrl, dev_id: i32) needs { UblkSys } fails { UblkErr }
 }
 
 pub fn Ctrl.close(move ctrl: Ctrl) needs { UblkSys } {
-    if ctrl.handle != 0 {
-        UblkSys.ctrl_close(ctrl.handle)
+    let Ctrl { handle } = move ctrl
+    if handle != 0 {
+        UblkSys.ctrl_close(handle)
     }
 }
 
-/// Handle to one `/dev/ublkc<dev_id>` queue ring and its page-aligned tag buffers.
-pub struct Queue {
-    handle: u64
+/// Opaque linear handle owning the shared `/dev/ublkc<dev_id>` fd and negotiated geometry.
+pub linear struct Dev {
+    priv handle: u64
 }
 
-pub fn Queue.open(dev_id: i32, q_id: u16, queue_depth: u16, max_io_buf_bytes: u32) -> Queue needs { UblkSys } fails { UblkErr } {
-    let ptr = UblkSys.queue_open(dev_id, q_id, queue_depth, max_io_buf_bytes)
+pub fn Dev.id(dev: Dev) -> i32 needs { UblkSys } {
+    UblkSys.dev_id(dev.handle)
+}
+
+pub fn Dev.nr_hw_queues(dev: Dev) -> u16 needs { UblkSys } {
+    UblkSys.dev_nr_hw_queues(dev.handle)
+}
+
+pub fn Dev.queue_depth(dev: Dev) -> u16 needs { UblkSys } {
+    UblkSys.dev_queue_depth(dev.handle)
+}
+
+pub fn Dev.max_io_buf_bytes(dev: Dev) -> u32 needs { UblkSys } {
+    UblkSys.dev_max_io_buf_bytes(dev.handle)
+}
+
+/// Closes the shared `/dev/ublkc<dev_id>` descriptor. Fails with `EBUSY` if any queue is still open.
+pub fn Dev.close(move dev: Dev) needs { UblkSys } fails { UblkErr } {
+    let Dev { handle } = move dev
+    if handle != 0 {
+        let r = try UblkSys.dev_close(handle)
+        match r {
+            .Ok(_) => {}
+            .Err(std.os.Errno { code }) => fail UblkErr { errno: code },
+        }
+    }
+}
+
+/// Opaque linear handle to one queue ring bound to the OS thread that opened it.
+pub linear struct Queue {
+    priv handle: u64
+}
+
+pub fn Queue.open(dev: Dev, q_id: u16) -> Queue needs { UblkSys } fails { UblkErr } {
+    let ptr = UblkSys.queue_open(dev.handle, q_id)
     if ptr == 0 {
         let code = UblkSys.last_errno()
         fail UblkErr { errno: if code > 0 { code } else { 5 } }
@@ -212,8 +260,15 @@ pub fn Queue.commit(q: Queue, tag: u16, result: i32) needs { UblkSys } fails { U
     }
 }
 
-pub fn Queue.close(move q: Queue) needs { UblkSys } {
-    if q.handle != 0 {
-        UblkSys.queue_close(q.handle)
+/// Cancels/drains in-flight fetches and closes the queue. Fails with `EBUSY` if fetches cannot be drained
+/// (intentionally withholding `free(io_bufs)`/`munmap(cmd_buf)` to avoid kernel UAF).
+pub fn Queue.close(move q: Queue) needs { UblkSys } fails { UblkErr } {
+    let Queue { handle } = move q
+    if handle != 0 {
+        let r = try UblkSys.queue_close(handle)
+        match r {
+            .Ok(_) => {}
+            .Err(std.os.Errno { code }) => fail UblkErr { errno: code },
+        }
     }
 }
