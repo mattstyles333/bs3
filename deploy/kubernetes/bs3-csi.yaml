@@ -63,6 +63,10 @@ rules:
   - apiGroups: [""]
     resources: [nodes]
     verbs: [get, list, watch]
+  # csi-resizer
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [get, list, watch]
   - apiGroups: [""]
     resources: [events]
     verbs: [list, watch, create, update, patch]
@@ -145,6 +149,9 @@ spec:
       enableServiceLinks: false
       securityContext:
         runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
         seccompProfile: { type: RuntimeDefault }
       containers:
         - name: bs3-csi
@@ -172,11 +179,14 @@ spec:
             - name: BS3_REGION
               valueFrom: { secretKeyRef: { name: bs3-csi-config, key: BS3_REGION, optional: true } }
           securityContext:
-            runAsUser: 10001
-            runAsGroup: 10001
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
             capabilities: { drop: [ALL] }
+          livenessProbe:
+            httpGet: { path: /healthz, port: 9808 }
+            initialDelaySeconds: 10
+            timeoutSeconds: 3
+            periodSeconds: 10
           resources:
             requests: { cpu: 50m, memory: 64Mi }
             limits: { memory: 256Mi }
@@ -238,14 +248,9 @@ spec:
           image: registry.k8s.io/sig-storage/livenessprobe:v2.12.0
           args:
             - --csi-address=/csi/csi.sock
-            - --health-port=9808
+            - --http-endpoint=:9808
           ports:
             - { name: healthz, containerPort: 9808 }
-          livenessProbe:
-            httpGet: { path: /healthz, port: healthz }
-            initialDelaySeconds: 10
-            timeoutSeconds: 3
-            periodSeconds: 10
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
@@ -320,6 +325,11 @@ spec:
             privileged: true
             runAsUser: 0
             runAsGroup: 0
+          livenessProbe:
+            httpGet: { path: /healthz, port: 9808 }
+            initialDelaySeconds: 10
+            timeoutSeconds: 3
+            periodSeconds: 10
           resources:
             requests: { cpu: 100m, memory: 128Mi }
             limits: { memory: 1Gi }
@@ -352,14 +362,9 @@ spec:
           image: registry.k8s.io/sig-storage/livenessprobe:v2.12.0
           args:
             - --csi-address=/csi/csi.sock
-            - --health-port=9808
+            - --http-endpoint=:9808
           ports:
             - { name: healthz, containerPort: 9808 }
-          livenessProbe:
-            httpGet: { path: /healthz, port: healthz }
-            initialDelaySeconds: 10
-            timeoutSeconds: 3
-            periodSeconds: 10
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
@@ -411,7 +416,7 @@ reclaimPolicy: Delete
 volumeBindingMode: WaitForFirstConsumer
 parameters:
   chunkKb: "256"
-  fsType: "ext4"
+  csi.storage.k8s.io/fstype: "ext4"
 ---
 apiVersion: snapshot.storage.k8s.io/v1
 kind: VolumeSnapshotClass
