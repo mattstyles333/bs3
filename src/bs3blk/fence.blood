@@ -656,6 +656,32 @@ priv fn check_gc_gate_now(store: Store, gate: GcGate, deadline_ms: u64) needs { 
     check_gc_gate(rs.doc, gate)?
 }
 
+priv fn check_gc_gate_and_entry(
+    store: Store,
+    gate: GcGate,
+    entry: PendingOp,
+    deadline_ms: u64,
+) needs { base.Outbound, bs3blk.BootClock, std.sys.Clock } fails { BlkErr } {
+    let rs = match load_root_doc_until(store, deadline_ms)? {
+        .Some(rs) => rs,
+        .None => fail BlkErr { errno: EBUSY, msg: "root.json missing during GC gate and entry check" },
+    }
+    check_gc_gate(rs.doc, gate)?
+    let matches: u64 = 0
+    let exact = false
+    let i: u64 = 0
+    while i < rs.doc.pending_ops.len() {
+        if rs.doc.pending_ops[i].id == entry.id {
+            matches += 1
+            if pending_op_eq(rs.doc.pending_ops[i], entry) { exact = true }
+        }
+        i += 1
+    }
+    if matches != 1 || !exact {
+        fail BlkErr { errno: EBUSY, msg: "pending op is gone or changed during target write" }
+    }
+}
+
 priv fn fence_unregister_until(
     store: Store,
     expected_op: PendingOp,
@@ -987,7 +1013,7 @@ priv fn reconcile_if_none_match(
     let (parsed, kind) = resolve_pending_target(entry)?
     let abort_id = "abort:${entry.id}"
     let tombstone = encode_aborted_tombstone(kind, abort_id)?
-    check_gc_gate_now(store, gate, deadline_ms)?
+    check_gc_gate_and_entry(store, gate, entry, deadline_ms)?
     let rem = fence_remaining(deadline_ms)?
     let put = try { store.put_if_none_match(entry.target_key, tombstone, rem)? } catch {
         BlkErr { msg, .. } => fail BlkErr { errno: EIO, msg },
@@ -1216,11 +1242,6 @@ priv fn reconcile_if_match(
     gate: GcGate,
     deadline_ms: u64,
 ) -> ReconcileOutcome needs { base.Outbound, bs3blk.BootClock, std.sys.Clock, std.sys.Random } fails { BlkErr } {
-    let none: Option<std.sync.Shared<std.sync.Atomic<bool>>> = Option.None
-    defer match move none {
-        .None => (),
-        .Some(f) => std.sync.Shared.release(move f),
-    }
     let (parsed, kind) = resolve_pending_target(entry)?
     let expected_bare = match parse_strong_etag(entry.if_match) {
         .Some(v) => v,
@@ -1241,20 +1262,64 @@ priv fn reconcile_if_match(
     }
     let doc = decode_target(kind, body.view_of())?
     if last_etag == expected_bare {
-        check_gc_gate_now(store, gate, deadline_ms)?
         let new_cid = rand_commit_id()
         let (new_body, expected) = bump_target_doc(kind, doc, new_cid)?
-        let budget = fence_budget(deadline_ms)
-        let outcome = cas_put_if_match(store, entry.target_key, entry.if_match, new_body, new_cid, budget, none, expected)?
-        match outcome {
-            .Committed { .. } => {
-                fence_unregister_until(store, entry, gate, deadline_ms)?
-                .BumpedEtag
-            }
-            .Conflict => revisit_after_etag_advance(store, entry, parsed, kind, gate, deadline_ms)?,
-            .Rejected { msg, .. } => fail BlkErr { errno: EIO, msg },
-            .Uncertain { msg } => fail BlkErr { errno: EIO, msg },
+        let t_first_send = boottime_ms()?
+        let retry_cap = if t_first_send > std.u64.MAX - 6_000 {
+            std.u64.MAX
+        } else {
+            t_first_send + 6_000
         }
+        let retry_until_ms = std.num.min(deadline_ms, retry_cap)
+        loop {
+            check_gc_gate_and_entry(store, gate, entry, deadline_ms)?
+            let now = boottime_ms()?
+            if now >= retry_until_ms {
+                fail BlkErr { errno: EIO, msg: "target CAS retry budget exhausted" }
+            }
+            let rem_deadline = fence_remaining(deadline_ms)?
+            let req_ms = std.num.min(
+                std.num.min(HEAD_HTTP_TIMEOUT_MS, rem_deadline),
+                retry_until_ms - now,
+            )
+            let payload = new_body.clone()
+            let outcome = try { store.put_if_match(entry.target_key, entry.if_match, payload, req_ms)? } catch {
+                BlkErr { msg, .. } => fail BlkErr { errno: EIO, msg },
+            }
+            match outcome {
+                .Created { .. } => {
+                    if boottime_ms()? > deadline_ms {
+                        fail BlkErr { errno: EIO, msg: "target CAS committed past deadline" }
+                    }
+                    fence_unregister_until(store, entry, gate, deadline_ms)?
+                    return .BumpedEtag
+                }
+                .PreconditionFailed => {
+                    let rem2 = fence_remaining(deadline_ms)?
+                    let got2 = try { store.get(entry.target_key, rem2)? } catch {
+                        BlkErr { msg, .. } => fail BlkErr { errno: EIO, msg },
+                    }
+                    let body2 = match got2 {
+                        .NotFound => fail BlkErr { errno: EIO, msg: "if_match target became absent after conflict" },
+                        .Found { body, etag: _ } => body,
+                    }
+                    if verify_cas_match(body2.view_of(), expected) {
+                        fence_unregister_until(store, entry, gate, deadline_ms)?
+                        return .BumpedEtag
+                    }
+                    return revisit_after_etag_advance(store, entry, parsed, kind, gate, deadline_ms)?
+                }
+                .Rejected { msg, .. } => fail BlkErr { errno: EIO, msg },
+                .Uncertain { msg } => {
+                    let after = boottime_ms()?
+                    if after >= deadline_ms || after >= retry_until_ms {
+                        fail BlkErr { errno: EIO, msg }
+                    }
+                    fence_retry_pause(retry_until_ms)?
+                }
+            }
+        }
+        fail BlkErr { errno: EIO, msg: "target CAS retry loop exhausted" }
     } else {
         verify_target_doc_identity(parsed, entry, doc)?
         let outcome = if target_doc_commit_id(doc) == entry.commit_id {
