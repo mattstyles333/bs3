@@ -206,22 +206,31 @@ priv fn parse_opts(args: [str]) -> BlockOpts fails { BadUsage } {
                     fail BadUsage { why: "--$name needs a value" }
                 }
                 let raw = args[i].clone()
-                if raw.starts_with("--") {
-                    fail BadUsage { why: "--$name needs a value" }
+                if raw.starts_with("-") {
+                    fail BadUsage { why: "--$name needs a value (use --$name=<value> if the value starts with '-')" }
                 }
                 i += 1
                 raw
             }
         }
         if name == "server" {
+            if v.trim().is_empty() {
+                fail BadUsage { why: "--server must not be empty" }
+            }
             o.server = .Some(v.clone())
         } else if name == "access" {
             o.access = .Some(v.clone())
         } else if name == "secret" {
             o.secret = .Some(v.clone())
         } else if name == "region" {
+            if v.trim().is_empty() {
+                fail BadUsage { why: "--region must not be empty" }
+            }
             o.r#region = .Some(v.clone())
         } else if name == "prefix" {
+            if v.trim().is_empty() {
+                fail BadUsage { why: "--prefix must not be empty" }
+            }
             o.prefix = .Some(v.clone())
         } else if name == "timeout-ms" {
             let n = parse_u64_value(name.clone(), v.clone())?
@@ -234,7 +243,11 @@ priv fn parse_opts(args: [str]) -> BlockOpts fails { BadUsage } {
         } else if name == "chunk-kb" {
             o.chunk_kb = .Some(parse_u64_value(name.clone(), v.clone())?)
         } else if name == "min-age-ms" {
-            o.min_age_ms = .Some(parse_u64_value(name.clone(), v.clone())?)
+            let n = parse_u64_value(name.clone(), v.clone())?
+            if n == 0 {
+                fail BadUsage { why: "--min-age-ms must be positive" }
+            }
+            o.min_age_ms = .Some(n)
         } else if name == "vol-uuid" {
             o.vol_uuid = .Some(v.clone())
         } else if name == "op-id" {
@@ -242,6 +255,9 @@ priv fn parse_opts(args: [str]) -> BlockOpts fails { BadUsage } {
         } else if name == "snapshot" {
             o.snapshot = .Some(v.clone())
         } else if name == "holder" {
+            if v.trim().is_empty() {
+                fail BadUsage { why: "--holder must not be empty" }
+            }
             o.holder = .Some(v.clone())
         } else {
             fail BadUsage { why: "unknown option --$name" }
@@ -368,6 +384,9 @@ priv fn build_store(o: BlockOpts, bucket: str, default_timeout_ms: u64) -> (bs3b
         .Some(v) => v.clone(),
         .None => env_or(["BS3_REGION", "S0_REGION", "AWS_REGION"], "us-east-1"),
     }
+    if region_value.trim().is_empty() {
+        fail BadUsage { why: "--region must not be empty (or unset BS3_REGION / AWS_REGION)" }
+    }
     let prefix_raw = match o.prefix.clone() {
         .Some(v) => v.clone(),
         .None => bs3blk.DEFAULT_PREFIX.clone(),
@@ -392,7 +411,13 @@ priv fn build_store(o: BlockOpts, bucket: str, default_timeout_ms: u64) -> (bs3b
     (bs3blk.Store.new(cfg), timeout_ms)
 }
 
-priv fn now_wall_ms() -> u64 needs { std.sys.Clock } { (std.sys.Clock.wall().ns / 1_000_000).to_u64() }
+priv fn now_wall_ms() -> u64 needs { std.sys.Clock } fails { bs3blk.BlkErr } {
+    let ns = std.sys.Clock.wall().ns
+    if ns < 0 {
+        fail bs3blk.BlkErr { errno: bs3blk.EIO, msg: "host wall clock is before Unix epoch" }
+    }
+    (ns / 1_000_000).to_u64()
+}
 
 priv fn say(s: str) -> bool needs { std.sys.Stdio } { (try std.sys.Stdio.write_out(s)).is_ok() }
 
@@ -943,11 +968,11 @@ priv fn dispatch(o: BlockOpts) -> u8 needs { std.sys.Host, base.Outbound, bs3blk
             .None => fail BadUsage { why: "create needs --size, for example --size 10G" },
         }
         let chunk_bytes = chunk_bytes_from_kb(o.chunk_kb ?? 256)?
-        let hd = bs3blk.create_volume(store, vol.clone(), size_bytes, chunk_bytes, now_wall_ms(), timeout_ms)?
+        let hd = bs3blk.create_volume(store, vol.clone(), size_bytes, chunk_bytes, now_wall_ms()?, timeout_ms)?
         ok = say(head_out(hd, "created", json)?)
     } else if op == "recover" {
         let min_age = o.min_age_ms ?? 60_000
-        let hd = bs3blk.recover_volume(store, vol.clone(), now_wall_ms(), min_age, timeout_ms)?
+        let hd = bs3blk.recover_volume(store, vol.clone(), now_wall_ms()?, min_age, timeout_ms)?
         ok = say(head_out(hd, "recovered", json)?)
     } else if op == "list" {
         let vols = bs3blk.list_volumes(store, timeout_ms)?
@@ -966,13 +991,13 @@ priv fn dispatch(o: BlockOpts) -> u8 needs { std.sys.Host, base.Outbound, bs3blk
             .Some(v) => v,
             .None => fail BadUsage { why: "resize needs --size, for example --size 10G" },
         }
-        let hd = bs3blk.resize_volume(store, vol.clone(), new_size, o.allow_shrink, now_wall_ms(), timeout_ms)?
+        let hd = bs3blk.resize_volume(store, vol.clone(), new_size, o.allow_shrink, now_wall_ms()?, timeout_ms)?
         ok = say(head_out(hd, "resized", json)?)
     } else if op == "rm" {
-        let _ = bs3blk.remove_volume(store, vol.clone(), o.force_fenced, now_wall_ms(), timeout_ms)?
+        let _ = bs3blk.remove_volume(store, vol.clone(), o.force_fenced, now_wall_ms()?, timeout_ms)?
         ok = say(removed_output("volume", bucket.clone(), vol.clone(), "", json))
     } else if op == "snapshot_create" {
-        let sd = bs3blk.snapshot_create(store, vol.clone(), snap.clone(), now_wall_ms(), timeout_ms)?
+        let sd = bs3blk.snapshot_create(store, vol.clone(), snap.clone(), now_wall_ms()?, timeout_ms)?
         ok = say(snap_out(sd, json)?)
     } else if op == "snapshot_list" {
         let snaps = bs3blk.snapshot_list(store, vol.clone(), timeout_ms)?
@@ -983,10 +1008,10 @@ priv fn dispatch(o: BlockOpts) -> u8 needs { std.sys.Host, base.Outbound, bs3blk
         }
         ok = say(text)
     } else if op == "snapshot_rm" {
-        let _ = bs3blk.snapshot_rm(store, vol.clone(), snap.clone(), now_wall_ms(), timeout_ms)?
+        let _ = bs3blk.snapshot_rm(store, vol.clone(), snap.clone(), now_wall_ms()?, timeout_ms)?
         ok = say(removed_output("snapshot", bucket.clone(), vol.clone(), snap.clone(), json))
     } else if op == "clone" {
-        let hd = bs3blk.clone_volume(store, vol.clone(), snap.clone(), dst.clone(), now_wall_ms(), timeout_ms)?
+        let hd = bs3blk.clone_volume(store, vol.clone(), snap.clone(), dst.clone(), now_wall_ms()?, timeout_ms)?
         ok = say(head_out(hd, "cloned", json)?)
     } else if op == "ops_list" {
         let ops = bs3blk.ops_list(store, timeout_ms)?
@@ -1012,7 +1037,7 @@ priv fn dispatch(o: BlockOpts) -> u8 needs { std.sys.Host, base.Outbound, bs3blk
             .None => .None,
         }
         let min_age = o.min_age_ms ?? 60_000
-        let entries = bs3blk.ops_reconcile(store, filter_vol, filter_op, now_wall_ms(), min_age, timeout_ms)?
+        let entries = bs3blk.ops_reconcile(store, filter_vol, filter_op, now_wall_ms()?, min_age, timeout_ms)?
         let text = if json { reconcile_json(entries.view_of()) } else { reconcile_table(entries.view_of()) }
         ok = say(text)
     } else if op == "unpin" {
@@ -1031,7 +1056,7 @@ priv fn dispatch(o: BlockOpts) -> u8 needs { std.sys.Host, base.Outbound, bs3blk
     } else if op == "gc" {
         let holder = match o.holder.clone() {
             .Some(h) => {
-                if h.is_empty() {
+                if h.trim().is_empty() {
                     fail BadUsage { why: "--holder must not be empty" }
                 }
                 h.clone()
