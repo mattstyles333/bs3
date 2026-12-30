@@ -44,6 +44,16 @@ _Static_assert(sizeof(struct ublk_params) == 112, "ublk_params must be 112 bytes
 #error "Linux UAPI header missing IORING_SETUP_COOP_TASKRUN"
 #endif
 
+/* Online capacity growth (`UBLK_U_CMD_UPDATE_SIZE`) was added in Linux 6.16.
+ * Fallback definitions keep the shim building on 6.8 headers; older kernels
+ * reject the encoded command with -EINVAL/-EOPNOTSUPP. */
+#ifndef UBLK_CMD_UPDATE_SIZE
+#define UBLK_CMD_UPDATE_SIZE 0x15
+#endif
+#ifndef UBLK_U_CMD_UPDATE_SIZE
+#define UBLK_U_CMD_UPDATE_SIZE _IOWR('u', UBLK_CMD_UPDATE_SIZE, struct ublksrv_ctrl_cmd)
+#endif
+
 /* Wire size for serialized io_desc returned by bs3_ublk_queue_wait:
  *   0..1:   tag (u16 LE)
  *   2:      op (u8)
@@ -800,6 +810,28 @@ int bs3_ublk_del_dev(void *ctrl_ptr, int32_t dev_id) {
     cmd.queue_id = (uint16_t)-1;
 
     return ctrl_issue_cmd(ctrl, UBLK_U_CMD_DEL_DEV, &cmd) < 0 ? -1 : 0;
+}
+
+/* Grows a live ublk device to `new_sectors` 512-byte sectors via
+ * UBLK_U_CMD_UPDATE_SIZE. Returns 0 on success, or -errno on failure (preserving
+ * the kernel's errno, e.g. -EINVAL/-EOPNOTSUPP on kernels without the command). */
+int bs3_ublk_ctrl_update_size(void *ctrl_ptr, int32_t dev_id, uint64_t new_sectors) {
+    struct bs3_ublk_ctrl *ctrl = (struct bs3_ublk_ctrl *)ctrl_ptr;
+    if (ctrl == NULL || dev_id < 0 || new_sectors == 0U) {
+        return -EINVAL;
+    }
+
+    struct ublksrv_ctrl_cmd cmd;
+    memset(&cmd, 0, sizeof(cmd));
+    cmd.dev_id = (uint32_t)dev_id;
+    cmd.queue_id = (uint16_t)-1;
+    cmd.data[0] = new_sectors;
+
+    if (ctrl_issue_cmd(ctrl, UBLK_U_CMD_UPDATE_SIZE, &cmd) < 0) {
+        int e = errno;
+        return (e > 0) ? -e : -EIO;
+    }
+    return 0;
 }
 
 static uint8_t *queue_tag_buf(const struct bs3_ublk_queue *q, uint16_t tag) {

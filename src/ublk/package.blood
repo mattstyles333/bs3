@@ -19,6 +19,7 @@ Package {
             "bs3_ublk_start_dev",
             "bs3_ublk_stop_dev",
             "bs3_ublk_del_dev",
+            "bs3_ublk_ctrl_update_size",
             "bs3_ublk_queue_open",
             "bs3_ublk_queue_wait",
             "bs3_ublk_queue_try_wait",
