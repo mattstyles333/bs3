@@ -232,6 +232,7 @@ priv struct ConnWork {
     req: NbdRequest,
     payload: std.bytes.Bytes,
     err: u32,
+    payload_bytes: u64,
 }
 
 /// Shared writer state: the socket fd and whether any reply send failed.
@@ -241,46 +242,63 @@ priv struct ConnOut {
     dead: bool,
 }
 
-/// One in-flight pipelined request: its finite task handle plus the payload bytes it holds so the
-/// reader can bound both request count and write buffer memory.
+/// One in-flight pipelined request: its finite task handle so the reader can bound request count.
 priv linear struct InflightReq {
     task: std.tasks.Task<(), std.tasks.NoError>,
-    bytes: u64,
+}
+
+priv fn conn_inflight_load(inflight_bytes: std.sync.Shared<std.sync.Atomic<u64>>) -> u64 {
+    std.sync.Shared.with(inflight_bytes) { a => a.load(.Acquire) }
 }
 
 priv fn conn_req_done(r: InflightReq) -> bool {
     std.tasks.Task.is_finished(r.task)
 }
 
-priv fn conn_join_req(move r: InflightReq) -> u64 needs { std.tasks.Tasks } {
-    let InflightReq { task, bytes } = move r
+priv fn conn_join_req(move r: InflightReq) needs { std.tasks.Tasks } {
+    let InflightReq { task } = move r
     let _ = std.tasks.Task.join_ok(move task)
-    bytes
 }
 
-/// Joins and removes every already-finished task, returning the kept tasks and remaining bytes.
-priv fn conn_sweep_done(move active: Vec<InflightReq>, inflight_bytes: u64) -> (Vec<InflightReq>, u64) needs { std.tasks.Tasks } {
+/// Joins and removes every already-finished task, returning the kept tasks.
+priv fn conn_sweep_done(move active: Vec<InflightReq>) -> Vec<InflightReq> needs { std.tasks.Tasks } {
     let kept: Vec<InflightReq> = Vec.new_linear<InflightReq>()
-    let remaining: u64 = inflight_bytes
     for r in move active {
         if conn_req_done(r) {
-            remaining -= conn_join_req(move r)
+            conn_join_req(move r)
         } else {
             kept.push_linear(move r)
         }
     }
-    (move kept, remaining)
+    move kept
 }
 
 /// Joins the oldest task in `active` to make room for another request.
-priv fn conn_join_oldest(move active: Vec<InflightReq>, inflight_bytes: u64) -> (Vec<InflightReq>, u64) needs { std.tasks.Tasks } {
+priv fn conn_join_oldest(move active: Vec<InflightReq>) -> Vec<InflightReq> needs { std.tasks.Tasks } {
     let oldest: Option<InflightReq> = active.try_remove(0)
-    let remaining: u64 = inflight_bytes
     match move oldest {
-        .Some(r) => { remaining -= conn_join_req(move r) },
+        .Some(r) => { conn_join_req(move r) },
         .None => (),
     }
-    (move active, remaining)
+    move active
+}
+
+/// Reaps finished tasks, then joins the oldest active tasks until `need_bytes` fit in the
+/// budget shared with the workers that release payload bytes after processing.
+priv fn conn_wait_budget(
+    move active: Vec<InflightReq>,
+    need_bytes: u64,
+    inflight_bytes: std.sync.Shared<std.sync.Atomic<u64>>,
+) -> Vec<InflightReq> needs { std.tasks.Tasks } {
+    while active.len_linear() >= MAX_CONN_INFLIGHT || (need_bytes > 0 && conn_inflight_load(inflight_bytes) + need_bytes > MAX_CONN_INFLIGHT_BYTES) {
+        active = conn_sweep_done(move active)
+        if active.len_linear() < MAX_CONN_INFLIGHT && (need_bytes == 0 || conn_inflight_load(inflight_bytes) + need_bytes <= MAX_CONN_INFLIGHT_BYTES) {
+            break
+        }
+        if active.len_linear() == 0 { break }
+        active = conn_join_oldest(move active)
+    }
+    move active
 }
 
 /// Joins every in-flight request (FLUSH barrier and connection teardown).
@@ -392,8 +410,9 @@ priv fn validate_conn_request(req: NbdRequest, read_only: bool, size_atomic: std
     err
 }
 
-priv fn conn_run_work(
-    work: ConnWork,
+/// Runs one work item and releases its payload before returning.
+priv fn conn_work_once(
+    move work: ConnWork,
     write_mu: std.sync.Shared<std.sync.Mutex<ConnOut>>,
     dead: std.sync.Shared<std.sync.Atomic<bool>>,
 ) needs { BlockBackend, NbdSys } {
@@ -411,15 +430,28 @@ priv fn conn_run_work(
     let _ = conn_send_reply(write_mu, dead, code, req.handle, send_data)
 }
 
+/// Runs one work item, then releases its reservation after the payload has been dropped.
+priv fn conn_run_work(
+    move work: ConnWork,
+    write_mu: std.sync.Shared<std.sync.Mutex<ConnOut>>,
+    dead: std.sync.Shared<std.sync.Atomic<bool>>,
+    inflight_bytes: std.sync.Shared<std.sync.Atomic<u64>>,
+) needs { BlockBackend, NbdSys } {
+    let payload_bytes = work.payload_bytes
+    conn_work_once(move work, write_mu, dead)
+    std.sync.Shared.with(inflight_bytes) { a => { let _ = a.fetch_sub(payload_bytes, .AcqRel) } }
+}
+
 /// One finite forked request task: takes the work paired with this fork from the connection
 /// queue, runs it, sends its reply, and exits so the carrier thread returns to the pool.
 priv fn conn_run_forked(
     work_ch: std.sync.Channel<ConnWork>,
     write_mu: std.sync.Shared<std.sync.Mutex<ConnOut>>,
     dead: std.sync.Shared<std.sync.Atomic<bool>>,
+    inflight_bytes: std.sync.Shared<std.sync.Atomic<u64>>,
 ) needs { BlockBackend, NbdSys } {
     match try std.sync.Channel.recv(work_ch) {
-        .Ok(work) => conn_run_work(work, write_mu, dead),
+        .Ok(work) => conn_run_work(move work, write_mu, dead, inflight_bytes),
         .Err(_) => (),
     }
 }
@@ -432,6 +464,7 @@ priv fn conn_reader(
     work_ch: std.sync.Channel<ConnWork>,
     write_mu: std.sync.Shared<std.sync.Mutex<ConnOut>>,
     dead: std.sync.Shared<std.sync.Atomic<bool>>,
+    inflight_bytes: std.sync.Shared<std.sync.Atomic<u64>>,
 ) needs { BlockBackend, NbdSys, std.tasks.Tasks } {
     let hdr = std.bytes.Bytes.zeroed(REQUEST_HEADER_LEN)
     let fast_payload = std.bytes.Bytes.new()
@@ -439,7 +472,6 @@ priv fn conn_reader(
     let slow_streak: u64 = 0
     scope {
         let active: Vec<InflightReq> = Vec.new_linear<InflightReq>()
-        let inflight_bytes: u64 = 0
         while !stopping(stop) && !std.tasks.scope_cancelled() {
             if is_dead(dead) { break }
             if !recv_exact(sock, mut hdr, stop, dead) { break }
@@ -492,18 +524,7 @@ priv fn conn_reader(
             }
 
             // Backpressure: reserve a request slot and byte budget before buffering a write.
-            while active.len_linear() >= MAX_CONN_INFLIGHT || (payload_len > 0 && inflight_bytes + payload_len > MAX_CONN_INFLIGHT_BYTES) {
-                let (kept, bytes_after) = conn_sweep_done(move active, inflight_bytes)
-                active = kept
-                inflight_bytes = bytes_after
-                if active.len_linear() < MAX_CONN_INFLIGHT && (payload_len == 0 || inflight_bytes + payload_len <= MAX_CONN_INFLIGHT_BYTES) {
-                    break
-                }
-                if active.len_linear() == 0 { break }
-                let (kept2, bytes_after2) = conn_join_oldest(move active, inflight_bytes)
-                active = kept2
-                inflight_bytes = bytes_after2
-            }
+            active = conn_wait_budget(move active, payload_len, inflight_bytes)
 
             let payload = std.bytes.Bytes.new()
             if is_write && payload_len > 0 {
@@ -512,7 +533,6 @@ priv fn conn_reader(
             }
 
             let err = validate_conn_request(req, read_only, size_atomic)
-            let counted_bytes = if err == 0 && is_write { payload_len } else { 0 }
             if err != 0 && is_write && payload_len > 0 {
                 payload = std.bytes.Bytes.new()
             }
@@ -520,24 +540,34 @@ priv fn conn_reader(
                 // FLUSH is a strict barrier: join every earlier request, then flush inline.
                 conn_join_all(move active)
                 active = Vec.new_linear<InflightReq>()
-                inflight_bytes = 0
                 let (code, _) = conn_exec(req, [])
                 if !conn_send_reply(write_mu, dead, code, req.handle, []) { break }
                 continue
             }
+            let payload_bytes: u64 = payload.len()
+            active = conn_wait_budget(move active, payload_bytes, inflight_bytes)
+            std.sync.Shared.with(inflight_bytes) { a => { let _ = a.fetch_add(payload_bytes, .AcqRel) } }
             let work = ConnWork {
                 req,
                 payload: move payload,
                 err,
+                payload_bytes,
             }
             match std.sync.Channel.try_send(work_ch, move work) {
                 .Ok(_) => {},
-                .Err(.Full { item }) => { let _ = item; break },
-                .Err(.Closed { item }) => { let _ = item; break },
+                .Err(.Full { item }) => {
+                    let _ = item
+                    std.sync.Shared.with(inflight_bytes) { a => { let _ = a.fetch_sub(payload_bytes, .AcqRel) } }
+                    break
+                },
+                .Err(.Closed { item }) => {
+                    let _ = item
+                    std.sync.Shared.with(inflight_bytes) { a => { let _ = a.fetch_sub(payload_bytes, .AcqRel) } }
+                    break
+                },
             }
-            let task = fork { conn_run_forked(work_ch, write_mu, dead) }
-            active.push_linear(InflightReq { task, bytes: counted_bytes })
-            inflight_bytes += counted_bytes
+            let task = fork { conn_run_forked(work_ch, write_mu, dead, inflight_bytes) }
+            active.push_linear(InflightReq { task })
             if is_dead(dead) { break }
         }
         conn_join_all(move active)
@@ -550,10 +580,12 @@ priv fn serve_transmission_with_size(move sock: NbdSock, stop: std.sync.Shared<s
     let work_ch = std.sync.Channel.new<ConnWork>(MAX_CONN_INFLIGHT)
     let dead = std.sync.Shared.new_atomic<bool>(false)
     let write_mu = std.sync.Shared.new_mutex<ConnOut>(ConnOut { fd: sock.raw_fd(), dead: false })
-    conn_reader(sock, stop, size_atomic, read_only, work_ch, write_mu, dead)
+    let inflight_bytes = std.sync.Shared.new_atomic<u64>(0)
+    conn_reader(sock, stop, size_atomic, read_only, work_ch, write_mu, dead, inflight_bytes)
     std.sync.Channel.release(move work_ch)
     std.sync.Shared.release_atomic(move dead)
     std.sync.Shared.release_mutex(move write_mu)
+    std.sync.Shared.release_atomic(move inflight_bytes)
     NbdSock.close(move sock)
 }
 
