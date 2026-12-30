@@ -1,0 +1,1984 @@
+namespace csi
+
+// Pure-Blood protobuf v3 wire-format codec and Kubernetes CSI v1.9 (`csi.v1`) message definitions.
+
+pub const WIRE_VARINT: u64 = 0
+pub const WIRE_I64: u64 = 1
+pub const WIRE_LEN: u64 = 2
+pub const WIRE_I32: u64 = 5
+
+pub const MAX_NESTING_DEPTH: u64 = 16
+pub const MAX_VARINT_BYTES: u64 = 10
+
+// PluginCapability.Service.Type
+pub const PLUGIN_CAP_SERVICE_UNKNOWN: i32 = 0
+pub const PLUGIN_CAP_SERVICE_CONTROLLER: i32 = 1
+pub const PLUGIN_CAP_SERVICE_VOLUME_ACCESSIBILITY_CONSTRAINTS: i32 = 2
+pub const PLUGIN_CAP_SERVICE_GROUP_CONTROLLER: i32 = 3
+
+// PluginCapability.VolumeExpansion.Type
+pub const PLUGIN_CAP_EXPANSION_UNKNOWN: i32 = 0
+pub const PLUGIN_CAP_EXPANSION_ONLINE: i32 = 1
+pub const PLUGIN_CAP_EXPANSION_OFFLINE: i32 = 2
+
+// VolumeCapability.AccessMode.Mode
+pub const ACCESS_MODE_UNKNOWN: i32 = 0
+pub const ACCESS_MODE_SINGLE_NODE_WRITER: i32 = 1
+pub const ACCESS_MODE_SINGLE_NODE_READER_ONLY: i32 = 2
+pub const ACCESS_MODE_MULTI_NODE_READER_ONLY: i32 = 3
+pub const ACCESS_MODE_MULTI_NODE_SINGLE_WRITER: i32 = 4
+pub const ACCESS_MODE_MULTI_NODE_MULTI_WRITER: i32 = 5
+pub const ACCESS_MODE_SINGLE_NODE_SINGLE_WRITER: i32 = 6
+pub const ACCESS_MODE_SINGLE_NODE_MULTI_WRITER: i32 = 7
+
+// ControllerServiceCapability.RPC.Type
+pub const CTRL_CAP_UNKNOWN: i32 = 0
+pub const CTRL_CAP_CREATE_DELETE_VOLUME: i32 = 1
+pub const CTRL_CAP_PUBLISH_UNPUBLISH_VOLUME: i32 = 2
+pub const CTRL_CAP_LIST_VOLUMES: i32 = 3
+pub const CTRL_CAP_GET_CAPACITY: i32 = 4
+pub const CTRL_CAP_CREATE_DELETE_SNAPSHOT: i32 = 5
+pub const CTRL_CAP_LIST_SNAPSHOTS: i32 = 6
+pub const CTRL_CAP_CLONE_VOLUME: i32 = 7
+pub const CTRL_CAP_PUBLISH_READONLY: i32 = 8
+pub const CTRL_CAP_EXPAND_VOLUME: i32 = 9
+pub const CTRL_CAP_LIST_VOLUMES_PUBLISHED_NODES: i32 = 10
+pub const CTRL_CAP_VOLUME_CONDITION: i32 = 11
+pub const CTRL_CAP_GET_VOLUME: i32 = 12
+pub const CTRL_CAP_SINGLE_NODE_MULTI_WRITER: i32 = 13
+
+// NodeServiceCapability.RPC.Type
+pub const NODE_CAP_UNKNOWN: i32 = 0
+pub const NODE_CAP_STAGE_UNSTAGE_VOLUME: i32 = 1
+pub const NODE_CAP_GET_VOLUME_STATS: i32 = 2
+pub const NODE_CAP_EXPAND_VOLUME: i32 = 3
+pub const NODE_CAP_VOLUME_CONDITION: i32 = 4
+pub const NODE_CAP_SINGLE_NODE_MULTI_WRITER: i32 = 5
+pub const NODE_CAP_VOLUME_MOUNT_GROUP: i32 = 6
+
+@derive(Copy, std.Show)
+pub enum ProtoErr {
+    Truncated,
+    BadVarint,
+    BadWireType,
+    BadUtf8,
+    TooDeep,
+    FieldOverflow,
+    BadLength,
+    InvalidField,
+}
+
+pub struct PbWriter {
+    priv buf: std.bytes.Bytes
+}
+
+pub fn PbWriter.new() -> PbWriter {
+    PbWriter { buf: std.bytes.Bytes.new() }
+}
+
+pub fn PbWriter.with_capacity(cap: u64) -> PbWriter {
+    PbWriter { buf: std.bytes.Bytes.with_capacity(cap) }
+}
+
+pub fn PbWriter.len(w: PbWriter) -> u64 {
+    w.buf.len()
+}
+
+pub fn PbWriter.is_empty(w: PbWriter) -> bool {
+    w.buf.is_empty()
+}
+
+pub fn PbWriter.view_of(w: PbWriter) -> [u8] {
+    w.buf.view_of()
+}
+
+pub fn PbWriter.clear(mut w: PbWriter) {
+    w.buf.clear()
+}
+
+pub fn PbWriter.into_bytes(move w: PbWriter) -> Vec<u8> {
+    std.bytes.Bytes.into_vec(move w.buf)
+}
+
+pub fn PbWriter.write_varint(mut w: PbWriter, v: u64) {
+    loop (n: u64 = v) {
+        if n < 0x80 {
+            w.buf.push_byte(n.to_u8())
+            return
+        }
+        w.buf.push_byte(((n & 0x7f) | 0x80).to_u8())
+        continue(n >> 7)
+    }
+}
+
+pub fn PbWriter.write_tag(mut w: PbWriter, field: u64, wire: u64) {
+    w.write_varint((field << 3) | (wire & 0x7))
+}
+
+pub fn PbWriter.write_u64(mut w: PbWriter, field: u64, v: u64) {
+    w.write_tag(field, WIRE_VARINT)
+    w.write_varint(v)
+}
+
+pub fn PbWriter.write_i64(mut w: PbWriter, field: u64, v: i64) {
+    w.write_tag(field, WIRE_VARINT)
+    w.write_varint(std.i64.cast_unsigned(v))
+}
+
+pub fn PbWriter.write_i32(mut w: PbWriter, field: u64, v: i32) {
+    w.write_tag(field, WIRE_VARINT)
+    // Protobuf v3 encodes negative int32 as a sign-extended 64-bit varint.
+    w.write_varint(std.i64.cast_unsigned(v.to_i64()))
+}
+
+pub fn PbWriter.write_bool(mut w: PbWriter, field: u64, v: bool) {
+    w.write_tag(field, WIRE_VARINT)
+    w.write_varint(if v { 1 } else { 0 })
+}
+
+pub fn PbWriter.write_bytes(mut w: PbWriter, field: u64, b: [u8]) {
+    w.write_tag(field, WIRE_LEN)
+    w.write_varint(b.len())
+    w.buf.push_bytes(b)
+}
+
+pub fn PbWriter.write_str(mut w: PbWriter, field: u64, s: str) {
+    w.write_tag(field, WIRE_LEN)
+    w.write_varint(s.len())
+    w.buf.push_str(s)
+}
+
+pub fn PbWriter.write_msg(mut w: PbWriter, field: u64, payload: [u8]) {
+    w.write_tag(field, WIRE_LEN)
+    w.write_varint(payload.len())
+    w.buf.push_bytes(payload)
+}
+
+pub fn PbWriter.write_map_entry(mut w: PbWriter, field: u64, k: str, v: str) {
+    let entry = PbWriter.with_capacity(k.len() + v.len() + 8)
+    entry.write_str(1, k)
+    entry.write_str(2, v)
+    w.write_msg(field, entry.view_of())
+}
+
+pub struct PbReader {
+    priv buf: Vec<u8>
+    priv pos: u64
+    priv end: u64
+    priv depth: u64
+}
+
+pub fn PbReader.new(move b: Vec<u8>) -> PbReader {
+    let n = b.len()
+    PbReader { buf: move b, pos: 0, end: n, depth: 0 }
+}
+
+pub fn PbReader.from_slice(b: [u8]) -> PbReader {
+    let out: Vec<u8> = Vec.with_capacity(b.len())
+    for i in 0..b.len() {
+        out.push(b[i])
+    }
+    PbReader.new(move out)
+}
+
+pub fn PbReader.remaining(r: PbReader) -> u64 {
+    if r.end > r.pos { r.end - r.pos } else { 0 }
+}
+
+pub fn PbReader.is_eof(r: PbReader) -> bool {
+    r.pos >= r.end
+}
+
+pub fn PbReader.depth(r: PbReader) -> u64 {
+    r.depth
+}
+
+pub fn PbReader.read_varint(mut r: PbReader) -> u64 fails { ProtoErr } {
+    loop (i: u64 = 0, shift: u64 = 0, acc: u64 = 0) {
+        if i >= MAX_VARINT_BYTES {
+            fail .BadVarint
+        }
+        if r.pos >= r.end {
+            fail .Truncated
+        }
+        let b = r.buf[r.pos]
+        r.pos += 1
+        let payload = (b & 0x7f).to_u64()
+        if i == 9 && payload > 1 {
+            fail .BadVarint
+        }
+        let next = acc | (payload << shift)
+        if (b & 0x80) == 0 {
+            return next
+        }
+        continue(i + 1, shift + 7, next)
+    }
+}
+
+pub fn PbReader.read_tag(mut r: PbReader) -> (u64, u64) fails { ProtoErr } {
+    let tag = r.read_varint()?
+    let field = tag >> 3
+    let wire = tag & 0x7
+    if field == 0 || field > 0x1fffffff {
+        fail .InvalidField
+    }
+    if wire != WIRE_VARINT && wire != WIRE_I64 && wire != WIRE_LEN && wire != WIRE_I32 {
+        fail .BadWireType
+    }
+    (field, wire)
+}
+
+pub fn PbReader.read_i64(mut r: PbReader) -> i64 fails { ProtoErr } {
+    std.u64.cast_signed(r.read_varint()?)
+}
+
+pub fn PbReader.read_i32(mut r: PbReader) -> i32 fails { ProtoErr } {
+    let v = r.read_varint()?
+    let low = (v & 0xffffffff).to_u32()
+    std.u32.cast_signed(low)
+}
+
+pub fn PbReader.read_bool(mut r: PbReader) -> bool fails { ProtoErr } {
+    let v = r.read_varint()?
+    v != 0
+}
+
+fn PbReader.read_len_checked(mut r: PbReader) -> u64 fails { ProtoErr } {
+    let n = r.read_varint()?
+    if n > r.remaining() {
+        fail .Truncated
+    }
+    n
+}
+
+pub fn PbReader.read_bytes(mut r: PbReader) -> Vec<u8> fails { ProtoErr } {
+    let n = r.read_len_checked()?
+    let out: Vec<u8> = Vec.with_capacity(n)
+    for i in 0..n {
+        out.push(r.buf[r.pos + i])
+    }
+    r.pos += n
+    out
+}
+
+pub fn PbReader.read_str(mut r: PbReader) -> str fails { ProtoErr } {
+    let raw = r.read_bytes()?
+    std.text.from_utf8(raw) catch { _ => fail .BadUtf8 }
+}
+
+pub fn PbReader.skip_field(mut r: PbReader, wire: u64) fails { ProtoErr } {
+    if wire == WIRE_VARINT {
+        let _ = r.read_varint()?
+    } else if wire == WIRE_I64 {
+        if r.remaining() < 8 {
+            fail .Truncated
+        }
+        r.pos += 8
+    } else if wire == WIRE_LEN {
+        let n = r.read_len_checked()?
+        r.pos += n
+    } else if wire == WIRE_I32 {
+        if r.remaining() < 4 {
+            fail .Truncated
+        }
+        r.pos += 4
+    } else {
+        fail .BadWireType
+    }
+}
+
+pub fn PbReader.enter_sub(mut r: PbReader) -> (u64, u64) fails { ProtoErr } {
+    if r.depth >= MAX_NESTING_DEPTH {
+        fail .TooDeep
+    }
+    let n = r.read_len_checked()?
+    let prev_end = r.end
+    let sub_end = r.pos + n
+    r.end = sub_end
+    r.depth += 1
+    (prev_end, sub_end)
+}
+
+pub fn PbReader.leave_sub(mut r: PbReader, prev_end: u64, sub_end: u64) fails { ProtoErr } {
+    if r.pos > sub_end || r.depth == 0 {
+        fail .BadLength
+    }
+    r.pos = sub_end
+    r.end = prev_end
+    r.depth -= 1
+}
+
+pub fn PbReader.read_map_entry(mut r: PbReader) -> (str, str) fails { ProtoErr } {
+    let (prev_end, sub_end) = r.enter_sub()?
+    let key = ""
+    let val = ""
+    while !r.is_eof() {
+        let (field, wire) = r.read_tag()?
+        if field == 1 && wire == WIRE_LEN {
+            key = r.read_str()?
+        } else if field == 2 && wire == WIRE_LEN {
+            val = r.read_str()?
+        } else {
+            r.skip_field(wire)?
+        }
+    }
+    r.leave_sub(prev_end, sub_end)?
+    (key, val)
+}
+
+fn expect_wire(wire: u64, want: u64) fails { ProtoErr } {
+    if wire != want {
+        fail .BadWireType
+    }
+}
+
+fn clone_str_pairs(xs: [(str, str)]) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = Vec.with_capacity(xs.len())
+    for i in 0..xs.len() {
+        out.push((xs[i].0.clone(), xs[i].1.clone()))
+    }
+    out
+}
+
+fn write_str_map(mut w: PbWriter, field: u64, entries: [(str, str)]) {
+    for i in 0..entries.len() {
+        w.write_map_entry(field, entries[i].0.clone(), entries[i].1.clone())
+    }
+}
+
+// --- Common helper wrappers ---
+
+fn decode_bool_value(mut r: PbReader) -> bool fails { ProtoErr } {
+    let (prev_end, sub_end) = r.enter_sub()?
+    let v = false
+    while !r.is_eof() {
+        let (field, wire) = r.read_tag()?
+        if field == 1 {
+            expect_wire(wire, WIRE_VARINT)?
+            v = r.read_bool()?
+        } else {
+            r.skip_field(wire)?
+        }
+    }
+    r.leave_sub(prev_end, sub_end)?
+    v
+}
+
+fn encode_bool_value(mut w: PbWriter, field: u64, v: bool) {
+    let inner = PbWriter.with_capacity(4)
+    if v {
+        inner.write_bool(1, true)
+    }
+    w.write_msg(field, inner.view_of())
+}
+
+fn decode_timestamp_seconds(mut r: PbReader) -> i64 fails { ProtoErr } {
+    let (prev_end, sub_end) = r.enter_sub()?
+    let secs: i64 = 0
+    while !r.is_eof() {
+        let (field, wire) = r.read_tag()?
+        if field == 1 {
+            expect_wire(wire, WIRE_VARINT)?
+            secs = r.read_i64()?
+        } else {
+            r.skip_field(wire)?
+        }
+    }
+    r.leave_sub(prev_end, sub_end)?
+    secs
+}
+
+fn encode_timestamp_seconds(mut w: PbWriter, field: u64, secs: i64) {
+    let inner = PbWriter.with_capacity(12)
+    if secs != 0 {
+        inner.write_i64(1, secs)
+    }
+    w.write_msg(field, inner.view_of())
+}
+
+fn decode_rpc_type_cap(mut r: PbReader) -> i32 fails { ProtoErr } {
+    let (prev_end, sub_end) = r.enter_sub()?
+    let cap_type: i32 = 0
+    while !r.is_eof() {
+        let (field, wire) = r.read_tag()?
+        if field == 1 {
+            expect_wire(wire, WIRE_LEN)?
+            let (p2, s2) = r.enter_sub()?
+            while !r.is_eof() {
+                let (f2, w2) = r.read_tag()?
+                if f2 == 1 {
+                    expect_wire(w2, WIRE_VARINT)?
+                    cap_type = r.read_i32()?
+                } else {
+                    r.skip_field(w2)?
+                }
+            }
+            r.leave_sub(p2, s2)?
+        } else {
+            r.skip_field(wire)?
+        }
+    }
+    r.leave_sub(prev_end, sub_end)?
+    cap_type
+}
+
+fn encode_rpc_type_cap(mut w: PbWriter, field: u64, cap_type: i32) {
+    let rpc = PbWriter.with_capacity(8)
+    if cap_type != 0 {
+        rpc.write_i32(1, cap_type)
+    }
+    let wrap = PbWriter.with_capacity(12)
+    wrap.write_msg(1, rpc.view_of())
+    w.write_msg(field, wrap.view_of())
+}
+
+// ============================================================================
+// Identity Service Messages
+// ============================================================================
+
+pub struct GetPluginInfoResponse {
+    pub name: str
+    pub vendor_version: str
+}
+
+pub fn encode_get_plugin_info_response(m: GetPluginInfoResponse) -> Vec<u8> {
+    let w = PbWriter.with_capacity(m.name.len() + m.vendor_version.len() + 16)
+    if !m.name.is_empty() {
+        w.write_str(1, m.name)
+    }
+    if !m.vendor_version.is_empty() {
+        w.write_str(2, m.vendor_version)
+    }
+    w.into_bytes()
+}
+
+pub fn decode_get_plugin_info_response(b: [u8]) -> GetPluginInfoResponse fails { ProtoErr } {
+    let r = PbReader.from_slice(b)
+    let name = ""
+    let vendor_version = ""
+    while !r.is_eof() {
+        let (field, wire) = r.read_tag()?
+        if field == 1 {
+            expect_wire(wire, WIRE_LEN)?
+            name = r.read_str()?
+        } else if field == 2 {
+            expect_wire(wire, WIRE_LEN)?
+            vendor_version = r.read_str()?
+        } else {
+            r.skip_field(wire)?
+        }
+    }
+    GetPluginInfoResponse { name, vendor_version }
+}
+
+@derive(Copy, std.Show)
+pub enum PluginCapability {
+    Service { cap_type: i32 },
+    VolumeExpansion { cap_type: i32 },
+}
+
+fn encode_plugin_capability_into(mut w: PbWriter, cap: PluginCapability) {
+    match cap {
+        .Service { cap_type } => {
+            let inner = PbWriter.with_capacity(8)
+            if cap_type != 0 {
+                inner.write_i32(1, cap_type)
+            }
+            w.write_msg(1, inner.view_of())
+        }
+        .VolumeExpansion { cap_type } => {
+            let inner = PbWriter.with_capacity(8)
+            if cap_type != 0 {
+                inner.write_i32(1, cap_type)
+            }
+            w.write_msg(2, inner.view_of())
+        }
+    }
+}
+
+fn decode_plugin_capability(mut r: PbReader) -> Option<PluginCapability> fails { ProtoErr } {
+    let (prev_end, sub_end) = r.enter_sub()?
+    let out: Option<PluginCapability> = .None
+    while !r.is_eof() {
+        let (field, wire) = r.read_tag()?
+        if field == 1 {
+            expect_wire(wire, WIRE_LEN)?
+            let (p2, s2) = r.enter_sub()?
+            let t: i32 = 0
+            while !r.is_eof() {
+                let (f2, w2) = r.read_tag()?
+                if f2 == 1 {
+                    expect_wire(w2, WIRE_VARINT)?
+                    t = r.read_i32()?
+                } else {
+                    r.skip_field(w2)?
+                }
+            }
+            r.leave_sub(p2, s2)?
+            out = .Some(.Service { cap_type: t })
+        } else if field == 2 {
+            expect_wire(wire, WIRE_LEN)?
+            let (p2, s2) = r.enter_sub()?
+            let t: i32 = 0
+            while !r.is_eof() {
+                let (f2, w2) = r.read_tag()?
+                if f2 == 1 {
+                    expect_wire(w2, WIRE_VARINT)?
+                    t = r.read_i32()?
+                } else {
+                    r.skip_field(w2)?
+                }
+            }
+            r.leave_sub(p2, s2)?
+            out = .Some(.VolumeExpansion { cap_type: t })
+        } else {
+            r.skip_field(wire)?
+        }
+    }
+    r.leave_sub(prev_end, sub_end)?
+    out
+}
+
+pub struct GetPluginCapabilitiesResponse {
+    pub capabilities: Vec<PluginCapability>
+}
+
+pub fn encode_get_plugin_capabilities_response(m: GetPluginCapabilitiesResponse) -> Vec<u8> {
+    let w = PbWriter.with_capacity(m.capabilities.len() * 8)
+    for i in 0..m.capabilities.len() {
+        let item = PbWriter.with_capacity(8)
+        encode_plugin_capability_into(mut item, m.capabilities[i])
+        w.write_msg(1, item.view_of())
+    }
+    w.into_bytes()
+}
+
+pub fn decode_get_plugin_capabilities_response(b: [u8]) -> GetPluginCapabilitiesResponse fails { ProtoErr } {
+    let r = PbReader.from_slice(b)
+    let capabilities: Vec<PluginCapability> = []
+    while !r.is_eof() {
+        let (field, wire) = r.read_tag()?
+        if field == 1 {
+            expect_wire(wire, WIRE_LEN)?
+            if decode_plugin_capability(mut r)? is .Some(c) {
+                capabilities.push(c)
+            }
+        } else {
+            r.skip_field(wire)?
+        }
+    }
+    GetPluginCapabilitiesResponse { capabilities }
+}
+
+@derive(Copy, std.Show)
+pub struct ProbeResponse {
+    pub ready: Option<bool>
+}
+
+pub fn encode_probe_response(m: ProbeResponse) -> Vec<u8> {
+    let w = PbWriter.with_capacity(8)
+    if m.ready is .Some(v) {
+        encode_bool_value(mut w, 1, v)
+    }
+    w.into_bytes()
+}
+
+pub fn decode_probe_response(b: [u8]) -> ProbeResponse fails { ProtoErr } {
+    let r = PbReader.from_slice(b)
+    let ready: Option<bool> = .None
+    while !r.is_eof() {
+        let (field, wire) = r.read_tag()?
+        if field == 1 {
+            expect_wire(wire, WIRE_LEN)?
+            ready = .Some(decode_bool_value(mut r)?)
+        } else {
+            r.skip_field(wire)?
+        }
+    }
+    ProbeResponse { ready }
+}
+
+// ============================================================================
+// Common Messages
+// ============================================================================
+
+@derive(Copy, std.Show)
+pub struct CapacityRange {
+    pub required_bytes: i64
+    pub limit_bytes: i64
+}
+
+fn encode_capacity_range_into(mut w: PbWriter, m: CapacityRange) {
+    if m.required_bytes != 0 {
+        w.write_i64(1, m.required_bytes)
+    }
+    if m.limit_bytes != 0 {
+        w.write_i64(2, m.limit_bytes)
+    }
+}
+
+fn decode_capacity_range_sub(mut r: PbReader) -> CapacityRange fails { ProtoErr } {
+    let (prev_end, sub_end) = r.enter_sub()?
+    let required_bytes: i64 = 0
+    let limit_bytes: i64 = 0
+    while !r.is_eof() {
+        let (field, wire) = r.read_tag()?
+        if field == 1 {
+            expect_wire(wire, WIRE_VARINT)?
+            required_bytes = r.read_i64()?
+        } else if field == 2 {
+            expect_wire(wire, WIRE_VARINT)?
+            limit_bytes = r.read_i64()?
+        } else {
+            r.skip_field(wire)?
+        }
+    }
+    r.leave_sub(prev_end, sub_end)?
+    CapacityRange { required_bytes, limit_bytes }
+}
+
+pub fn encode_capacity_range(m: CapacityRange) -> Vec<u8> {
+    let w = PbWriter.with_capacity(24)
+    encode_capacity_range_into(mut w, m)
+    w.into_bytes()
+}
+
+pub fn decode_capacity_range(b: [u8]) -> CapacityRange fails { ProtoErr } {
+    let r = PbReader.from_slice(b)
+    let required_bytes: i64 = 0
+    let limit_bytes: i64 = 0
+    while !r.is_eof() {
+        let (field, wire) = r.read_tag()?
+        if field == 1 {
+            expect_wire(wire, WIRE_VARINT)?
+            required_bytes = r.read_i64()?
+        } else if field == 2 {
+            expect_wire(wire, WIRE_VARINT)?
+            limit_bytes = r.read_i64()?
+        } else {
+            r.skip_field(wire)?
+        }
+    }
+    CapacityRange { required_bytes, limit_bytes }
+}
+
+pub struct MountVolume {
+    pub fs_type: str
+    pub mount_flags: Vec<str>
+}
+
+pub enum VolumeAccessType {
+    None,
+    Block,
+    Mount { mount: MountVolume },
+}
+
+pub struct VolumeCapability {
+    pub access_type: VolumeAccessType
+    pub access_mode: i32
+}
+
+fn clone_mount_volume(m: MountVolume) -> MountVolume {
+    let flags: Vec<str> = Vec.with_capacity(m.mount_flags.len())
+    for i in 0..m.mount_flags.len() {
+        flags.push(m.mount_flags[i].clone())
+    }
+    MountVolume { fs_type: m.fs_type.clone(), mount_flags: flags }
+}
+
+fn clone_volume_capability(c: VolumeCapability) -> VolumeCapability {
+    let at = match c.access_type {
+        .None => VolumeAccessType.None,
+        .Block => VolumeAccessType.Block,
+        .Mount { mount } => VolumeAccessType.Mount { mount: clone_mount_volume(mount) },
+    }
+    VolumeCapability { access_type: at, access_mode: c.access_mode }
+}
+
+fn encode_volume_capability_into(mut w: PbWriter, m: VolumeCapability) {
+    match m.access_type {
+        .None => {}
+        .Block => {
+            w.write_msg(1, [])
+        }
+        .Mount { mount } => {
+            let mv = PbWriter.with_capacity(mount.fs_type.len() + 16)
+            if !mount.fs_type.is_empty() {
+                mv.write_str(1, mount.fs_type)
+            }
+            for i in 0..mount.mount_flags.len() {
+                mv.write_str(2, mount.mount_flags[i].clone())
+            }
+            w.write_msg(2, mv.view_of())
+        }
+    }
+    if m.access_mode != 0 {
+        let am = PbWriter.with_capacity(8)
+        am.write_i32(1, m.access_mode)
+        w.write_msg(3, am.view_of())
+    }
+}
+
+fn decode_mount_volume_sub(mut r: PbReader) -> MountVolume fails { ProtoErr } {
+    let (prev_end, sub_end) = r.enter_sub()?
+    let fs_type = ""
+    let mount_flags: Vec<str> = []
+    while !r.is_eof() {
+        let (field, wire) = r.read_tag()?
+        if field == 1 {
+            expect_wire(wire, WIRE_LEN)?
+            fs_type = r.read_str()?
+        } else if field == 2 {
+            expect_wire(wire, WIRE_LEN)?
+            mount_flags.push(r.read_str()?)
+        } else {
+            r.skip_field(wire)?
+        }
+    }
+    r.leave_sub(prev_end, sub_end)?
+    MountVolume { fs_type, mount_flags }
+}
+
+fn decode_volume_capability_sub(mut r: PbReader) -> VolumeCapability fails { ProtoErr } {
+    let (prev_end, sub_end) = r.enter_sub()?
+    let access_type: VolumeAccessType = .None
+    let access_mode: i32 = 0
+    while !r.is_eof() {
+        let (field, wire) = r.read_tag()?
+        if field == 1 {
+            expect_wire(wire, WIRE_LEN)?
+            let (p2, s2) = r.enter_sub()?
+            r.leave_sub(p2, s2)?
+            access_type = .Block
+        } else if field == 2 {
+            expect_wire(wire, WIRE_LEN)?
+            access_type = .Mount { mount: decode_mount_volume_sub(mut r)? }
+        } else if field == 3 {
+            expect_wire(wire, WIRE_LEN)?
+            let (p2, s2) = r.enter_sub()?
+            while !r.is_eof() {
+                let (f2, w2) = r.read_tag()?
+                if f2 == 1 {
+                    expect_wire(w2, WIRE_VARINT)?
+                    access_mode = r.read_i32()?
+                } else {
+                    r.skip_field(w2)?
+                }
+            }
+            r.leave_sub(p2, s2)?
+        } else {
+            r.skip_field(wire)?
+        }
+    }
+    r.leave_sub(prev_end, sub_end)?
+    VolumeCapability { access_type, access_mode }
+}
+
+pub fn encode_volume_capability(m: VolumeCapability) -> Vec<u8> {
+    let w = PbWriter.with_capacity(32)
+    encode_volume_capability_into(mut w, m)
+    w.into_bytes()
+}
+
+pub fn decode_volume_capability(b: [u8]) -> VolumeCapability fails { ProtoErr } {
+    let r = PbReader.from_slice(b)
+    let access_type: VolumeAccessType = .None
+    let access_mode: i32 = 0
+    while !r.is_eof() {
+        let (field, wire) = r.read_tag()?
+        if field == 1 {
+            expect_wire(wire, WIRE_LEN)?
+            let (p2, s2) = r.enter_sub()?
+            r.leave_sub(p2, s2)?
+            access_type = .Block
+        } else if field == 2 {
+            expect_wire(wire, WIRE_LEN)?
+            access_type = .Mount { mount: decode_mount_volume_sub(mut r)? }
+        } else if field == 3 {
+            expect_wire(wire, WIRE_LEN)?
+            let (p2, s2) = r.enter_sub()?
+            while !r.is_eof() {
+                let (f2, w2) = r.read_tag()?
+                if f2 == 1 {
+                    expect_wire(w2, WIRE_VARINT)?
+                    access_mode = r.read_i32()?
+                } else {
+                    r.skip_field(w2)?
+                }
+            }
+            r.leave_sub(p2, s2)?
+        } else {
+            r.skip_field(wire)?
+        }
+    }
+    VolumeCapability { access_type, access_mode }
+}
+
+pub enum VolumeContentSource {
+    Snapshot { snapshot_id: str },
+    Volume { volume_id: str },
+}
+
+fn encode_volume_content_source_into(mut w: PbWriter, m: VolumeContentSource) {
+    match m {
+        .Snapshot { snapshot_id } => {
+            let inner = PbWriter.with_capacity(snapshot_id.len() + 4)
+            if !snapshot_id.is_empty() {
+                inner.write_str(1, snapshot_id)
+            }
+            w.write_msg(1, inner.view_of())
+        }
+        .Volume { volume_id } => {
+            let inner = PbWriter.with_capacity(volume_id.len() + 4)
+            if !volume_id.is_empty() {
+                inner.write_str(1, volume_id)
+            }
+            w.write_msg(2, inner.view_of())
+        }
+    }
+}
+
+fn decode_volume_content_source_sub(mut r: PbReader) -> Option<VolumeContentSource> fails { ProtoErr } {
+    let (prev_end, sub_end) = r.enter_sub()?
+    let out: Option<VolumeContentSource> = .None
+    while !r.is_eof() {
+        let (field, wire) = r.read_tag()?
+        if field == 1 {
+            expect_wire(wire, WIRE_LEN)?
+            let (p2, s2) = r.enter_sub()?
+            let id = ""
+            while !r.is_eof() {
+                let (f2, w2) = r.read_tag()?
+                if f2 == 1 {
+                    expect_wire(w2, WIRE_LEN)?
+                    id = r.read_str()?
+                } else {
+                    r.skip_field(w2)?
+                }
+            }
+            r.leave_sub(p2, s2)?
+            out = .Some(.Snapshot { snapshot_id: id })
+        } else if field == 2 {
+            expect_wire(wire, WIRE_LEN)?
+            let (p2, s2) = r.enter_sub()?
+            let id = ""
+            while !r.is_eof() {
+                let (f2, w2) = r.read_tag()?
+                if f2 == 1 {
+                    expect_wire(w2, WIRE_LEN)?
+                    id = r.read_str()?
+                } else {
+                    r.skip_field(w2)?
+                }
+            }
+            r.leave_sub(p2, s2)?
+            out = .Some(.Volume { volume_id: id })
+        } else {
+            r.skip_field(wire)?
+        }
+    }
+    r.leave_sub(prev_end, sub_end)?
+    out
+}
+
+pub struct Volume {
+    pub capacity_bytes: i64
+    pub volume_id: str
+    pub volume_context: Vec<(str, str)>
+    pub content_source: Option<VolumeContentSource>
+}
+
+fn encode_volume_into(mut w: PbWriter, m: Volume) {
+    if m.capacity_bytes != 0 {
+        w.write_i64(1, m.capacity_bytes)
+    }
+    if !m.volume_id.is_empty() {
+        w.write_str(2, m.volume_id)
+    }
+    write_str_map(mut w, 3, m.volume_context)
+    if m.content_source is .Some(cs) {
+        let sub = PbWriter.with_capacity(32)
+        encode_volume_content_source_into(mut sub, cs)
+        w.write_msg(4, sub.view_of())
+    }
+}
+
+fn decode_volume_sub(mut r: PbReader) -> Volume fails { ProtoErr } {
+    let (prev_end, sub_end) = r.enter_sub()?
+    let capacity_bytes: i64 = 0
+    let volume_id = ""
+    let volume_context: Vec<(str, str)> = []
+    let content_source: Option<VolumeContentSource> = .None
+    while !r.is_eof() {
+        let (field, wire) = r.read_tag()?
+        if field == 1 {
+            expect_wire(wire, WIRE_VARINT)?
+            capacity_bytes = r.read_i64()?
+        } else if field == 2 {
+            expect_wire(wire, WIRE_LEN)?
+            volume_id = r.read_str()?
+        } else if field == 3 {
+            expect_wire(wire, WIRE_LEN)?
+            volume_context.push(r.read_map_entry()?)
+        } else if field == 4 {
+            expect_wire(wire, WIRE_LEN)?
+            content_source = decode_volume_content_source_sub(mut r)?
+        } else {
+            r.skip_field(wire)?
+        }
+    }
+    r.leave_sub(prev_end, sub_end)?
+    Volume { capacity_bytes, volume_id, volume_context, content_source }
+}
+
+pub fn encode_volume(m: Volume) -> Vec<u8> {
+    let w = PbWriter.with_capacity(64)
+    encode_volume_into(mut w, m)
+    w.into_bytes()
+}
+
+pub fn decode_volume(b: [u8]) -> Volume fails { ProtoErr } {
+    let r = PbReader.from_slice(b)
+    let capacity_bytes: i64 = 0
+    let volume_id = ""
+    let volume_context: Vec<(str, str)> = []
+    let content_source: Option<VolumeContentSource> = .None
+    while !r.is_eof() {
+        let (field, wire) = r.read_tag()?
+        if field == 1 {
+            expect_wire(wire, WIRE_VARINT)?
+            capacity_bytes = r.read_i64()?
+        } else if field == 2 {
+            expect_wire(wire, WIRE_LEN)?
+            volume_id = r.read_str()?
+        } else if field == 3 {
+            expect_wire(wire, WIRE_LEN)?
+            volume_context.push(r.read_map_entry()?)
+        } else if field == 4 {
+            expect_wire(wire, WIRE_LEN)?
+            content_source = decode_volume_content_source_sub(mut r)?
+        } else {
+            r.skip_field(wire)?
+        }
+    }
+    Volume { capacity_bytes, volume_id, volume_context, content_source }
+}
+
+pub struct Snapshot {
+    pub size_bytes: i64
+    pub snapshot_id: str
+    pub source_volume_id: str
+    pub creation_time_s: i64
+    pub ready_to_use: bool
+}
+
+fn encode_snapshot_into(mut w: PbWriter, m: Snapshot) {
+    if m.size_bytes != 0 {
+        w.write_i64(1, m.size_bytes)
+    }
+    if !m.snapshot_id.is_empty() {
+        w.write_str(2, m.snapshot_id)
+    }
+    if !m.source_volume_id.is_empty() {
+        w.write_str(3, m.source_volume_id)
+    }
+    if m.creation_time_s != 0 {
+        encode_timestamp_seconds(mut w, 4, m.creation_time_s)
+    }
+    if m.ready_to_use {
+        w.write_bool(5, true)
+    }
+}
+
+fn decode_snapshot_sub(mut r: PbReader) -> Snapshot fails { ProtoErr } {
+    let (prev_end, sub_end) = r.enter_sub()?
+    let size_bytes: i64 = 0
+    let snapshot_id = ""
+    let source_volume_id = ""
+    let creation_time_s: i64 = 0
+    let ready_to_use = false
+    while !r.is_eof() {
+        let (field, wire) = r.read_tag()?
+        if field == 1 {
+            expect_wire(wire, WIRE_VARINT)?
+            size_bytes = r.read_i64()?
+        } else if field == 2 {
+            expect_wire(wire, WIRE_LEN)?
+            snapshot_id = r.read_str()?
+        } else if field == 3 {
+            expect_wire(wire, WIRE_LEN)?
+            source_volume_id = r.read_str()?
+        } else if field == 4 {
+            expect_wire(wire, WIRE_LEN)?
+            creation_time_s = decode_timestamp_seconds(mut r)?
+        } else if field == 5 {
+            expect_wire(wire, WIRE_VARINT)?
+            ready_to_use = r.read_bool()?
+        } else {
+            r.skip_field(wire)?
+        }
+    }
+    r.leave_sub(prev_end, sub_end)?
+    Snapshot { size_bytes, snapshot_id, source_volume_id, creation_time_s, ready_to_use }
+}
+
+pub fn encode_snapshot(m: Snapshot) -> Vec<u8> {
+    let w = PbWriter.with_capacity(64)
+    encode_snapshot_into(mut w, m)
+    w.into_bytes()
+}
+
+pub fn decode_snapshot(b: [u8]) -> Snapshot fails { ProtoErr } {
+    let r = PbReader.from_slice(b)
+    let size_bytes: i64 = 0
+    let snapshot_id = ""
+    let source_volume_id = ""
+    let creation_time_s: i64 = 0
+    let ready_to_use = false
+    while !r.is_eof() {
+        let (field, wire) = r.read_tag()?
+        if field == 1 {
+            expect_wire(wire, WIRE_VARINT)?
+            size_bytes = r.read_i64()?
+        } else if field == 2 {
+            expect_wire(wire, WIRE_LEN)?
+            snapshot_id = r.read_str()?
+        } else if field == 3 {
+            expect_wire(wire, WIRE_LEN)?
+            source_volume_id = r.read_str()?
+        } else if field == 4 {
+            expect_wire(wire, WIRE_LEN)?
+            creation_time_s = decode_timestamp_seconds(mut r)?
+        } else if field == 5 {
+            expect_wire(wire, WIRE_VARINT)?
+            ready_to_use = r.read_bool()?
+        } else {
+            r.skip_field(wire)?
+        }
+    }
+    Snapshot { size_bytes, snapshot_id, source_volume_id, creation_time_s, ready_to_use }
+}
+
+// ============================================================================
+// Controller Service Messages
+// ============================================================================
+
+pub struct ControllerGetCapabilitiesResponse {
+    pub capabilities: Vec<i32>
+}
+
+pub fn encode_controller_get_capabilities_response(m: ControllerGetCapabilitiesResponse) -> Vec<u8> {
+    let w = PbWriter.with_capacity(m.capabilities.len() * 8)
+    for i in 0..m.capabilities.len() {
+        encode_rpc_type_cap(mut w, 1, m.capabilities[i])
+    }
+    w.into_bytes()
+}
+
+pub fn decode_controller_get_capabilities_response(b: [u8]) -> ControllerGetCapabilitiesResponse fails { ProtoErr } {
+    let r = PbReader.from_slice(b)
+    let capabilities: Vec<i32> = []
+    while !r.is_eof() {
+        let (field, wire) = r.read_tag()?
+        if field == 1 {
+            expect_wire(wire, WIRE_LEN)?
+            capabilities.push(decode_rpc_type_cap(mut r)?)
+        } else {
+            r.skip_field(wire)?
+        }
+    }
+    ControllerGetCapabilitiesResponse { capabilities }
+}
+
+pub struct CreateVolumeRequest {
+    pub name: str
+    pub capacity_range: Option<CapacityRange>
+    pub volume_capabilities: Vec<VolumeCapability>
+    pub parameters: Vec<(str, str)>
+    pub volume_content_source: Option<VolumeContentSource>
+}
+
+pub fn encode_create_volume_request(m: CreateVolumeRequest) -> Vec<u8> {
+    let w = PbWriter.with_capacity(128)
+    if !m.name.is_empty() {
+        w.write_str(1, m.name)
+    }
+    if m.capacity_range is .Some(cr) {
+        let sub = PbWriter.with_capacity(24)
+        encode_capacity_range_into(mut sub, cr)
+        w.write_msg(2, sub.view_of())
+    }
+    for i in 0..m.volume_capabilities.len() {
+        let sub = PbWriter.with_capacity(32)
+        encode_volume_capability_into(mut sub, clone_volume_capability(m.volume_capabilities[i]))
+        w.write_msg(3, sub.view_of())
+    }
+    write_str_map(mut w, 4, m.parameters)
+    if m.volume_content_source is .Some(cs) {
+        let sub = PbWriter.with_capacity(32)
+        encode_volume_content_source_into(mut sub, cs)
+        w.write_msg(6, sub.view_of())
+    }
+    w.into_bytes()
+}
+
+pub fn decode_create_volume_request(b: [u8]) -> CreateVolumeRequest fails { ProtoErr } {
+    let r = PbReader.from_slice(b)
+    let name = ""
+    let capacity_range: Option<CapacityRange> = .None
+    let volume_capabilities: Vec<VolumeCapability> = []
+    let parameters: Vec<(str, str)> = []
+    let volume_content_source: Option<VolumeContentSource> = .None
+    while !r.is_eof() {
+        let (field, wire) = r.read_tag()?
+        if field == 1 {
+            expect_wire(wire, WIRE_LEN)?
+            name = r.read_str()?
+        } else if field == 2 {
+            expect_wire(wire, WIRE_LEN)?
+            capacity_range = .Some(decode_capacity_range_sub(mut r)?)
+        } else if field == 3 {
+            expect_wire(wire, WIRE_LEN)?
+            volume_capabilities.push(decode_volume_capability_sub(mut r)?)
+        } else if field == 4 {
+            expect_wire(wire, WIRE_LEN)?
+            parameters.push(r.read_map_entry()?)
+        } else if field == 6 {
+            expect_wire(wire, WIRE_LEN)?
+            volume_content_source = decode_volume_content_source_sub(mut r)?
+        } else {
+            r.skip_field(wire)?
+        }
+    }
+    CreateVolumeRequest { name, capacity_range, volume_capabilities, parameters, volume_content_source }
+}
+
+pub struct CreateVolumeResponse {
+    pub volume: Option<Volume>
+}
+
+pub fn encode_create_volume_response(m: CreateVolumeResponse) -> Vec<u8> {
+    let w = PbWriter.with_capacity(64)
+    if m.volume is .Some(v) {
+        let sub = PbWriter.with_capacity(64)
+        encode_volume_into(mut sub, v)
+        w.write_msg(1, sub.view_of())
+    }
+    w.into_bytes()
+}
+
+pub fn decode_create_volume_response(b: [u8]) -> CreateVolumeResponse fails { ProtoErr } {
+    let r = PbReader.from_slice(b)
+    let volume: Option<Volume> = .None
+    while !r.is_eof() {
+        let (field, wire) = r.read_tag()?
+        if field == 1 {
+            expect_wire(wire, WIRE_LEN)?
+            volume = .Some(decode_volume_sub(mut r)?)
+        } else {
+            r.skip_field(wire)?
+        }
+    }
+    CreateVolumeResponse { volume }
+}
+
+pub struct DeleteVolumeRequest {
+    pub volume_id: str
+}
+
+pub fn encode_delete_volume_request(m: DeleteVolumeRequest) -> Vec<u8> {
+    let w = PbWriter.with_capacity(m.volume_id.len() + 8)
+    if !m.volume_id.is_empty() {
+        w.write_str(1, m.volume_id)
+    }
+    w.into_bytes()
+}
+
+pub fn decode_delete_volume_request(b: [u8]) -> DeleteVolumeRequest fails { ProtoErr } {
+    let r = PbReader.from_slice(b)
+    let volume_id = ""
+    while !r.is_eof() {
+        let (field, wire) = r.read_tag()?
+        if field == 1 {
+            expect_wire(wire, WIRE_LEN)?
+            volume_id = r.read_str()?
+        } else {
+            r.skip_field(wire)?
+        }
+    }
+    DeleteVolumeRequest { volume_id }
+}
+
+pub struct ControllerPublishVolumeRequest {
+    pub volume_id: str
+    pub node_id: str
+    pub volume_capability: Option<VolumeCapability>
+    pub readonly: bool
+    pub volume_context: Vec<(str, str)>
+}
+
+pub fn encode_controller_publish_volume_request(m: ControllerPublishVolumeRequest) -> Vec<u8> {
+    let w = PbWriter.with_capacity(96)
+    if !m.volume_id.is_empty() {
+        w.write_str(1, m.volume_id)
+    }
+    if !m.node_id.is_empty() {
+        w.write_str(2, m.node_id)
+    }
+    if m.volume_capability is .Some(vc) {
+        let sub = PbWriter.with_capacity(32)
+        encode_volume_capability_into(mut sub, vc)
+        w.write_msg(3, sub.view_of())
+    }
+    if m.readonly {
+        w.write_bool(4, true)
+    }
+    write_str_map(mut w, 6, m.volume_context)
+    w.into_bytes()
+}
+
+pub fn decode_controller_publish_volume_request(b: [u8]) -> ControllerPublishVolumeRequest fails { ProtoErr } {
+    let r = PbReader.from_slice(b)
+    let volume_id = ""
+    let node_id = ""
+    let volume_capability: Option<VolumeCapability> = .None
+    let readonly = false
+    let volume_context: Vec<(str, str)> = []
+    while !r.is_eof() {
+        let (field, wire) = r.read_tag()?
+        if field == 1 {
+            expect_wire(wire, WIRE_LEN)?
+            volume_id = r.read_str()?
+        } else if field == 2 {
+            expect_wire(wire, WIRE_LEN)?
+            node_id = r.read_str()?
+        } else if field == 3 {
+            expect_wire(wire, WIRE_LEN)?
+            volume_capability = .Some(decode_volume_capability_sub(mut r)?)
+        } else if field == 4 {
+            expect_wire(wire, WIRE_VARINT)?
+            readonly = r.read_bool()?
+        } else if field == 6 {
+            expect_wire(wire, WIRE_LEN)?
+            volume_context.push(r.read_map_entry()?)
+        } else {
+            r.skip_field(wire)?
+        }
+    }
+    ControllerPublishVolumeRequest { volume_id, node_id, volume_capability, readonly, volume_context }
+}
+
+pub struct ControllerPublishVolumeResponse {
+    pub publish_context: Vec<(str, str)>
+}
+
+pub fn encode_controller_publish_volume_response(m: ControllerPublishVolumeResponse) -> Vec<u8> {
+    let w = PbWriter.with_capacity(32)
+    write_str_map(mut w, 1, clone_str_pairs(m.publish_context))
+    w.into_bytes()
+}
+
+pub fn decode_controller_publish_volume_response(b: [u8]) -> ControllerPublishVolumeResponse fails { ProtoErr } {
+    let r = PbReader.from_slice(b)
+    let publish_context: Vec<(str, str)> = []
+    while !r.is_eof() {
+        let (field, wire) = r.read_tag()?
+        if field == 1 {
+            expect_wire(wire, WIRE_LEN)?
+            publish_context.push(r.read_map_entry()?)
+        } else {
+            r.skip_field(wire)?
+        }
+    }
+    ControllerPublishVolumeResponse { publish_context }
+}
+
+pub struct ControllerUnpublishVolumeRequest {
+    pub volume_id: str
+    pub node_id: str
+}
+
+pub fn encode_controller_unpublish_volume_request(m: ControllerUnpublishVolumeRequest) -> Vec<u8> {
+    let w = PbWriter.with_capacity(m.volume_id.len() + m.node_id.len() + 12)
+    if !m.volume_id.is_empty() {
+        w.write_str(1, m.volume_id)
+    }
+    if !m.node_id.is_empty() {
+        w.write_str(2, m.node_id)
+    }
+    w.into_bytes()
+}
+
+pub fn decode_controller_unpublish_volume_request(b: [u8]) -> ControllerUnpublishVolumeRequest fails { ProtoErr } {
+    let r = PbReader.from_slice(b)
+    let volume_id = ""
+    let node_id = ""
+    while !r.is_eof() {
+        let (field, wire) = r.read_tag()?
+        if field == 1 {
+            expect_wire(wire, WIRE_LEN)?
+            volume_id = r.read_str()?
+        } else if field == 2 {
+            expect_wire(wire, WIRE_LEN)?
+            node_id = r.read_str()?
+        } else {
+            r.skip_field(wire)?
+        }
+    }
+    ControllerUnpublishVolumeRequest { volume_id, node_id }
+}
+
+pub struct ValidateVolumeCapabilitiesRequest {
+    pub volume_id: str
+    pub volume_context: Vec<(str, str)>
+    pub volume_capabilities: Vec<VolumeCapability>
+    pub parameters: Vec<(str, str)>
+}
+
+pub fn encode_validate_volume_capabilities_request(m: ValidateVolumeCapabilitiesRequest) -> Vec<u8> {
+    let w = PbWriter.with_capacity(96)
+    if !m.volume_id.is_empty() {
+        w.write_str(1, m.volume_id)
+    }
+    write_str_map(mut w, 2, m.volume_context)
+    for i in 0..m.volume_capabilities.len() {
+        let sub = PbWriter.with_capacity(32)
+        encode_volume_capability_into(mut sub, clone_volume_capability(m.volume_capabilities[i]))
+        w.write_msg(3, sub.view_of())
+    }
+    write_str_map(mut w, 4, m.parameters)
+    w.into_bytes()
+}
+
+pub fn decode_validate_volume_capabilities_request(b: [u8]) -> ValidateVolumeCapabilitiesRequest fails { ProtoErr } {
+    let r = PbReader.from_slice(b)
+    let volume_id = ""
+    let volume_context: Vec<(str, str)> = []
+    let volume_capabilities: Vec<VolumeCapability> = []
+    let parameters: Vec<(str, str)> = []
+    while !r.is_eof() {
+        let (field, wire) = r.read_tag()?
+        if field == 1 {
+            expect_wire(wire, WIRE_LEN)?
+            volume_id = r.read_str()?
+        } else if field == 2 {
+            expect_wire(wire, WIRE_LEN)?
+            volume_context.push(r.read_map_entry()?)
+        } else if field == 3 {
+            expect_wire(wire, WIRE_LEN)?
+            volume_capabilities.push(decode_volume_capability_sub(mut r)?)
+        } else if field == 4 {
+            expect_wire(wire, WIRE_LEN)?
+            parameters.push(r.read_map_entry()?)
+        } else {
+            r.skip_field(wire)?
+        }
+    }
+    ValidateVolumeCapabilitiesRequest { volume_id, volume_context, volume_capabilities, parameters }
+}
+
+pub struct ValidateVolumeCapabilitiesConfirmed {
+    pub volume_context: Vec<(str, str)>
+    pub volume_capabilities: Vec<VolumeCapability>
+    pub parameters: Vec<(str, str)>
+}
+
+pub struct ValidateVolumeCapabilitiesResponse {
+    pub confirmed: Option<ValidateVolumeCapabilitiesConfirmed>
+    pub message: str
+}
+
+pub fn encode_validate_volume_capabilities_response(m: ValidateVolumeCapabilitiesResponse) -> Vec<u8> {
+    let w = PbWriter.with_capacity(64)
+    if m.confirmed is .Some(c) {
+        let sub = PbWriter.with_capacity(64)
+        write_str_map(mut sub, 1, c.volume_context)
+        for i in 0..c.volume_capabilities.len() {
+            let vc = PbWriter.with_capacity(32)
+            encode_volume_capability_into(mut vc, clone_volume_capability(c.volume_capabilities[i]))
+            sub.write_msg(2, vc.view_of())
+        }
+        write_str_map(mut sub, 3, c.parameters)
+        w.write_msg(1, sub.view_of())
+    }
+    if !m.message.is_empty() {
+        w.write_str(2, m.message)
+    }
+    w.into_bytes()
+}
+
+pub fn decode_validate_volume_capabilities_response(b: [u8]) -> ValidateVolumeCapabilitiesResponse fails { ProtoErr } {
+    let r = PbReader.from_slice(b)
+    let confirmed: Option<ValidateVolumeCapabilitiesConfirmed> = .None
+    let message = ""
+    while !r.is_eof() {
+        let (field, wire) = r.read_tag()?
+        if field == 1 {
+            expect_wire(wire, WIRE_LEN)?
+            let (p2, s2) = r.enter_sub()?
+            let volume_context: Vec<(str, str)> = []
+            let volume_capabilities: Vec<VolumeCapability> = []
+            let parameters: Vec<(str, str)> = []
+            while !r.is_eof() {
+                let (f2, w2) = r.read_tag()?
+                if f2 == 1 {
+                    expect_wire(w2, WIRE_LEN)?
+                    volume_context.push(r.read_map_entry()?)
+                } else if f2 == 2 {
+                    expect_wire(w2, WIRE_LEN)?
+                    volume_capabilities.push(decode_volume_capability_sub(mut r)?)
+                } else if f2 == 3 {
+                    expect_wire(w2, WIRE_LEN)?
+                    parameters.push(r.read_map_entry()?)
+                } else {
+                    r.skip_field(w2)?
+                }
+            }
+            r.leave_sub(p2, s2)?
+            confirmed = .Some(ValidateVolumeCapabilitiesConfirmed { volume_context, volume_capabilities, parameters })
+        } else if field == 2 {
+            expect_wire(wire, WIRE_LEN)?
+            message = r.read_str()?
+        } else {
+            r.skip_field(wire)?
+        }
+    }
+    ValidateVolumeCapabilitiesResponse { confirmed, message }
+}
+
+pub struct CreateSnapshotRequest {
+    pub source_volume_id: str
+    pub name: str
+    pub parameters: Vec<(str, str)>
+}
+
+pub fn encode_create_snapshot_request(m: CreateSnapshotRequest) -> Vec<u8> {
+    let w = PbWriter.with_capacity(64)
+    if !m.source_volume_id.is_empty() {
+        w.write_str(1, m.source_volume_id)
+    }
+    if !m.name.is_empty() {
+        w.write_str(2, m.name)
+    }
+    write_str_map(mut w, 4, m.parameters)
+    w.into_bytes()
+}
+
+pub fn decode_create_snapshot_request(b: [u8]) -> CreateSnapshotRequest fails { ProtoErr } {
+    let r = PbReader.from_slice(b)
+    let source_volume_id = ""
+    let name = ""
+    let parameters: Vec<(str, str)> = []
+    while !r.is_eof() {
+        let (field, wire) = r.read_tag()?
+        if field == 1 {
+            expect_wire(wire, WIRE_LEN)?
+            source_volume_id = r.read_str()?
+        } else if field == 2 {
+            expect_wire(wire, WIRE_LEN)?
+            name = r.read_str()?
+        } else if field == 4 {
+            expect_wire(wire, WIRE_LEN)?
+            parameters.push(r.read_map_entry()?)
+        } else {
+            r.skip_field(wire)?
+        }
+    }
+    CreateSnapshotRequest { source_volume_id, name, parameters }
+}
+
+pub struct CreateSnapshotResponse {
+    pub snapshot: Option<Snapshot>
+}
+
+pub fn encode_create_snapshot_response(m: CreateSnapshotResponse) -> Vec<u8> {
+    let w = PbWriter.with_capacity(64)
+    if m.snapshot is .Some(s) {
+        let sub = PbWriter.with_capacity(64)
+        encode_snapshot_into(mut sub, s)
+        w.write_msg(1, sub.view_of())
+    }
+    w.into_bytes()
+}
+
+pub fn decode_create_snapshot_response(b: [u8]) -> CreateSnapshotResponse fails { ProtoErr } {
+    let r = PbReader.from_slice(b)
+    let snapshot: Option<Snapshot> = .None
+    while !r.is_eof() {
+        let (field, wire) = r.read_tag()?
+        if field == 1 {
+            expect_wire(wire, WIRE_LEN)?
+            snapshot = .Some(decode_snapshot_sub(mut r)?)
+        } else {
+            r.skip_field(wire)?
+        }
+    }
+    CreateSnapshotResponse { snapshot }
+}
+
+pub struct DeleteSnapshotRequest {
+    pub snapshot_id: str
+}
+
+pub fn encode_delete_snapshot_request(m: DeleteSnapshotRequest) -> Vec<u8> {
+    let w = PbWriter.with_capacity(m.snapshot_id.len() + 8)
+    if !m.snapshot_id.is_empty() {
+        w.write_str(1, m.snapshot_id)
+    }
+    w.into_bytes()
+}
+
+pub fn decode_delete_snapshot_request(b: [u8]) -> DeleteSnapshotRequest fails { ProtoErr } {
+    let r = PbReader.from_slice(b)
+    let snapshot_id = ""
+    while !r.is_eof() {
+        let (field, wire) = r.read_tag()?
+        if field == 1 {
+            expect_wire(wire, WIRE_LEN)?
+            snapshot_id = r.read_str()?
+        } else {
+            r.skip_field(wire)?
+        }
+    }
+    DeleteSnapshotRequest { snapshot_id }
+}
+
+pub struct ControllerExpandVolumeRequest {
+    pub volume_id: str
+    pub capacity_range: Option<CapacityRange>
+    pub volume_capability: Option<VolumeCapability>
+}
+
+pub fn encode_controller_expand_volume_request(m: ControllerExpandVolumeRequest) -> Vec<u8> {
+    let w = PbWriter.with_capacity(64)
+    if !m.volume_id.is_empty() {
+        w.write_str(1, m.volume_id)
+    }
+    if m.capacity_range is .Some(cr) {
+        let sub = PbWriter.with_capacity(24)
+        encode_capacity_range_into(mut sub, cr)
+        w.write_msg(2, sub.view_of())
+    }
+    if m.volume_capability is .Some(vc) {
+        let sub = PbWriter.with_capacity(32)
+        encode_volume_capability_into(mut sub, vc)
+        w.write_msg(4, sub.view_of())
+    }
+    w.into_bytes()
+}
+
+pub fn decode_controller_expand_volume_request(b: [u8]) -> ControllerExpandVolumeRequest fails { ProtoErr } {
+    let r = PbReader.from_slice(b)
+    let volume_id = ""
+    let capacity_range: Option<CapacityRange> = .None
+    let volume_capability: Option<VolumeCapability> = .None
+    while !r.is_eof() {
+        let (field, wire) = r.read_tag()?
+        if field == 1 {
+            expect_wire(wire, WIRE_LEN)?
+            volume_id = r.read_str()?
+        } else if field == 2 {
+            expect_wire(wire, WIRE_LEN)?
+            capacity_range = .Some(decode_capacity_range_sub(mut r)?)
+        } else if field == 4 {
+            expect_wire(wire, WIRE_LEN)?
+            volume_capability = .Some(decode_volume_capability_sub(mut r)?)
+        } else {
+            r.skip_field(wire)?
+        }
+    }
+    ControllerExpandVolumeRequest { volume_id, capacity_range, volume_capability }
+}
+
+@derive(Copy, std.Show)
+pub struct ControllerExpandVolumeResponse {
+    pub capacity_bytes: i64
+    pub node_expansion_required: bool
+}
+
+pub fn encode_controller_expand_volume_response(m: ControllerExpandVolumeResponse) -> Vec<u8> {
+    let w = PbWriter.with_capacity(16)
+    if m.capacity_bytes != 0 {
+        w.write_i64(1, m.capacity_bytes)
+    }
+    if m.node_expansion_required {
+        w.write_bool(2, true)
+    }
+    w.into_bytes()
+}
+
+pub fn decode_controller_expand_volume_response(b: [u8]) -> ControllerExpandVolumeResponse fails { ProtoErr } {
+    let r = PbReader.from_slice(b)
+    let capacity_bytes: i64 = 0
+    let node_expansion_required = false
+    while !r.is_eof() {
+        let (field, wire) = r.read_tag()?
+        if field == 1 {
+            expect_wire(wire, WIRE_VARINT)?
+            capacity_bytes = r.read_i64()?
+        } else if field == 2 {
+            expect_wire(wire, WIRE_VARINT)?
+            node_expansion_required = r.read_bool()?
+        } else {
+            r.skip_field(wire)?
+        }
+    }
+    ControllerExpandVolumeResponse { capacity_bytes, node_expansion_required }
+}
+
+// ============================================================================
+// Node Service Messages
+// ============================================================================
+
+pub struct NodeGetCapabilitiesResponse {
+    pub capabilities: Vec<i32>
+}
+
+pub fn encode_node_get_capabilities_response(m: NodeGetCapabilitiesResponse) -> Vec<u8> {
+    let w = PbWriter.with_capacity(m.capabilities.len() * 8)
+    for i in 0..m.capabilities.len() {
+        encode_rpc_type_cap(mut w, 1, m.capabilities[i])
+    }
+    w.into_bytes()
+}
+
+pub fn decode_node_get_capabilities_response(b: [u8]) -> NodeGetCapabilitiesResponse fails { ProtoErr } {
+    let r = PbReader.from_slice(b)
+    let capabilities: Vec<i32> = []
+    while !r.is_eof() {
+        let (field, wire) = r.read_tag()?
+        if field == 1 {
+            expect_wire(wire, WIRE_LEN)?
+            capabilities.push(decode_rpc_type_cap(mut r)?)
+        } else {
+            r.skip_field(wire)?
+        }
+    }
+    NodeGetCapabilitiesResponse { capabilities }
+}
+
+pub struct NodeGetInfoResponse {
+    pub node_id: str
+    pub max_volumes_per_node: i64
+}
+
+pub fn encode_node_get_info_response(m: NodeGetInfoResponse) -> Vec<u8> {
+    let w = PbWriter.with_capacity(m.node_id.len() + 16)
+    if !m.node_id.is_empty() {
+        w.write_str(1, m.node_id)
+    }
+    if m.max_volumes_per_node != 0 {
+        w.write_i64(2, m.max_volumes_per_node)
+    }
+    w.into_bytes()
+}
+
+pub fn decode_node_get_info_response(b: [u8]) -> NodeGetInfoResponse fails { ProtoErr } {
+    let r = PbReader.from_slice(b)
+    let node_id = ""
+    let max_volumes_per_node: i64 = 0
+    while !r.is_eof() {
+        let (field, wire) = r.read_tag()?
+        if field == 1 {
+            expect_wire(wire, WIRE_LEN)?
+            node_id = r.read_str()?
+        } else if field == 2 {
+            expect_wire(wire, WIRE_VARINT)?
+            max_volumes_per_node = r.read_i64()?
+        } else {
+            r.skip_field(wire)?
+        }
+    }
+    NodeGetInfoResponse { node_id, max_volumes_per_node }
+}
+
+pub struct NodeStageVolumeRequest {
+    pub volume_id: str
+    pub publish_context: Vec<(str, str)>
+    pub staging_target_path: str
+    pub volume_capability: Option<VolumeCapability>
+    pub volume_context: Vec<(str, str)>
+}
+
+pub fn encode_node_stage_volume_request(m: NodeStageVolumeRequest) -> Vec<u8> {
+    let w = PbWriter.with_capacity(96)
+    if !m.volume_id.is_empty() {
+        w.write_str(1, m.volume_id)
+    }
+    write_str_map(mut w, 2, m.publish_context)
+    if !m.staging_target_path.is_empty() {
+        w.write_str(3, m.staging_target_path)
+    }
+    if m.volume_capability is .Some(vc) {
+        let sub = PbWriter.with_capacity(32)
+        encode_volume_capability_into(mut sub, vc)
+        w.write_msg(4, sub.view_of())
+    }
+    write_str_map(mut w, 6, m.volume_context)
+    w.into_bytes()
+}
+
+pub fn decode_node_stage_volume_request(b: [u8]) -> NodeStageVolumeRequest fails { ProtoErr } {
+    let r = PbReader.from_slice(b)
+    let volume_id = ""
+    let publish_context: Vec<(str, str)> = []
+    let staging_target_path = ""
+    let volume_capability: Option<VolumeCapability> = .None
+    let volume_context: Vec<(str, str)> = []
+    while !r.is_eof() {
+        let (field, wire) = r.read_tag()?
+        if field == 1 {
+            expect_wire(wire, WIRE_LEN)?
+            volume_id = r.read_str()?
+        } else if field == 2 {
+            expect_wire(wire, WIRE_LEN)?
+            publish_context.push(r.read_map_entry()?)
+        } else if field == 3 {
+            expect_wire(wire, WIRE_LEN)?
+            staging_target_path = r.read_str()?
+        } else if field == 4 {
+            expect_wire(wire, WIRE_LEN)?
+            volume_capability = .Some(decode_volume_capability_sub(mut r)?)
+        } else if field == 6 {
+            expect_wire(wire, WIRE_LEN)?
+            volume_context.push(r.read_map_entry()?)
+        } else {
+            r.skip_field(wire)?
+        }
+    }
+    NodeStageVolumeRequest { volume_id, publish_context, staging_target_path, volume_capability, volume_context }
+}
+
+pub struct NodeUnstageVolumeRequest {
+    pub volume_id: str
+    pub staging_target_path: str
+}
+
+pub fn encode_node_unstage_volume_request(m: NodeUnstageVolumeRequest) -> Vec<u8> {
+    let w = PbWriter.with_capacity(m.volume_id.len() + m.staging_target_path.len() + 12)
+    if !m.volume_id.is_empty() {
+        w.write_str(1, m.volume_id)
+    }
+    if !m.staging_target_path.is_empty() {
+        w.write_str(2, m.staging_target_path)
+    }
+    w.into_bytes()
+}
+
+pub fn decode_node_unstage_volume_request(b: [u8]) -> NodeUnstageVolumeRequest fails { ProtoErr } {
+    let r = PbReader.from_slice(b)
+    let volume_id = ""
+    let staging_target_path = ""
+    while !r.is_eof() {
+        let (field, wire) = r.read_tag()?
+        if field == 1 {
+            expect_wire(wire, WIRE_LEN)?
+            volume_id = r.read_str()?
+        } else if field == 2 {
+            expect_wire(wire, WIRE_LEN)?
+            staging_target_path = r.read_str()?
+        } else {
+            r.skip_field(wire)?
+        }
+    }
+    NodeUnstageVolumeRequest { volume_id, staging_target_path }
+}
+
+pub struct NodePublishVolumeRequest {
+    pub volume_id: str
+    pub publish_context: Vec<(str, str)>
+    pub staging_target_path: str
+    pub target_path: str
+    pub volume_capability: Option<VolumeCapability>
+    pub readonly: bool
+    pub volume_context: Vec<(str, str)>
+}
+
+pub fn encode_node_publish_volume_request(m: NodePublishVolumeRequest) -> Vec<u8> {
+    let w = PbWriter.with_capacity(128)
+    if !m.volume_id.is_empty() {
+        w.write_str(1, m.volume_id)
+    }
+    write_str_map(mut w, 2, m.publish_context)
+    if !m.staging_target_path.is_empty() {
+        w.write_str(3, m.staging_target_path)
+    }
+    if !m.target_path.is_empty() {
+        w.write_str(4, m.target_path)
+    }
+    if m.volume_capability is .Some(vc) {
+        let sub = PbWriter.with_capacity(32)
+        encode_volume_capability_into(mut sub, vc)
+        w.write_msg(5, sub.view_of())
+    }
+    if m.readonly {
+        w.write_bool(6, true)
+    }
+    write_str_map(mut w, 8, m.volume_context)
+    w.into_bytes()
+}
+
+pub fn decode_node_publish_volume_request(b: [u8]) -> NodePublishVolumeRequest fails { ProtoErr } {
+    let r = PbReader.from_slice(b)
+    let volume_id = ""
+    let publish_context: Vec<(str, str)> = []
+    let staging_target_path = ""
+    let target_path = ""
+    let volume_capability: Option<VolumeCapability> = .None
+    let readonly = false
+    let volume_context: Vec<(str, str)> = []
+    while !r.is_eof() {
+        let (field, wire) = r.read_tag()?
+        if field == 1 {
+            expect_wire(wire, WIRE_LEN)?
+            volume_id = r.read_str()?
+        } else if field == 2 {
+            expect_wire(wire, WIRE_LEN)?
+            publish_context.push(r.read_map_entry()?)
+        } else if field == 3 {
+            expect_wire(wire, WIRE_LEN)?
+            staging_target_path = r.read_str()?
+        } else if field == 4 {
+            expect_wire(wire, WIRE_LEN)?
+            target_path = r.read_str()?
+        } else if field == 5 {
+            expect_wire(wire, WIRE_LEN)?
+            volume_capability = .Some(decode_volume_capability_sub(mut r)?)
+        } else if field == 6 {
+            expect_wire(wire, WIRE_VARINT)?
+            readonly = r.read_bool()?
+        } else if field == 8 {
+            expect_wire(wire, WIRE_LEN)?
+            volume_context.push(r.read_map_entry()?)
+        } else {
+            r.skip_field(wire)?
+        }
+    }
+    NodePublishVolumeRequest { volume_id, publish_context, staging_target_path, target_path, volume_capability, readonly, volume_context }
+}
+
+pub struct NodeUnpublishVolumeRequest {
+    pub volume_id: str
+    pub target_path: str
+}
+
+pub fn encode_node_unpublish_volume_request(m: NodeUnpublishVolumeRequest) -> Vec<u8> {
+    let w = PbWriter.with_capacity(m.volume_id.len() + m.target_path.len() + 12)
+    if !m.volume_id.is_empty() {
+        w.write_str(1, m.volume_id)
+    }
+    if !m.target_path.is_empty() {
+        w.write_str(2, m.target_path)
+    }
+    w.into_bytes()
+}
+
+pub fn decode_node_unpublish_volume_request(b: [u8]) -> NodeUnpublishVolumeRequest fails { ProtoErr } {
+    let r = PbReader.from_slice(b)
+    let volume_id = ""
+    let target_path = ""
+    while !r.is_eof() {
+        let (field, wire) = r.read_tag()?
+        if field == 1 {
+            expect_wire(wire, WIRE_LEN)?
+            volume_id = r.read_str()?
+        } else if field == 2 {
+            expect_wire(wire, WIRE_LEN)?
+            target_path = r.read_str()?
+        } else {
+            r.skip_field(wire)?
+        }
+    }
+    NodeUnpublishVolumeRequest { volume_id, target_path }
+}
+
+pub struct NodeExpandVolumeRequest {
+    pub volume_id: str
+    pub volume_path: str
+    pub capacity_range: Option<CapacityRange>
+    pub staging_target_path: str
+    pub volume_capability: Option<VolumeCapability>
+}
+
+pub fn encode_node_expand_volume_request(m: NodeExpandVolumeRequest) -> Vec<u8> {
+    let w = PbWriter.with_capacity(96)
+    if !m.volume_id.is_empty() {
+        w.write_str(1, m.volume_id)
+    }
+    if !m.volume_path.is_empty() {
+        w.write_str(2, m.volume_path)
+    }
+    if m.capacity_range is .Some(cr) {
+        let sub = PbWriter.with_capacity(24)
+        encode_capacity_range_into(mut sub, cr)
+        w.write_msg(3, sub.view_of())
+    }
+    if !m.staging_target_path.is_empty() {
+        w.write_str(4, m.staging_target_path)
+    }
+    if m.volume_capability is .Some(vc) {
+        let sub = PbWriter.with_capacity(32)
+        encode_volume_capability_into(mut sub, vc)
+        w.write_msg(5, sub.view_of())
+    }
+    w.into_bytes()
+}
+
+pub fn decode_node_expand_volume_request(b: [u8]) -> NodeExpandVolumeRequest fails { ProtoErr } {
+    let r = PbReader.from_slice(b)
+    let volume_id = ""
+    let volume_path = ""
+    let capacity_range: Option<CapacityRange> = .None
+    let staging_target_path = ""
+    let volume_capability: Option<VolumeCapability> = .None
+    while !r.is_eof() {
+        let (field, wire) = r.read_tag()?
+        if field == 1 {
+            expect_wire(wire, WIRE_LEN)?
+            volume_id = r.read_str()?
+        } else if field == 2 {
+            expect_wire(wire, WIRE_LEN)?
+            volume_path = r.read_str()?
+        } else if field == 3 {
+            expect_wire(wire, WIRE_LEN)?
+            capacity_range = .Some(decode_capacity_range_sub(mut r)?)
+        } else if field == 4 {
+            expect_wire(wire, WIRE_LEN)?
+            staging_target_path = r.read_str()?
+        } else if field == 5 {
+            expect_wire(wire, WIRE_LEN)?
+            volume_capability = .Some(decode_volume_capability_sub(mut r)?)
+        } else {
+            r.skip_field(wire)?
+        }
+    }
+    NodeExpandVolumeRequest { volume_id, volume_path, capacity_range, staging_target_path, volume_capability }
+}
+
+@derive(Copy, std.Show)
+pub struct NodeExpandVolumeResponse {
+    pub capacity_bytes: i64
+}
+
+pub fn encode_node_expand_volume_response(m: NodeExpandVolumeResponse) -> Vec<u8> {
+    let w = PbWriter.with_capacity(12)
+    if m.capacity_bytes != 0 {
+        w.write_i64(1, m.capacity_bytes)
+    }
+    w.into_bytes()
+}
+
+pub fn decode_node_expand_volume_response(b: [u8]) -> NodeExpandVolumeResponse fails { ProtoErr } {
+    let r = PbReader.from_slice(b)
+    let capacity_bytes: i64 = 0
+    while !r.is_eof() {
+        let (field, wire) = r.read_tag()?
+        if field == 1 {
+            expect_wire(wire, WIRE_VARINT)?
+            capacity_bytes = r.read_i64()?
+        } else {
+            r.skip_field(wire)?
+        }
+    }
+    NodeExpandVolumeResponse { capacity_bytes }
+}
