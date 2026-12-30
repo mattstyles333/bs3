@@ -483,11 +483,11 @@ pub fn Volume.is_fenced(v: Volume) -> bool {
 
 /// Rejects new I/O once detach begins and increments the in-flight counter.
 priv fn volf_enter_io(v: Volume) fails { BlkErr } {
-    if (std.sync.Shared.with(v.detaching) { a => a.load(.Acquire) }) {
+    if (std.sync.Shared.with(v.detaching) { a => a.load(.SeqCst) }) {
         fail BlkErr { errno: EIO, msg: "volume is detaching" }
     }
-    std.sync.Shared.with(v.inflight_io) { a => { let _ = a.fetch_add(1u64, .AcqRel) } }
-    if (std.sync.Shared.with(v.detaching) { a => a.load(.Acquire) }) {
+    std.sync.Shared.with(v.inflight_io) { a => { let _ = a.fetch_add(1u64, .SeqCst) } }
+    if (std.sync.Shared.with(v.detaching) { a => a.load(.SeqCst) }) {
         std.sync.Shared.with(v.inflight_io) { a => { let _ = a.fetch_sub(1u64, .AcqRel) } }
         fail BlkErr { errno: EIO, msg: "volume is detaching" }
     }
@@ -683,51 +683,13 @@ priv fn volf_now_ms() -> Option<u64> needs { bs3blk.BootClock } {
     }
 }
 
-/// Fetcher layer backing `hydrate_chunks`: reads immutable committed chunks through
-/// RAM or S3 without touching the foreground NVMe slot or lease.
-priv layer volf_HydrateFetcher(
-    v: Volume,
-    stop: std.sync.Shared<std.sync.Atomic<bool>>,
-    req_timeout_ms: u64,
-): ChunkFetcher needs { base.Outbound, bs3blk.BootClock, std.sys.Clock } {
-    fn fetch_chunk(cid: ChunkId, chunk_bytes: u32) -> Option<Vec<u8>> {
-        if volf_hydrate_aborted(v, stop) {
-            return Option.None
-        }
-        if !valid_chunk_bytes(chunk_bytes) || chunk_bytes != v.state.chunk_bytes {
-            return Option.None
-        }
-        if cid.is_zero() {
-            return Option.None
-        }
-        let cached = v.state.ram_cache.get(cid, chunk_bytes)
-        match move cached {
-            .Some(buf) => Option.Some(move buf),
-            .None => {
-                let loaded: Result<Vec<u8>, BlkErr> = std.sync.Shared.with(v.store) { store =>
-                    try {
-                        Result.Ok(load_chunk(store, cid, chunk_bytes, req_timeout_ms)?)
-                    } catch {
-                        e => Result.Err(e),
-                    }
-                }
-                match loaded {
-                    .Ok(buf) => {
-                        let _ = v.state.ram_cache.put(cid, buf.clone())
-                        Option.Some(move buf)
-                    },
-                    .Err(_) => Option.None,
-                }
-            },
-        }
-    }
-}
-
 /// Warms the local NVMe read cache from the volume's committed manifest lineage.
 ///
 /// Walks `base_root` shards and the committed WAL overlay, collects unique committed
-/// `ChunkId`s, and calls `hydrate_chunks` (non-evicting `put_if_fits`). Stops early on
-/// the caller's `stop` flag, detach, or fencing and never fails foreground I/O.
+/// `ChunkId`s, and inserts each with non-evicting `put_if_fits` while holding the
+/// NVMe cache lock only for O(1) metadata checks (never across S3 I/O). Never writes
+/// `ram_cache`, stops early on the caller's `stop` flag, detach, fencing, or deadline,
+/// and never fails foreground I/O.
 pub fn Volume.hydrate_nvme(
     v: Volume,
     stop: std.sync.Shared<std.sync.Atomic<bool>>,
@@ -872,33 +834,115 @@ pub fn Volume.hydrate_nvme(
     if cids.is_empty() {
         return volf_hydrate_idle(0, false)
     }
-    let taken: Option<NvmeCache> = std.sync.Shared.with_mutex(v.state.nvme_cache) { mut slot =>
-        std.mem.replace(mut slot, .None)
-    }
-    let cache = match move taken {
-        .Some(c) => c,
-        .None => return volf_hydrate_idle(0, false),
-    }
-    let req_timeout_ms = if timeout_ms == 0 { DATA_HTTP_TIMEOUT_MS } else { std.num.min(timeout_ms, DATA_HTTP_TIMEOUT_MS) }
-    let stats: HydrateStats = provide { volf_HydrateFetcher(v, stop, req_timeout_ms) } {
-        std.sync.Shared.with(stop) { stop_atomic =>
-            hydrate_chunks(cache, cids, chunk_bytes, stop_atomic)
+    let out = HydrateStats { fetched: 0, skipped_cached: 0, failed: 0, stopped_early: false }
+    let cb_u64 = chunk_bytes.to_u64()
+    let i: u64 = 0
+    while i < cids.len() {
+        if volf_hydrate_aborted(v, stop) {
+            out.stopped_early = true
+            break
         }
+        let now = match volf_now_ms() {
+            .Some(n) => n,
+            .None => 0u64,
+        }
+        if now == 0 || now >= deadline_ms {
+            out.stopped_early = true
+            break
+        }
+        let cid = cids[i]
+        let probe: u64 = std.sync.Shared.with_mutex(v.state.nvme_cache) { mut slot =>
+            let taken: Option<NvmeCache> = std.mem.replace(mut slot, .None)
+            let .Some(c) = move taken else { return 0u64 }
+            let code: u64 = if c.contains(cid) {
+                1u64
+            } else if c.used_bytes() + cb_u64 > c.max_bytes() {
+                2u64
+            } else {
+                3u64
+            }
+            let old = std.mem.replace(mut slot, .Some(move c))
+            match move old {
+                .Some(x) => NvmeCache.close(move x),
+                .None => (),
+            }
+            code
+        }
+        if probe == 0 {
+            break
+        }
+        if probe == 1 {
+            out.skipped_cached += 1
+            i += 1
+            continue
+        }
+        if probe == 2 {
+            out.stopped_early = true
+            break
+        }
+        let rem = deadline_ms - now
+        let req_timeout = std.num.min(rem, DATA_HTTP_TIMEOUT_MS)
+        let loaded: Result<Vec<u8>, BlkErr> = std.sync.Shared.with(v.store) { store =>
+            try {
+                Result.Ok(load_chunk(store, cid, chunk_bytes, req_timeout)?)
+            } catch {
+                e => Result.Err(e),
+            }
+        }
+        let data = match loaded {
+            .Ok(buf) => buf,
+            .Err(_) => {
+                out.failed += 1
+                if volf_hydrate_aborted(v, stop) {
+                    out.stopped_early = true
+                    break
+                }
+                i += 1
+                continue
+            },
+        }
+        if volf_hydrate_aborted(v, stop) {
+            out.stopped_early = true
+            break
+        }
+        let put_code: u64 = std.sync.Shared.with_mutex(v.state.nvme_cache) { mut slot =>
+            let taken: Option<NvmeCache> = std.mem.replace(mut slot, .None)
+            let .Some(c) = move taken else { return 10u64 }
+            let stored = try { c.put_if_fits(cid, data.view_of())? } catch {
+                BlkErr { .. } => false,
+            }
+            let code: u64 = if stored {
+                1u64
+            } else if c.contains(cid) {
+                2u64
+            } else if c.used_bytes() + cb_u64 > c.max_bytes() {
+                3u64
+            } else {
+                4u64
+            }
+            let old = std.mem.replace(mut slot, .Some(move c))
+            match move old {
+                .Some(x) => NvmeCache.close(move x),
+                .None => (),
+            }
+            code
+        }
+        if put_code == 10 {
+            break
+        }
+        if put_code == 1 {
+            out.fetched += 1
+        } else if put_code == 2 {
+            out.skipped_cached += 1
+        } else if put_code == 3 {
+            out.stopped_early = true
+            break
+        } else {
+            out.failed += 1
+        }
+        i += 1
     }
-    let cache_slot: Option<NvmeCache> = .Some(move cache)
-    let old: Option<NvmeCache> = std.sync.Shared.with_mutex(v.state.nvme_cache) { mut slot =>
-        let incoming: Option<NvmeCache> = std.mem.replace(mut cache_slot, .None)
-        std.mem.replace(mut slot, move incoming)
-    }
-    match move old {
-        .Some(c) => NvmeCache.close(move c),
-        .None => (),
-    }
-    match move cache_slot {
-        .Some(c) => NvmeCache.close(move c),
-        .None => (),
-    }
-    stats
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -912,7 +956,7 @@ priv fn volf_wait_drained(v: Volume, timeout_ms: u64) -> bool needs { bs3blk.Boo
     }
     let have_clock = start > 0
     loop {
-        let n = std.sync.Shared.with(v.inflight_io) { a => a.load(.Acquire) }
+        let n = std.sync.Shared.with(v.inflight_io) { a => a.load(.SeqCst) }
         if n == 0 {
             return true
         }
@@ -942,9 +986,10 @@ priv fn volf_release_volume(
             .Some(p) => p,
             .None => return Result.Ok(()),
         }
+        let pin_timeout = if timeout_ms == 0 { volf_DEFAULT_TIMEOUT_MS } else { timeout_ms }
         let res: Result<(), BlkErr> = std.sync.Shared.with(v.store) { store =>
             try {
-                let _ = release_pin(store, pin, timeout_ms)?
+                let _ = release_pin(store, pin, pin_timeout)?
                 Result.Ok(())
             } catch {
                 e => Result.Err(e),
@@ -1002,7 +1047,7 @@ pub fn VolumeGuard.detach(
     timeout_ms: u64,
 ) -> () needs { base.Outbound, bs3blk.BootClock, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Threads } fails { BlkErr } {
     let VolumeGuard { watchdog } = move g
-    std.sync.Shared.with(v.detaching) { a => a.store(true, .Release) }
+    std.sync.Shared.with(v.detaching) { a => a.store(true, .SeqCst) }
     let drained = volf_wait_drained(v, timeout_ms)
     let res: Result<(), BlkErr> = if !drained {
         if !v.read_only {
@@ -1029,8 +1074,7 @@ pub fn VolumeGuard.detach(
 /// releases every handle. Leaves `holder` / pin state unchanged on S3.
 pub fn VolumeGuard.abort_and_close(move g: VolumeGuard, move v: Volume) needs { std.sys.Fs } {
     let VolumeGuard { watchdog } = move g
-    volf_stop_watchdog(move watchdog)
-    std.sync.Shared.with(v.detaching) { a => a.store(true, .Release) }
+    std.sync.Shared.with(v.detaching) { a => a.store(true, .SeqCst) }
     match v.rw_lease {
         .Some(l) => {
             l.request_stop()
@@ -1038,5 +1082,6 @@ pub fn VolumeGuard.abort_and_close(move g: VolumeGuard, move v: Volume) needs { 
         },
         .None => (),
     }
+    volf_stop_watchdog(move watchdog)
     Volume.close(move v)
 }
