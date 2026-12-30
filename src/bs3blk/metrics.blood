@@ -1,0 +1,704 @@
+namespace bs3blk
+
+/// Maximum HTTP request header bytes accepted by the metrics exporter.
+priv const bm_HTTP_MAX_HEADER: u64 = 8_192
+/// Per-connection read and write deadline in nanoseconds.
+priv const bm_HTTP_TIMEOUT_NS: u64 = 1_000_000_000
+/// Listener poll interval in nanoseconds so shutdown is immediate.
+priv const bm_POLL_TIMEOUT_NS: u64 = 100_000_000
+/// Poll token for the listening socket.
+priv const bm_TOKEN_LISTENER: u64 = 1
+/// Poll token for a single exporter connection.
+priv const bm_TOKEN_CONN: u64 = 2
+/// Maximum pending connections accepted per listener wakeup.
+priv const bm_ACCEPT_BATCH: u64 = 64
+
+/// Lock-free per-volume block I/O counters.
+///
+/// Every field is a `Shared<Atomic<u64>>`, so recording on the hot I/O path uses
+/// only relaxed atomic increments with no mutex. Additional handles come from
+/// `BlockMetrics.clone_handle`, and each handle must be released with
+/// `BlockMetrics.close`.
+pub struct BlockMetrics {
+    reads_total: std.sync.Shared<std.sync.Atomic<u64>>
+    writes_total: std.sync.Shared<std.sync.Atomic<u64>>
+    trims_total: std.sync.Shared<std.sync.Atomic<u64>>
+    write_zeroes_total: std.sync.Shared<std.sync.Atomic<u64>>
+    flushes_total: std.sync.Shared<std.sync.Atomic<u64>>
+    resizes_total: std.sync.Shared<std.sync.Atomic<u64>>
+    io_errors_total: std.sync.Shared<std.sync.Atomic<u64>>
+    bytes_read_total: std.sync.Shared<std.sync.Atomic<u64>>
+    bytes_written_total: std.sync.Shared<std.sync.Atomic<u64>>
+    read_latency_us_sum: std.sync.Shared<std.sync.Atomic<u64>>
+    write_latency_us_sum: std.sync.Shared<std.sync.Atomic<u64>>
+    flush_latency_us_sum: std.sync.Shared<std.sync.Atomic<u64>>
+    fenced_total: std.sync.Shared<std.sync.Atomic<u64>>
+}
+
+/// Point-in-time view of the lock-free block I/O counters.
+@derive(Copy, Eq, Show)
+pub struct BlockMetricsSnap {
+    pub reads_total: u64
+    pub writes_total: u64
+    pub trims_total: u64
+    pub write_zeroes_total: u64
+    pub flushes_total: u64
+    pub resizes_total: u64
+    pub io_errors_total: u64
+    pub bytes_read_total: u64
+    pub bytes_written_total: u64
+    pub read_latency_us_sum: u64
+    pub write_latency_us_sum: u64
+    pub flush_latency_us_sum: u64
+    pub fenced_total: u64
+}
+
+/// Point-in-time view of live volume geometry, dirty usage, caches, and lease TTL.
+@derive(Copy, Eq, Show)
+pub struct VolumeMetricsSnap {
+    pub size_bytes: u64
+    pub chunk_bytes: u32
+    pub read_only: bool
+    pub fenced: bool
+    pub dirty_entries: u64
+    pub dirty_bytes: u64
+    pub ram_hits: u64
+    pub ram_misses: u64
+    pub ram_used_bytes: u64
+    pub ram_max_bytes: u64
+    pub nvme_hits: u64
+    pub nvme_misses: u64
+    pub nvme_evictions: u64
+    pub nvme_used_bytes: u64
+    pub nvme_max_bytes: u64
+    pub lease_ttl_remaining_ms: u64
+}
+
+priv fn bm_new_counter() -> std.sync.Shared<std.sync.Atomic<u64>> {
+    std.sync.Shared.new_atomic<u64>(0)
+}
+
+/// Creates zeroed block I/O counters.
+pub fn BlockMetrics.new() -> BlockMetrics {
+    BlockMetrics {
+        reads_total: bm_new_counter(),
+        writes_total: bm_new_counter(),
+        trims_total: bm_new_counter(),
+        write_zeroes_total: bm_new_counter(),
+        flushes_total: bm_new_counter(),
+        resizes_total: bm_new_counter(),
+        io_errors_total: bm_new_counter(),
+        bytes_read_total: bm_new_counter(),
+        bytes_written_total: bm_new_counter(),
+        read_latency_us_sum: bm_new_counter(),
+        write_latency_us_sum: bm_new_counter(),
+        flush_latency_us_sum: bm_new_counter(),
+        fenced_total: bm_new_counter(),
+    }
+}
+
+/// Returns another handle to the same counters; the original stays usable.
+pub fn BlockMetrics.clone_handle(m: BlockMetrics) -> BlockMetrics {
+    BlockMetrics {
+        reads_total: std.sync.Shared.share(m.reads_total),
+        writes_total: std.sync.Shared.share(m.writes_total),
+        trims_total: std.sync.Shared.share(m.trims_total),
+        write_zeroes_total: std.sync.Shared.share(m.write_zeroes_total),
+        flushes_total: std.sync.Shared.share(m.flushes_total),
+        resizes_total: std.sync.Shared.share(m.resizes_total),
+        io_errors_total: std.sync.Shared.share(m.io_errors_total),
+        bytes_read_total: std.sync.Shared.share(m.bytes_read_total),
+        bytes_written_total: std.sync.Shared.share(m.bytes_written_total),
+        read_latency_us_sum: std.sync.Shared.share(m.read_latency_us_sum),
+        write_latency_us_sum: std.sync.Shared.share(m.write_latency_us_sum),
+        flush_latency_us_sum: std.sync.Shared.share(m.flush_latency_us_sum),
+        fenced_total: std.sync.Shared.share(m.fenced_total),
+    }
+}
+
+/// Releases one counter handle; the last handle frees every atomic.
+pub fn BlockMetrics.close(move m: BlockMetrics) {
+    let BlockMetrics {
+        reads_total,
+        writes_total,
+        trims_total,
+        write_zeroes_total,
+        flushes_total,
+        resizes_total,
+        io_errors_total,
+        bytes_read_total,
+        bytes_written_total,
+        read_latency_us_sum,
+        write_latency_us_sum,
+        flush_latency_us_sum,
+        fenced_total,
+    } = move m
+    std.sync.Shared.release_atomic(move reads_total)
+    std.sync.Shared.release_atomic(move writes_total)
+    std.sync.Shared.release_atomic(move trims_total)
+    std.sync.Shared.release_atomic(move write_zeroes_total)
+    std.sync.Shared.release_atomic(move flushes_total)
+    std.sync.Shared.release_atomic(move resizes_total)
+    std.sync.Shared.release_atomic(move io_errors_total)
+    std.sync.Shared.release_atomic(move bytes_read_total)
+    std.sync.Shared.release_atomic(move bytes_written_total)
+    std.sync.Shared.release_atomic(move read_latency_us_sum)
+    std.sync.Shared.release_atomic(move write_latency_us_sum)
+    std.sync.Shared.release_atomic(move flush_latency_us_sum)
+    std.sync.Shared.release_atomic(move fenced_total)
+}
+
+priv fn bm_add(c: std.sync.Shared<std.sync.Atomic<u64>>, delta: u64) {
+    if delta == 0 { return }
+    std.sync.Shared.with(c) { a => { let _ = a.fetch_add(delta, .Relaxed) } }
+}
+
+priv fn bm_inc(c: std.sync.Shared<std.sync.Atomic<u64>>) {
+    std.sync.Shared.with(c) { a => { let _ = a.fetch_add(1u64, .Relaxed) } }
+}
+
+priv fn bm_load(c: std.sync.Shared<std.sync.Atomic<u64>>) -> u64 {
+    std.sync.Shared.with(c) { a => a.load(.Relaxed) }
+}
+
+/// Records one read attempt, its byte count, latency, and failure.
+pub fn BlockMetrics.record_read(m: BlockMetrics, bytes: u64, latency_us: u64, ok: bool) {
+    bm_inc(m.reads_total)
+    bm_add(m.bytes_read_total, bytes)
+    bm_add(m.read_latency_us_sum, latency_us)
+    if !ok { bm_inc(m.io_errors_total) }
+}
+
+/// Records one write attempt, its byte count, latency, and failure.
+pub fn BlockMetrics.record_write(m: BlockMetrics, bytes: u64, latency_us: u64, ok: bool) {
+    bm_inc(m.writes_total)
+    bm_add(m.bytes_written_total, bytes)
+    bm_add(m.write_latency_us_sum, latency_us)
+    if !ok { bm_inc(m.io_errors_total) }
+}
+
+/// Records one trim attempt and failure.
+pub fn BlockMetrics.record_trim(m: BlockMetrics, ok: bool) {
+    bm_inc(m.trims_total)
+    if !ok { bm_inc(m.io_errors_total) }
+}
+
+/// Records one write-zeroes attempt and failure.
+pub fn BlockMetrics.record_write_zeroes(m: BlockMetrics, ok: bool) {
+    bm_inc(m.write_zeroes_total)
+    if !ok { bm_inc(m.io_errors_total) }
+}
+
+/// Records one flush attempt, its latency, and failure.
+pub fn BlockMetrics.record_flush(m: BlockMetrics, latency_us: u64, ok: bool) {
+    bm_inc(m.flushes_total)
+    bm_add(m.flush_latency_us_sum, latency_us)
+    if !ok { bm_inc(m.io_errors_total) }
+}
+
+/// Records one resize attempt and failure.
+pub fn BlockMetrics.record_resize(m: BlockMetrics, ok: bool) {
+    bm_inc(m.resizes_total)
+    if !ok { bm_inc(m.io_errors_total) }
+}
+
+/// Records one fencing event.
+pub fn BlockMetrics.record_fenced(m: BlockMetrics) {
+    bm_inc(m.fenced_total)
+}
+
+/// Loads every counter into a copyable snapshot.
+pub fn BlockMetrics.snapshot(m: BlockMetrics) -> BlockMetricsSnap {
+    BlockMetricsSnap {
+        reads_total: bm_load(m.reads_total),
+        writes_total: bm_load(m.writes_total),
+        trims_total: bm_load(m.trims_total),
+        write_zeroes_total: bm_load(m.write_zeroes_total),
+        flushes_total: bm_load(m.flushes_total),
+        resizes_total: bm_load(m.resizes_total),
+        io_errors_total: bm_load(m.io_errors_total),
+        bytes_read_total: bm_load(m.bytes_read_total),
+        bytes_written_total: bm_load(m.bytes_written_total),
+        read_latency_us_sum: bm_load(m.read_latency_us_sum),
+        write_latency_us_sum: bm_load(m.write_latency_us_sum),
+        flush_latency_us_sum: bm_load(m.flush_latency_us_sum),
+        fenced_total: bm_load(m.fenced_total),
+    }
+}
+
+priv fn bm_empty_nvme_stats() -> NvmeCacheStats {
+    NvmeCacheStats {
+        hits: 0,
+        misses: 0,
+        puts: 0,
+        evictions: 0,
+        corrupt_evictions: 0,
+        entries: 0,
+        used_bytes: 0,
+        max_bytes: 0,
+    }
+}
+
+/// Captures live volume geometry, dirty accounting, cache statistics, and the
+/// remaining RW lease TTL (`0` for read-only handles or expired leases).
+pub fn snapshot_volume_metrics(v: Volume) -> VolumeMetricsSnap needs { bs3blk.BootClock } {
+    let (dirty_entries, dirty_bytes, _dirty_seq, _durable_seq) = ChunkState.dirty_usage(v.state)
+    let ram = RamCache.stats(v.ram_cache)
+    let nvme = std.sync.Shared.with(v.state.nvme_cache) { opt =>
+        match opt {
+            .Some(c) => NvmeCache.stats(c),
+            .None => bm_empty_nvme_stats(),
+        }
+    }
+    let lease_ttl_remaining_ms: u64 = 0
+    match v.rw_lease {
+        .Some(l) => {
+            let deadline = RwLease.deadline_ms(l)
+            let now_res = try boottime_ms()
+            match now_res {
+                .Ok(now) => if deadline > now { lease_ttl_remaining_ms = deadline - now },
+                .Err(_) => (),
+            }
+        },
+        .None => (),
+    }
+    VolumeMetricsSnap {
+        size_bytes: Volume.size_bytes(v),
+        chunk_bytes: Volume.chunk_bytes(v),
+        read_only: Volume.is_read_only(v),
+        fenced: Volume.is_fenced(v),
+        dirty_entries,
+        dirty_bytes,
+        ram_hits: ram.hits,
+        ram_misses: ram.misses,
+        ram_used_bytes: ram.used_bytes,
+        ram_max_bytes: ram.max_bytes,
+        nvme_hits: nvme.hits,
+        nvme_misses: nvme.misses,
+        nvme_evictions: nvme.evictions,
+        nvme_used_bytes: nvme.used_bytes,
+        nvme_max_bytes: nvme.max_bytes,
+        lease_ttl_remaining_ms,
+    }
+}
+
+priv fn bm_prom_escape(s: str) -> str {
+    s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n")
+}
+
+priv fn bm_bool_u64(v: bool) -> u64 {
+    if v { 1 } else { 0 }
+}
+
+priv fn bm_prom_head(mut out: str, name: str, kind: str, help: str) {
+    out.push("# HELP ${name} ${help}\n# TYPE ${name} ${kind}\n")
+}
+
+priv fn bm_prom_sample(mut out: str, name: str, labels: str, extra: str, value: u64) {
+    if extra.is_empty() {
+        out.push("${name}{${labels}} ${value}\n")
+    } else {
+        out.push("${name}{${labels},${extra}} ${value}\n")
+    }
+}
+
+/// Renders the Prometheus text exposition format (`version=0.0.4`) for one
+/// block volume's counters and live gauges.
+pub fn render_prometheus_metrics(
+    volume: str,
+    driver: str,
+    io: BlockMetricsSnap,
+    vol: VolumeMetricsSnap,
+) -> str {
+    let labels = "volume=\"${bm_prom_escape(volume)}\",driver=\"${bm_prom_escape(driver)}\""
+    let out = ""
+    bm_prom_head(mut out, "bs3_block_io_ops_total", "counter", "Block I/O operations by operation")
+    bm_prom_sample(mut out, "bs3_block_io_ops_total", labels, "op=\"read\"", io.reads_total)
+    bm_prom_sample(mut out, "bs3_block_io_ops_total", labels, "op=\"write\"", io.writes_total)
+    bm_prom_sample(mut out, "bs3_block_io_ops_total", labels, "op=\"trim\"", io.trims_total)
+    bm_prom_sample(mut out, "bs3_block_io_ops_total", labels, "op=\"write_zeroes\"", io.write_zeroes_total)
+    bm_prom_sample(mut out, "bs3_block_io_ops_total", labels, "op=\"flush\"", io.flushes_total)
+    bm_prom_sample(mut out, "bs3_block_io_ops_total", labels, "op=\"resize\"", io.resizes_total)
+    bm_prom_head(mut out, "bs3_block_io_errors_total", "counter", "Block I/O operations that failed")
+    bm_prom_sample(mut out, "bs3_block_io_errors_total", labels, "", io.io_errors_total)
+    bm_prom_head(mut out, "bs3_block_io_bytes_total", "counter", "Block I/O bytes by direction")
+    bm_prom_sample(mut out, "bs3_block_io_bytes_total", labels, "direction=\"read\"", io.bytes_read_total)
+    bm_prom_sample(mut out, "bs3_block_io_bytes_total", labels, "direction=\"write\"", io.bytes_written_total)
+    bm_prom_head(mut out, "bs3_block_io_latency_microseconds_sum", "counter", "Total block I/O latency in microseconds by operation")
+    bm_prom_sample(mut out, "bs3_block_io_latency_microseconds_sum", labels, "op=\"read\"", io.read_latency_us_sum)
+    bm_prom_sample(mut out, "bs3_block_io_latency_microseconds_sum", labels, "op=\"write\"", io.write_latency_us_sum)
+    bm_prom_sample(mut out, "bs3_block_io_latency_microseconds_sum", labels, "op=\"flush\"", io.flush_latency_us_sum)
+    bm_prom_head(mut out, "bs3_block_fenced_total", "counter", "Times the block volume lease was fenced")
+    bm_prom_sample(mut out, "bs3_block_fenced_total", labels, "", io.fenced_total)
+    bm_prom_head(mut out, "bs3_block_volume_size_bytes", "gauge", "Block volume capacity in bytes")
+    bm_prom_sample(mut out, "bs3_block_volume_size_bytes", labels, "", vol.size_bytes)
+    bm_prom_head(mut out, "bs3_block_volume_read_only", "gauge", "1 if the block volume handle is read-only, 0 otherwise")
+    bm_prom_sample(mut out, "bs3_block_volume_read_only", labels, "", bm_bool_u64(vol.read_only))
+    bm_prom_head(mut out, "bs3_block_volume_fenced", "gauge", "1 if the block volume lease is fenced, 0 otherwise")
+    bm_prom_sample(mut out, "bs3_block_volume_fenced", labels, "", bm_bool_u64(vol.fenced))
+    bm_prom_head(mut out, "bs3_block_dirty_entries", "gauge", "Dirty chunk entries not yet flushed")
+    bm_prom_sample(mut out, "bs3_block_dirty_entries", labels, "", vol.dirty_entries)
+    bm_prom_head(mut out, "bs3_block_dirty_bytes", "gauge", "Dirty bytes not yet flushed")
+    bm_prom_sample(mut out, "bs3_block_dirty_bytes", labels, "", vol.dirty_bytes)
+    bm_prom_head(mut out, "bs3_block_ram_cache_hits_total", "counter", "RAM read-cache hits")
+    bm_prom_sample(mut out, "bs3_block_ram_cache_hits_total", labels, "", vol.ram_hits)
+    bm_prom_head(mut out, "bs3_block_ram_cache_misses_total", "counter", "RAM read-cache misses")
+    bm_prom_sample(mut out, "bs3_block_ram_cache_misses_total", labels, "", vol.ram_misses)
+    bm_prom_head(mut out, "bs3_block_ram_cache_used_bytes", "gauge", "RAM read-cache bytes in use")
+    bm_prom_sample(mut out, "bs3_block_ram_cache_used_bytes", labels, "", vol.ram_used_bytes)
+    bm_prom_head(mut out, "bs3_block_ram_cache_max_bytes", "gauge", "RAM read-cache maximum bytes")
+    bm_prom_sample(mut out, "bs3_block_ram_cache_max_bytes", labels, "", vol.ram_max_bytes)
+    bm_prom_head(mut out, "bs3_block_nvme_cache_hits_total", "counter", "NVMe read-cache hits")
+    bm_prom_sample(mut out, "bs3_block_nvme_cache_hits_total", labels, "", vol.nvme_hits)
+    bm_prom_head(mut out, "bs3_block_nvme_cache_misses_total", "counter", "NVMe read-cache misses")
+    bm_prom_sample(mut out, "bs3_block_nvme_cache_misses_total", labels, "", vol.nvme_misses)
+    bm_prom_head(mut out, "bs3_block_nvme_cache_evictions_total", "counter", "NVMe read-cache evictions")
+    bm_prom_sample(mut out, "bs3_block_nvme_cache_evictions_total", labels, "", vol.nvme_evictions)
+    bm_prom_head(mut out, "bs3_block_nvme_cache_used_bytes", "gauge", "NVMe read-cache bytes in use")
+    bm_prom_sample(mut out, "bs3_block_nvme_cache_used_bytes", labels, "", vol.nvme_used_bytes)
+    bm_prom_head(mut out, "bs3_block_nvme_cache_max_bytes", "gauge", "NVMe read-cache maximum bytes")
+    bm_prom_sample(mut out, "bs3_block_nvme_cache_max_bytes", labels, "", vol.nvme_max_bytes)
+    bm_prom_head(mut out, "bs3_block_lease_ttl_remaining_ms", "gauge", "Remaining RW lease TTL in milliseconds")
+    bm_prom_sample(mut out, "bs3_block_lease_ttl_remaining_ms", labels, "", vol.lease_ttl_remaining_ms)
+    out
+}
+
+priv fn bm_is_loopback(addr: std.sys.SocketAddr) -> bool {
+    match std.sys.SocketAddr.ip(addr) {
+        .V4(v4) => {
+            let o = std.sys.Ipv4Addr.octets(v4)
+            o[0] == 127
+        },
+        .V6(v6) => {
+            let o = std.sys.Ipv6Addr.octets(v6)
+            let zeros = true
+            for i in 0..15 {
+                if o[i] != 0 { zeros = false }
+            }
+            zeros && o[15] == 1
+        },
+    }
+}
+
+priv fn bm_close_poll(mut p: std.sys.Poller) needs { std.sys.Poll } {
+    let _ = match try std.sys.Poll.close(mut p) {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
+}
+
+priv fn bm_header_complete(bs: [u8]) -> bool {
+    let n = bs.len()
+    if n < 2 { return false }
+    let i: u64 = 0
+    while i + 3 < n {
+        if bs[i] == 13 && bs[i + 1] == 10 && bs[i + 2] == 13 && bs[i + 3] == 10 {
+            return true
+        }
+        i += 1
+    }
+    let j: u64 = 0
+    while j + 1 < n {
+        if bs[j] == 10 && bs[j + 1] == 10 {
+            return true
+        }
+        j += 1
+    }
+    false
+}
+
+priv fn bm_ct_eq(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    let diff: u64 = 0
+    let i: u64 = 0
+    while i < a.len() {
+        diff |= (a.byte(i) ^ b.byte(i)).to_u64()
+        i += 1
+    }
+    diff == 0
+}
+
+priv fn bm_header_value(head_text: str, want_lower: str) -> Option<str> {
+    let rows = head_text.split("\n")
+    let i: u64 = 1
+    while i < rows.len() {
+        let row = rows[i].trim()
+        if row.is_empty() {
+            i += 1
+            continue
+        }
+        let colon = row.find(":") ?? row.len()
+        if colon < row.len() {
+            let name = std.text.ascii_lower_str(row[..colon].trim())
+            if name == want_lower {
+                return .Some(row[colon + 1..].trim().clone())
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn bm_authorized(head_text: str, token: str) -> bool {
+    if token.is_empty() { return true }
+    let expected = "Bearer ${token}"
+    match bm_header_value(head_text, "authorization") {
+        .Some(v) => bm_ct_eq(v, expected),
+        .None => false,
+    }
+}
+
+priv fn bm_wire_response(status: u16, reason: str, headers: str, body: str) -> str {
+    "HTTP/1.1 ${status} ${reason}\r\n${headers}Content-Length: ${body.len()}\r\nConnection: close\r\n\r\n${body}"
+}
+
+priv fn bm_build_response(
+    head_text: str,
+    complete: bool,
+    token: str,
+    volume: str,
+    driver: str,
+    vol: Volume,
+    metrics: BlockMetrics,
+) -> str needs { bs3blk.BootClock } {
+    if !complete {
+        if head_text.is_empty() { return "" }
+        return bm_wire_response(400, "Bad Request", "Content-Type: text/plain; charset=utf-8\r\n", "bad request\n")
+    }
+    let rows = head_text.split("\n")
+    if rows.len() == 0 {
+        return bm_wire_response(400, "Bad Request", "Content-Type: text/plain; charset=utf-8\r\n", "bad request\n")
+    }
+    let first = rows[0].trim()
+    let parts = first.split(" ")
+    if parts.len() < 2 {
+        return bm_wire_response(400, "Bad Request", "Content-Type: text/plain; charset=utf-8\r\n", "bad request\n")
+    }
+    let method = parts[0].clone()
+    let target = parts[1].clone()
+    if method != "GET" {
+        return bm_wire_response(405, "Method Not Allowed", "Content-Type: text/plain; charset=utf-8\r\nAllow: GET\r\n", "method not allowed\n")
+    }
+    let q = target.find("?") ?? target.len()
+    let path = target[..q].clone()
+    if path == "/metrics" {
+        if !bm_authorized(head_text, token) {
+            return bm_wire_response(401, "Unauthorized", "Content-Type: text/plain; charset=utf-8\r\nWWW-Authenticate: Bearer\r\n", "unauthorized\n")
+        }
+        let io_snap = BlockMetrics.snapshot(metrics)
+        let vol_snap = snapshot_volume_metrics(vol)
+        let body = render_prometheus_metrics(volume, driver, io_snap, vol_snap)
+        return bm_wire_response(200, "OK", "Content-Type: text/plain; version=0.0.4; charset=utf-8\r\n", body)
+    }
+    if path == "/healthz" || path == "/livez" {
+        if Volume.is_fenced(vol) {
+            return bm_wire_response(503, "Service Unavailable", "Content-Type: text/plain; charset=utf-8\r\n", "fenced\n")
+        }
+        return bm_wire_response(200, "OK", "Content-Type: text/plain; charset=utf-8\r\n", "ok\n")
+    }
+    bm_wire_response(404, "Not Found", "Content-Type: text/plain; charset=utf-8\r\n", "not found\n")
+}
+
+priv fn bm_handle_connection(
+    fd_raw: i32,
+    token: str,
+    volume: str,
+    driver: str,
+    vol: Volume,
+    metrics: BlockMetrics,
+) needs { bs3blk.BootClock, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    defer std.sys.Net.close_quiet(std.os.from_raw(fd_raw))
+    let poll = match try std.sys.Poll.open() {
+        .Ok(p) => p,
+        .Err(_) => return,
+    }
+    let reg = try std.sys.Poll.register(mut poll, fd_raw, std.sys.Token { raw: bm_TOKEN_CONN }, std.sys.Interest.of(.Readable))
+    if reg is .Err(_) {
+        bm_close_poll(mut poll)
+        return
+    }
+    let req = std.bytes.Bytes.new()
+    let events: Vec<std.sys.PollEvent> = []
+    let deadline = std.sys.Clock.now() + bm_HTTP_TIMEOUT_NS
+    let complete = false
+    let broken = false
+    while !complete && !broken {
+        let now = std.sys.Clock.now()
+        if now >= deadline {
+            broken = true
+            break
+        }
+        let waited = try std.sys.Poll.wait(mut poll, mut events, .Some(deadline - now))
+        let ready = match waited {
+            .Ok(n) => n,
+            .Err(_) => 0u64,
+        }
+        if ready == 0 {
+            if now >= deadline {
+                broken = true
+                break
+            }
+            continue
+        }
+        let room = bm_HTTP_MAX_HEADER - req.len()
+        if room == 0 {
+            broken = true
+            break
+        }
+        let f = std.os.from_raw(fd_raw)
+        let got = try std.sys.Net.recv_upto(f, mut req, room)
+        let _ = std.os.into_raw(move f)
+        match got {
+            .Ok(0) => {
+                broken = true
+                break
+            },
+            .Ok(_) => {
+                if req.len() >= bm_HTTP_MAX_HEADER {
+                    broken = true
+                    break
+                }
+                if bm_header_complete(req.view_of()) {
+                    complete = true
+                }
+            },
+            .Err(e) => {
+                if !(e.kind is .WouldBlock) {
+                    broken = true
+                    break
+                }
+            },
+        }
+    }
+    let head_text = std.text.from_utf8_lossy(req.view_of())
+    let wire = bm_build_response(head_text, complete && !broken, token, volume, driver, vol, metrics)
+    if !wire.is_empty() {
+        let modified = match try std.sys.Poll.modify(mut poll, fd_raw, std.sys.Token { raw: bm_TOKEN_CONN }, std.sys.Interest.of(.Writable)) {
+            .Ok(_) => true,
+            .Err(_) => false,
+        }
+        if modified {
+            let resp = std.bytes.Bytes.new()
+            resp.push_str(wire)
+            let sent: u64 = 0
+            let send_deadline = std.sys.Clock.now() + bm_HTTP_TIMEOUT_NS
+            while sent < resp.len() {
+                let f = std.os.from_raw(fd_raw)
+                let wrote = try std.sys.Net.send_from(f, resp, sent)
+                let _ = std.os.into_raw(move f)
+                match wrote {
+                    .Ok(0) => break,
+                    .Ok(n) => sent += n,
+                    .Err(e) => {
+                        if !(e.kind is .WouldBlock) {
+                            break
+                        }
+                        let now = std.sys.Clock.now()
+                        if now >= send_deadline {
+                            break
+                        }
+                        let waited = try std.sys.Poll.wait(mut poll, mut events, .Some(send_deadline - now))
+                        let ready = match waited {
+                            .Ok(n) => n,
+                            .Err(_) => 0u64,
+                        }
+                        if ready == 0 {
+                            break
+                        }
+                    },
+                }
+            }
+        }
+    }
+    bm_close_poll(mut poll)
+}
+
+/// Serves Prometheus `/metrics` and health (`/healthz`, `/livez`) over plain
+/// HTTP on a loopback-only listener until `stop` becomes true.
+///
+/// `/metrics` requires `Authorization: Bearer <token>` when `token` is not
+/// empty (constant-time compare, `401` otherwise). Health endpoints answer
+/// `200` while the volume is not fenced and `503` once it is fenced, so a
+/// Kubernetes liveness probe fails on lease loss. Every response closes its
+/// connection, request headers are capped at 8 KiB, and each connection has a
+/// 1 s deadline. The listener is polled with a 100 ms timeout so `stop` exits
+/// immediately. Never wraps the socket in TLS: terminate TLS at Caddy or an
+/// edge proxy.
+pub fn serve_metrics_loop(
+    addr: std.sys.SocketAddr,
+    token: str,
+    volume: str,
+    driver: str,
+    vol: Volume,
+    metrics: BlockMetrics,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+) -> Result<(), BlkErr> needs { bs3blk.BootClock, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if !bm_is_loopback(addr) {
+        return Result.Err(BlkErr { errno: EINVAL, msg: "metrics listener must bind a loopback address" })
+    }
+    let listen_res = try std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true, backlog: 16 })
+    let listener_fd = match listen_res {
+        .Ok(fd) => fd,
+        .Err(_) => return Result.Err(BlkErr { errno: EIO, msg: "metrics listen failed" }),
+    }
+    let listener = std.os.into_raw(move listener_fd)
+    defer std.sys.Net.close_quiet(std.os.from_raw(listener))
+    let lf = std.os.from_raw(listener)
+    let nb = try std.sys.Net.set_nonblocking(lf, true)
+    let _ = std.os.into_raw(move lf)
+    if nb is .Err(_) {
+        return Result.Err(BlkErr { errno: EIO, msg: "metrics listener nonblocking failed" })
+    }
+    let poll = match try std.sys.Poll.open() {
+        .Ok(p) => p,
+        .Err(_) => return Result.Err(BlkErr { errno: EIO, msg: "metrics poll open failed" }),
+    }
+    let reg = try std.sys.Poll.register(mut poll, listener, std.sys.Token { raw: bm_TOKEN_LISTENER }, std.sys.Interest.of(.Readable))
+    if reg is .Err(_) {
+        bm_close_poll(mut poll)
+        return Result.Err(BlkErr { errno: EIO, msg: "metrics poll register failed" })
+    }
+    let events: Vec<std.sys.PollEvent> = []
+    let failed = false
+    while true {
+        let stopped = std.sync.Shared.with(stop) { a => a.load(.Acquire) }
+        if stopped { break }
+        let wait_res = try std.sys.Poll.wait(mut poll, mut events, .Some(bm_POLL_TIMEOUT_NS))
+        let ready = match wait_res {
+            .Ok(n) => n,
+            .Err(_) => {
+                failed = true
+                0u64
+            },
+        }
+        if failed { break }
+        if ready == 0 { continue }
+        for e in events {
+            if e.token.raw != bm_TOKEN_LISTENER { continue }
+            if !(e.readable || e.hangup || e.error) { continue }
+            let accepted: u64 = 0
+            while accepted < bm_ACCEPT_BATCH {
+                let lf2 = std.os.from_raw(listener)
+                let acc = try std.sys.Net.accept_nonblocking(lf2)
+                let _ = std.os.into_raw(move lf2)
+                match acc {
+                    .Ok(cfd) => {
+                        let raw_conn = std.os.into_raw(move cfd)
+                        bm_handle_connection(raw_conn, token, volume, driver, vol, metrics)
+                        accepted += 1
+                    },
+                    .Err(_) => break,
+                }
+            }
+        }
+    }
+    let _ = match try std.sys.Poll.deregister(mut poll, listener) {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
+    bm_close_poll(mut poll)
+    if failed {
+        return Result.Err(BlkErr { errno: EIO, msg: "metrics poll failed" })
+    }
+    Result.Ok(())
+}
