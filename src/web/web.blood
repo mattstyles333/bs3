@@ -315,9 +315,19 @@ priv fn Web.turn(mut w: Web, mut poll: std.sys.Poller, i: u64, mut out: base.Out
                 // along with the bytes, `ready` keeps `ending`.
                 if n < want && !w.conns[i].ending { w.conns[i].readable = false }
                 if whole {
-                    match w.conns[i].flow.feed_owned(std.bytes.Bytes.into_vec(move got)) {
-                        .Some(back) => w.keep_buf(move back),
-                        .None => {}
+                    let buf = std.bytes.Bytes.into_vec(move got)
+                    if n * 2 < buf.cap() && buf.cap() > 4096 {
+                        let data = base.copy_of(buf.view_of())
+                        w.keep_buf(move buf)
+                        match w.conns[i].flow.feed_owned(move data) {
+                            .Some(back) => w.keep_buf(move back),
+                            .None => {}
+                        }
+                    } else {
+                        match w.conns[i].flow.feed_owned(move buf) {
+                            .Some(back) => w.keep_buf(move back),
+                            .None => {}
+                        }
                     }
                 } else {
                     w.conns[i].flow.feed_view(got.view_of())
