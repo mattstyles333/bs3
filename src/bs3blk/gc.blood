@@ -1,0 +1,796 @@
+namespace bs3blk
+
+/// Options controlling one coordinated offline mark-and-sweep GC pass.
+pub struct GcOptions {
+    pub holder: str
+    pub dry_run: bool
+    pub reconcile_stale: bool
+    pub takeover_gc: bool
+    pub confirm_prior_gc_stopped: bool
+    pub timeout_ms: u64
+}
+
+/// Summary of one coordinated offline GC pass.
+pub struct GcReport {
+    pub gc_epoch: u64
+    pub dry_run: bool
+    pub reconciled_ops: u64
+    pub marked_roots: u64
+    pub marked_shards: u64
+    pub marked_wals: u64
+    pub marked_chunks: u64
+    pub swept_roots: u64
+    pub swept_shards: u64
+    pub swept_wals: u64
+    pub swept_chunks: u64
+    pub swept_bytes: u64
+}
+
+priv const gc_DELETE_RECHECK_EVERY: u64 = 64
+priv const gc_UNLOCK_TIMEOUT_MS: u64 = HEAD_HTTP_TIMEOUT_MS
+
+priv struct gc_Lock {
+    epoch: u64
+    etag: str
+}
+
+priv struct gc_MarkRoot {
+    base_root: str
+    vol_uuid: Uuid128
+    wal_epoch: u64
+    wal_tail: Vec<WalRef>
+    size_bytes: u64
+    chunk_bytes: u32
+}
+
+priv struct gc_MarkSet {
+    roots: Map<str, (u64, u32)>
+    shards: Map<str, u32>
+    wals: Map<str, u64>
+    chunks: Set<str>
+}
+
+@derive(Copy)
+priv struct gc_SweepState {
+    deletes_since_check: u64
+}
+
+priv fn gc_deadline_from(timeout_ms: u64) -> u64 needs { bs3blk.BootClock } fails { BlkErr } {
+    if timeout_ms == 0 {
+        fail BlkErr { errno: EINVAL, msg: "timeout_ms must be positive" }
+    }
+    let now = boottime_ms()?
+    if timeout_ms > std.u64.MAX - now {
+        fail BlkErr { errno: EINVAL, msg: "GC deadline overflow" }
+    }
+    now + timeout_ms
+}
+
+priv fn gc_remaining_ms(deadline_ms: u64) -> u64 needs { bs3blk.BootClock } fails { BlkErr } {
+    let now = boottime_ms()?
+    if now >= deadline_ms {
+        fail BlkErr { errno: EIO, msg: "GC deadline exceeded" }
+    }
+    deadline_ms - now
+}
+
+priv fn gc_cas_budget(deadline_ms: u64) -> CasBudget {
+    CasBudget {
+        deadline_ms,
+        max_retry_window_ms: 6_000,
+        per_req_timeout_ms: HEAD_HTTP_TIMEOUT_MS,
+    }
+}
+
+priv fn gc_wall_ms() -> u64 needs { std.sys.Clock } {
+    (std.sys.Clock.wall().ns / 1_000_000).to_u64()
+}
+
+priv fn gc_copy_pending_ops(ops: [PendingOp]) -> Vec<PendingOp> {
+    let out: Vec<PendingOp> = Vec.with_capacity(ops.len())
+    let i: u64 = 0
+    while i < ops.len() {
+        out.push(ops[i].clone())
+        i += 1
+    }
+    out
+}
+
+priv fn gc_copy_wal_tail(tail: [WalRef]) -> Vec<WalRef> {
+    let out: Vec<WalRef> = Vec.with_capacity(tail.len())
+    let i: u64 = 0
+    while i < tail.len() {
+        out.push(tail[i])
+        i += 1
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// `root.json` GC lock acquisition, ownership checks, and clean unlock.
+// ---------------------------------------------------------------------------
+
+priv fn gc_acquire_lock(
+    store: Store,
+    holder: str,
+    takeover_gc: bool,
+    confirm_prior_gc_stopped: bool,
+    deadline_ms: u64,
+) -> gc_Lock needs { base.Outbound, bs3blk.BootClock, std.sys.Clock, std.sys.Random } fails { BlkErr } {
+    let none: Option<std.sync.Shared<std.sync.Atomic<bool>>> = Option.None
+    defer match move none {
+        .None => (),
+        .Some(f) => std.sync.Shared.release(move f),
+    }
+    let rs = load_or_init_root_doc(store, gc_remaining_ms(deadline_ms)?)?
+    if rs.doc.gc_state == "locked" {
+        if !takeover_gc || !confirm_prior_gc_stopped {
+            fail BlkErr { errno: EBUSY, msg: "root.json is locked by another GC collector" }
+        }
+    } else if rs.doc.gc_state != "idle" {
+        fail BlkErr { errno: EIO, msg: "unexpected root.json gc_state" }
+    }
+    if rs.doc.gc_epoch == std.u64.MAX {
+        fail BlkErr { errno: EIO, msg: "root.json gc_epoch overflow" }
+    }
+    let new_epoch = rs.doc.gc_epoch + 1
+    let new_cid = rand_commit_id()
+    let new_doc = RootDoc {
+        format: FORMAT_VERSION,
+        gc_state: "locked",
+        gc_epoch: new_epoch,
+        gc_holder: holder.clone(),
+        gc_commit_id: new_cid.clone(),
+        pending_ops: gc_copy_pending_ops(rs.doc.pending_ops.view_of()),
+    }
+    let expected = CasMatch.RootDoc {
+        gc_epoch: new_epoch,
+        gc_state: "locked",
+        gc_holder: holder.clone(),
+        gc_commit_id: new_cid.clone(),
+        op: .None,
+        expect_op_present: false,
+    }
+    let body = encode_root_doc(new_doc)
+    let budget = gc_cas_budget(deadline_ms)
+    let outcome = cas_put_if_match(store, "root.json", rs.etag, body, new_cid, budget, none, expected)?
+    match outcome {
+        .Committed { etag, .. } => gc_Lock { epoch: new_epoch, etag },
+        .Conflict => fail BlkErr { errno: EBUSY, msg: "root.json changed while acquiring GC lock" },
+        .Rejected { errno, msg, .. } => fail BlkErr { errno: if errno == 0 { EIO } else { errno }, msg },
+        .Uncertain { msg } => fail BlkErr { errno: EIO, msg },
+    }
+}
+
+priv fn gc_load_owned(
+    store: Store,
+    epoch: u64,
+    holder: str,
+    deadline_ms: u64,
+) -> RootState needs { base.Outbound, bs3blk.BootClock, std.sys.Clock } fails { BlkErr } {
+    let loaded = load_root_doc(store, gc_remaining_ms(deadline_ms)?)?
+    let rs = match loaded {
+        .Some(v) => v,
+        .None => fail BlkErr { errno: EIO, msg: "root.json missing during GC" },
+    }
+    if rs.doc.gc_state != "locked" || rs.doc.gc_epoch != epoch || rs.doc.gc_holder != holder {
+        fail BlkErr { errno: EBUSY, msg: "root.json GC lock ownership lost" }
+    }
+    rs
+}
+
+priv fn gc_verify_owned_for_sweep(
+    store: Store,
+    epoch: u64,
+    holder: str,
+    deadline_ms: u64,
+) -> () needs { base.Outbound, bs3blk.BootClock, std.sys.Clock } fails { BlkErr } {
+    let rs = gc_load_owned(store, epoch, holder, deadline_ms)?
+    if !rs.doc.pending_ops.is_empty() {
+        fail BlkErr { errno: EBUSY, msg: "pending_ops not empty before sweep" }
+    }
+}
+
+priv fn gc_try_unlock(
+    store: Store,
+    epoch: u64,
+    holder: str,
+    timeout_ms: u64,
+) -> bool needs { base.Outbound, bs3blk.BootClock, std.sys.Clock, std.sys.Random } fails { BlkErr } {
+    let none: Option<std.sync.Shared<std.sync.Atomic<bool>>> = Option.None
+    defer match move none {
+        .None => (),
+        .Some(f) => std.sync.Shared.release(move f),
+    }
+    let deadline_ms = gc_deadline_from(timeout_ms)?
+    let loaded = load_root_doc(store, gc_remaining_ms(deadline_ms)?)?
+    let rs = match loaded {
+        .Some(v) => v,
+        .None => return false,
+    }
+    if rs.doc.gc_state != "locked" || rs.doc.gc_epoch != epoch || rs.doc.gc_holder != holder {
+        return false
+    }
+    let new_cid = rand_commit_id()
+    let new_doc = RootDoc {
+        format: FORMAT_VERSION,
+        gc_state: "idle",
+        gc_epoch: rs.doc.gc_epoch,
+        gc_holder: "",
+        gc_commit_id: new_cid.clone(),
+        pending_ops: gc_copy_pending_ops(rs.doc.pending_ops.view_of()),
+    }
+    let expected = CasMatch.RootDoc {
+        gc_epoch: epoch,
+        gc_state: "idle",
+        gc_holder: "",
+        gc_commit_id: new_cid.clone(),
+        op: .None,
+        expect_op_present: false,
+    }
+    let body = encode_root_doc(new_doc)
+    let budget = gc_cas_budget(deadline_ms)
+    let outcome = cas_put_if_match(store, "root.json", rs.etag, body, new_cid, budget, none, expected)?
+    match outcome {
+        .Committed { .. } => true,
+        .Conflict => false,
+        .Rejected { errno, msg, .. } => fail BlkErr { errno: if errno == 0 { EIO } else { errno }, msg },
+        .Uncertain { msg } => fail BlkErr { errno: EIO, msg },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Metadata discovery: names, pins, volume heads, and snapshots.
+// ---------------------------------------------------------------------------
+
+priv fn gc_fetch(store: Store, key: str, deadline_ms: u64) -> Vec<u8> needs { base.Outbound, bs3blk.BootClock, std.sys.Clock } fails { BlkErr } {
+    let rem = gc_remaining_ms(deadline_ms)?
+    let got = try { store.get(key, rem)? } catch {
+        BlkErr { msg, .. } => fail BlkErr { errno: EIO, msg },
+    }
+    match got {
+        .Found { body, etag: _ } => body,
+        .NotFound => fail BlkErr { errno: EIO, msg: "GC metadata object missing: $key" },
+    }
+}
+
+priv fn gc_parse_name_key(rel_key: str) -> Option<str> {
+    let parts = rel_key.split("/")
+    if parts.len() != 2 || parts[0] != "names" { return .None }
+    let file = parts[1]
+    if file.len() <= 5 || !file.ends_with(".json") { return .None }
+    let name = file[0..file.len() - 5]
+    if !valid_name(name) { return .None }
+    .Some(name.clone())
+}
+
+priv fn gc_parse_snap_key(rel_key: str) -> Option<(str, str)> {
+    let parts = rel_key.split("/")
+    if parts.len() != 3 || parts[0] != "snapshots" { return .None }
+    if !is_hex_lower(parts[1], 32) { return .None }
+    let file = parts[2]
+    if file.len() <= 5 || !file.ends_with(".json") { return .None }
+    let snap_name = file[0..file.len() - 5]
+    if !valid_name(snap_name) { return .None }
+    .Some((parts[1].clone(), snap_name.clone()))
+}
+
+priv fn gc_parse_snap_pin_key(rel_key: str) -> Option<(str, str, str)> {
+    let parts = rel_key.split("/")
+    if parts.len() != 4 || parts[0] != "snap_pins" { return .None }
+    if !is_hex_lower(parts[1], 32) || !valid_name(parts[2]) { return .None }
+    let file = parts[3]
+    if file.len() <= 5 || !file.ends_with(".json") { return .None }
+    let pin_id = file[0..file.len() - 5]
+    if !is_hex_lower(pin_id, 32) { return .None }
+    .Some((parts[1].clone(), parts[2].clone(), pin_id.clone()))
+}
+
+priv fn gc_parse_ro_pin_key(rel_key: str) -> Option<(str, str)> {
+    let parts = rel_key.split("/")
+    if parts.len() != 3 || parts[0] != "ro_pins" { return .None }
+    if !is_hex_lower(parts[1], 32) { return .None }
+    let file = parts[2]
+    if file.len() <= 5 || !file.ends_with(".json") { return .None }
+    let pin_id = file[0..file.len() - 5]
+    if !is_hex_lower(pin_id, 32) { return .None }
+    .Some((parts[1].clone(), pin_id.clone()))
+}
+
+priv fn gc_load_pins(store: Store, prefix: str, deadline_ms: u64) -> () needs { base.Outbound, bs3blk.BootClock, std.sys.Clock } fails { BlkErr } {
+    let is_snap = prefix == "snap_pins/"
+    let is_ro = prefix == "ro_pins/"
+    if !is_snap && !is_ro {
+        fail BlkErr { errno: EIO, msg: "unexpected pin prefix during GC: $prefix" }
+    }
+    let entries = store.list_all(prefix, gc_remaining_ms(deadline_ms)?)?
+    for e in entries {
+        let path_uuid = ""
+        let path_snap = ""
+        let path_pin = ""
+        if is_snap {
+            let (u, s, p) = match gc_parse_snap_pin_key(e.rel_key) {
+                .Some(v) => v,
+                .None => fail BlkErr { errno: EIO, msg: "unexpected object under snap_pins/ during GC" },
+            }
+            path_uuid = u
+            path_snap = s
+            path_pin = p
+        } else {
+            let (u, p) = match gc_parse_ro_pin_key(e.rel_key) {
+                .Some(v) => v,
+                .None => fail BlkErr { errno: EIO, msg: "unexpected object under ro_pins/ during GC" },
+            }
+            path_uuid = u
+            path_pin = p
+        }
+        let body = gc_fetch(store, e.rel_key, deadline_ms)?
+        let doc = try { decode_pin_doc(body.view_of())? } catch {
+            BlkErr { msg, .. } => fail BlkErr { errno: EIO, msg },
+        }
+        if doc.state != "aborted" {
+            if doc.vol_uuid != path_uuid || doc.snap_name != path_snap || doc.pin_id != path_pin {
+                fail BlkErr { errno: EIO, msg: "pin doc identity does not match its $prefix path" }
+            }
+        }
+        if doc.state == "active" {
+            fail BlkErr { errno: EBUSY, msg: "active read-only pin blocks GC ($prefix)" }
+        }
+        if doc.state != "released" && doc.state != "aborted" {
+            fail BlkErr { errno: EIO, msg: "unexpected pin state during GC" }
+        }
+    }
+}
+
+priv fn gc_load_named_uuids(store: Store, deadline_ms: u64) -> Set<str> needs { base.Outbound, bs3blk.BootClock, std.sys.Clock } fails { BlkErr } {
+    let named: Set<str> = Set.new()
+    let entries = store.list_all("names/", gc_remaining_ms(deadline_ms)?)?
+    for e in entries {
+        let path_name = match gc_parse_name_key(e.rel_key) {
+            .Some(v) => v,
+            .None => fail BlkErr { errno: EIO, msg: "unexpected object under names/ during GC" },
+        }
+        let body = gc_fetch(store, e.rel_key, deadline_ms)?
+        let doc = try { decode_name_doc(body.view_of())? } catch {
+            BlkErr { msg, .. } => fail BlkErr { errno: EIO, msg },
+        }
+        if doc.state == "aborted" { continue }
+        if doc.name != path_name {
+            fail BlkErr { errno: EIO, msg: "NameDoc name does not match its names/ path" }
+        }
+        if doc.state == "active" {
+            if !is_hex_lower(doc.vol_uuid, 32) {
+                fail BlkErr { errno: EIO, msg: "active NameDoc requires 32-hex vol_uuid" }
+            }
+            named.insert(doc.vol_uuid.clone())
+        } else if doc.state != "deleted" {
+            fail BlkErr { errno: EIO, msg: "unexpected NameDoc state during GC" }
+        }
+    }
+    named
+}
+
+priv fn gc_mark_from_head(head: HeadDoc) -> gc_MarkRoot fails { BlkErr } {
+    let uv = try { Uuid128.from_hex(head.uuid)? } catch {
+        BlkErr { msg, .. } => fail BlkErr { errno: EIO, msg },
+    }
+    gc_MarkRoot {
+        base_root: head.base_root.clone(),
+        vol_uuid: uv,
+        wal_epoch: head.wal_epoch,
+        wal_tail: gc_copy_wal_tail(head.wal_tail.view_of()),
+        size_bytes: head.size_bytes,
+        chunk_bytes: head.chunk_bytes,
+    }
+}
+
+priv fn gc_mark_from_snap(snap: SnapDoc) -> gc_MarkRoot fails { BlkErr } {
+    let uv = try { Uuid128.from_hex(snap.vol_uuid)? } catch {
+        BlkErr { msg, .. } => fail BlkErr { errno: EIO, msg },
+    }
+    gc_MarkRoot {
+        base_root: snap.base_root.clone(),
+        vol_uuid: uv,
+        wal_epoch: snap.wal_epoch,
+        wal_tail: gc_copy_wal_tail(snap.wal_tail.view_of()),
+        size_bytes: snap.size_bytes,
+        chunk_bytes: snap.chunk_bytes,
+    }
+}
+
+priv fn gc_validate_head_key(rel_key: str) -> Option<str> {
+    let parts = rel_key.split("/")
+    if parts.len() != 3 || parts[0] != "volumes" || parts[2] != "head.json" {
+        return .None
+    }
+    if !is_hex_lower(parts[1], 32) { return .None }
+    .Some(parts[1].clone())
+}
+
+// ---------------------------------------------------------------------------
+// Transitive DAG marking with strict fail-closed CRC32C verification.
+// ---------------------------------------------------------------------------
+
+priv fn gc_mark_root_entries(
+    mut ms: gc_MarkSet,
+    store: Store,
+    root: RootMap,
+    chunk_bytes: u32,
+    deadline_ms: u64,
+) -> () needs { base.Outbound, bs3blk.BootClock, std.sys.Clock } fails { BlkErr } {
+    let i: u64 = 0
+    while i < root.entries.len() {
+        let sref = root.entries[i]
+        let skey = sref.key("")
+        if ms.shards.lookup(skey) is .Some(cached_cb) {
+            if cached_cb != chunk_bytes {
+                fail BlkErr { errno: EIO, msg: "shard referenced with conflicting chunk_bytes" }
+            }
+        } else {
+            ms.shards.insert(skey.clone(), chunk_bytes)
+            let shard = try { load_shard(store, sref, chunk_bytes, gc_remaining_ms(deadline_ms)?)? } catch {
+                BlkErr { msg, .. } => fail BlkErr { errno: EIO, msg },
+            }
+            let j: u64 = 0
+            while j < shard.entries.len() {
+                let centry = shard.entries[j]
+                if !centry.chunk_id.is_zero() {
+                    ms.chunks.insert(centry.chunk_id.key("").clone())
+                }
+                j += 1
+            }
+        }
+        i += 1
+    }
+}
+
+priv fn gc_mark_one(
+    mut ms: gc_MarkSet,
+    store: Store,
+    mark: gc_MarkRoot,
+    deadline_ms: u64,
+) -> () needs { base.Outbound, bs3blk.BootClock, std.sys.Clock } fails { BlkErr } {
+    if mark.base_root.is_empty() {
+        fail BlkErr { errno: EIO, msg: "referenced root is empty" }
+    }
+    if mark.base_root.len() <= 6 || !mark.base_root.starts_with("roots/") || mark.base_root.ends_with("/") {
+        fail BlkErr { errno: EIO, msg: "referenced root is outside roots/" }
+    }
+    try { validate_rel_key(mark.base_root)? } catch {
+        BlkErr { msg, .. } => fail BlkErr { errno: EIO, msg },
+    }
+    let max_chunks = try { validate_volume_size(mark.size_bytes, mark.chunk_bytes)? } catch {
+        BlkErr { msg, .. } => fail BlkErr { errno: EIO, msg },
+    }
+    let root_key = mark.base_root.clone()
+    if ms.roots.lookup(root_key) is .Some(cached) {
+        if cached.0 != mark.size_bytes || cached.1 != mark.chunk_bytes {
+            fail BlkErr { errno: EIO, msg: "root referenced with conflicting geometry" }
+        }
+    } else {
+        ms.roots.insert(root_key.clone(), (mark.size_bytes, mark.chunk_bytes))
+        let root = try { load_root(store, root_key, mark.size_bytes, mark.chunk_bytes, gc_remaining_ms(deadline_ms)?)? } catch {
+            BlkErr { msg, .. } => fail BlkErr { errno: EIO, msg },
+        }
+        gc_mark_root_entries(mut ms, store, root, mark.chunk_bytes, deadline_ms)?
+    }
+    let i: u64 = 0
+    while i < mark.wal_tail.len() {
+        let wref = mark.wal_tail[i]
+        let wal_key = wref.key("", mark.vol_uuid, mark.wal_epoch)
+        if ms.wals.lookup(wal_key) is .Some(cached_needed) {
+            if cached_needed > max_chunks {
+                fail BlkErr { errno: EIO, msg: "WAL referenced with smaller chunk bound than its entries" }
+            }
+        } else {
+            let wal = try { load_wal(store, mark.vol_uuid, mark.wal_epoch, wref, max_chunks, gc_remaining_ms(deadline_ms)?)? } catch {
+                BlkErr { msg, .. } => fail BlkErr { errno: EIO, msg },
+            }
+            let needed: u64 = 0
+            let j: u64 = 0
+            while j < wal.entries.len() {
+                let wentry = wal.entries[j]
+                let next_need = wentry.chunk_idx + 1
+                if next_need > needed { needed = next_need }
+                if !wentry.chunk_id.is_zero() {
+                    ms.chunks.insert(wentry.chunk_id.key("").clone())
+                }
+                j += 1
+            }
+            ms.wals.insert(wal_key.clone(), needed)
+        }
+        i += 1
+    }
+}
+
+priv fn gc_mark_all(
+    mut ms: gc_MarkSet,
+    store: Store,
+    marks: [gc_MarkRoot],
+    deadline_ms: u64,
+) -> () needs { base.Outbound, bs3blk.BootClock, std.sys.Clock } fails { BlkErr } {
+    let i: u64 = 0
+    while i < marks.len() {
+        gc_mark_one(mut ms, store, marks[i], deadline_ms)?
+        i += 1
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Immutable-pool sweep (`DELETE If-Match`) with periodic lock re-verification.
+// ---------------------------------------------------------------------------
+
+priv fn gc_sweep_pool(
+    mut ss: gc_SweepState,
+    store: Store,
+    pool_prefix: str,
+    live: Set<str>,
+    dry_run: bool,
+    epoch: u64,
+    holder: str,
+    deadline_ms: u64,
+) -> (u64, u64) needs { base.Outbound, bs3blk.BootClock, std.sys.Clock } fails { BlkErr } {
+    let entries = store.list_all(pool_prefix, gc_remaining_ms(deadline_ms)?)?
+    let any_unmarked = false
+    for e in entries.view_of() {
+        if !e.rel_key.starts_with(pool_prefix) {
+            fail BlkErr { errno: EIO, msg: "listed object outside pool prefix during GC ($pool_prefix)" }
+        }
+        if !live.contains(e.rel_key) {
+            any_unmarked = true
+        }
+    }
+    if !dry_run && any_unmarked {
+        gc_verify_owned_for_sweep(store, epoch, holder, deadline_ms)?
+        ss.deletes_since_check = 0
+    }
+    let swept: u64 = 0
+    let bytes: u64 = 0
+    for e in entries {
+        if live.contains(e.rel_key) { continue }
+        if !dry_run {
+            if ss.deletes_since_check >= gc_DELETE_RECHECK_EVERY {
+                gc_verify_owned_for_sweep(store, epoch, holder, deadline_ms)?
+                ss.deletes_since_check = 0
+            }
+            if parse_strong_etag(e.etag) is .None {
+                fail BlkErr { errno: EIO, msg: "listed object has missing or weak ETag" }
+            }
+            let rem = gc_remaining_ms(deadline_ms)?
+            let outcome = try { store.delete_if_match(e.rel_key, e.etag, rem)? } catch {
+                BlkErr { msg, .. } => fail BlkErr { errno: EIO, msg },
+            }
+            match outcome {
+                .Deleted => {}
+                .NotFound => {}
+                .PreconditionFailed => fail BlkErr { errno: EIO, msg: "DELETE If-Match precondition failed" },
+                .Rejected { errno, msg, .. } => fail BlkErr { errno: if errno == 0 { EIO } else { errno }, msg },
+                .Uncertain { msg } => fail BlkErr { errno: EIO, msg },
+            }
+            ss.deletes_since_check += 1
+        }
+        swept += 1
+        if bytes > std.u64.MAX - e.size {
+            bytes = std.u64.MAX
+        } else {
+            bytes += e.size
+        }
+    }
+    (swept, bytes)
+}
+
+// ---------------------------------------------------------------------------
+// Locked GC pass: pending-op gate, discovery, marking, verification, sweep.
+// ---------------------------------------------------------------------------
+
+priv fn gc_run_locked(
+    store: Store,
+    opts: GcOptions,
+    epoch: u64,
+    deadline_ms: u64,
+) -> GcReport needs { base.Outbound, bs3blk.BootClock, std.sys.Clock, std.sys.Random } fails { BlkErr } {
+    let rs = gc_load_owned(store, epoch, opts.holder, deadline_ms)?
+    let reconciled_ops: u64 = if rs.doc.pending_ops.is_empty() {
+        0
+    } else {
+        if !opts.reconcile_stale {
+            fail BlkErr { errno: EBUSY, msg: "pending_ops not empty; pass reconcile_stale" }
+        }
+        let no_vol: Option<str> = .None
+        let no_op: Option<str> = .None
+        let entries = ops_reconcile_for_gc(
+            store,
+            epoch,
+            opts.holder,
+            no_vol,
+            no_op,
+            gc_wall_ms(),
+            0,
+            gc_remaining_ms(deadline_ms)?,
+        )?
+        let rs2 = gc_load_owned(store, epoch, opts.holder, deadline_ms)?
+        if !rs2.doc.pending_ops.is_empty() {
+            fail BlkErr { errno: EBUSY, msg: "pending_ops remain after reconciliation" }
+        }
+        entries.len()
+    }
+
+    let named_uuids = gc_load_named_uuids(store, deadline_ms)?
+    gc_load_pins(store, "snap_pins/", deadline_ms)?
+    gc_load_pins(store, "ro_pins/", deadline_ms)?
+
+    let head_uuids: Set<str> = Set.new()
+    let marks: Vec<gc_MarkRoot> = []
+    let volume_entries = store.list_all("volumes/", gc_remaining_ms(deadline_ms)?)?
+    for e in volume_entries {
+        let path_uuid = match gc_validate_head_key(e.rel_key) {
+            .Some(v) => v,
+            .None => fail BlkErr { errno: EIO, msg: "unexpected object under volumes/ during GC" },
+        }
+        let body = gc_fetch(store, e.rel_key, deadline_ms)?
+        let head = try { decode_head_doc(body.view_of())? } catch {
+            BlkErr { msg, .. } => fail BlkErr { errno: EIO, msg },
+        }
+        if head.state != "aborted" && head.uuid != path_uuid {
+            fail BlkErr { errno: EIO, msg: "head.json uuid does not match its volumes/ path" }
+        }
+        if head.state == "active" {
+            if !head.holder.is_empty() {
+                fail BlkErr { errno: EBUSY, msg: "attached volume blocks GC ($path_uuid)" }
+            }
+            head_uuids.insert(path_uuid.clone())
+            marks.push(gc_mark_from_head(head)?)
+        } else if head.state == "staging" {
+            if !head.holder.is_empty() {
+                fail BlkErr { errno: EIO, msg: "staging head.json has non-empty holder ($path_uuid)" }
+            }
+            head_uuids.insert(path_uuid.clone())
+            if named_uuids.contains(path_uuid) {
+                marks.push(gc_mark_from_head(head)?)
+            }
+        } else if head.state == "deleted" {
+            if !head.holder.is_empty() {
+                fail BlkErr { errno: EIO, msg: "deleted head.json has non-empty holder ($path_uuid)" }
+            }
+            if named_uuids.contains(path_uuid) {
+                fail BlkErr { errno: EIO, msg: "active name references deleted head.json ($path_uuid)" }
+            }
+        } else if head.state == "aborted" {
+            if named_uuids.contains(path_uuid) {
+                fail BlkErr { errno: EIO, msg: "active name references aborted head.json ($path_uuid)" }
+            }
+        } else {
+            fail BlkErr { errno: EIO, msg: "unexpected head.json state during GC" }
+        }
+    }
+    for uv in named_uuids.items_view() {
+        if !head_uuids.contains(uv) {
+            fail BlkErr { errno: EIO, msg: "active name references missing head.json ($uv)" }
+        }
+    }
+
+    let snap_entries = store.list_all("snapshots/", gc_remaining_ms(deadline_ms)?)?
+    for e in snap_entries {
+        let (path_uuid, path_snap_name) = match gc_parse_snap_key(e.rel_key) {
+            .Some(v) => v,
+            .None => fail BlkErr { errno: EIO, msg: "unexpected object under snapshots/ during GC" },
+        }
+        let body = gc_fetch(store, e.rel_key, deadline_ms)?
+        let snap = try { decode_snap_doc(body.view_of())? } catch {
+            BlkErr { msg, .. } => fail BlkErr { errno: EIO, msg },
+        }
+        if snap.state != "aborted" {
+            if snap.state == "active" || snap.state == "deleted" {
+                if snap.vol_uuid != path_uuid || snap.snap_name != path_snap_name {
+                    fail BlkErr { errno: EIO, msg: "snap doc identity does not match its snapshots/ path" }
+                }
+                if snap.state == "active" {
+                    marks.push(gc_mark_from_snap(snap)?)
+                }
+            } else {
+                fail BlkErr { errno: EIO, msg: "unexpected snap.state during GC" }
+            }
+        }
+    }
+
+    let ms = gc_MarkSet {
+        roots: Map.new(),
+        shards: Map.new(),
+        wals: Map.new(),
+        chunks: Set.new(),
+    }
+    gc_mark_all(mut ms, store, marks.view_of(), deadline_ms)?
+
+    if !opts.dry_run {
+        gc_verify_owned_for_sweep(store, epoch, opts.holder, deadline_ms)?
+    }
+
+    let live_roots: Set<str> = Set.new()
+    for k in ms.roots.keys_view() { live_roots.insert(k.clone()) }
+    let live_shards: Set<str> = Set.new()
+    for k in ms.shards.keys_view() { live_shards.insert(k.clone()) }
+    let live_wals: Set<str> = Set.new()
+    for k in ms.wals.keys_view() { live_wals.insert(k.clone()) }
+
+    let ss = gc_SweepState { deletes_since_check: 0 }
+    let (swept_roots, bytes_roots) = gc_sweep_pool(mut ss, store, "roots/", live_roots, opts.dry_run, epoch, opts.holder, deadline_ms)?
+    let (swept_shards, bytes_shards) = gc_sweep_pool(mut ss, store, "shards/", live_shards, opts.dry_run, epoch, opts.holder, deadline_ms)?
+    let (swept_wals, bytes_wals) = gc_sweep_pool(mut ss, store, "wals/", live_wals, opts.dry_run, epoch, opts.holder, deadline_ms)?
+    let (swept_chunks, bytes_chunks) = gc_sweep_pool(mut ss, store, "chunks/", ms.chunks, opts.dry_run, epoch, opts.holder, deadline_ms)?
+    let swept_bytes: u64 = 0
+    for b in [bytes_roots, bytes_shards, bytes_wals, bytes_chunks] {
+        if swept_bytes > std.u64.MAX - b {
+            swept_bytes = std.u64.MAX
+        } else {
+            swept_bytes += b
+        }
+    }
+
+    GcReport {
+        gc_epoch: epoch,
+        dry_run: opts.dry_run,
+        reconciled_ops,
+        marked_roots: ms.roots.len(),
+        marked_shards: ms.shards.len(),
+        marked_wals: ms.wals.len(),
+        marked_chunks: ms.chunks.len(),
+        swept_roots,
+        swept_shards,
+        swept_wals,
+        swept_chunks,
+        swept_bytes,
+    }
+}
+
+/// Runs one coordinated offline mark-and-sweep GC pass while holding the
+/// exclusive `root.json` GC lock. Every discovery/marking failure aborts before
+/// any `DELETE`; only unmarked immutable objects under `roots/`, `shards/`,
+/// `wals/`, and `chunks/` are swept via `DELETE If-Match`.
+pub fn run_gc(
+    store: Store,
+    opts: GcOptions,
+) -> GcReport needs { base.Outbound, bs3blk.BootClock, std.sys.Clock, std.sys.Random } fails { BlkErr } {
+    if opts.holder.is_empty() {
+        fail BlkErr { errno: EINVAL, msg: "GC holder must be non-empty" }
+    }
+    if opts.timeout_ms == 0 {
+        fail BlkErr { errno: EINVAL, msg: "GC timeout_ms must be positive" }
+    }
+    if opts.dry_run && opts.reconcile_stale {
+        fail BlkErr { errno: EINVAL, msg: "dry_run cannot be combined with reconcile_stale" }
+    }
+    if opts.takeover_gc && !opts.confirm_prior_gc_stopped {
+        fail BlkErr { errno: EINVAL, msg: "takeover_gc requires confirm_prior_gc_stopped" }
+    }
+    if opts.confirm_prior_gc_stopped && !opts.takeover_gc {
+        fail BlkErr { errno: EINVAL, msg: "confirm_prior_gc_stopped requires takeover_gc" }
+    }
+    let deadline_ms = gc_deadline_from(opts.timeout_ms)?
+    let lock = gc_acquire_lock(
+        store,
+        opts.holder,
+        opts.takeover_gc,
+        opts.confirm_prior_gc_stopped,
+        deadline_ms,
+    )?
+    let res: Result<GcReport, BlkErr> = try {
+        Result.Ok(gc_run_locked(store, opts, lock.epoch, deadline_ms)?)
+    } catch {
+        BlkErr { errno, msg } => Result.Err(BlkErr { errno, msg }),
+    }
+    match res {
+        .Ok(report) => {
+            let unlocked = gc_try_unlock(store, lock.epoch, opts.holder, gc_UNLOCK_TIMEOUT_MS)?
+            if !unlocked {
+                fail BlkErr { errno: EBUSY, msg: "GC lock ownership lost before unlock" }
+            }
+            report
+        }
+        .Err(e) => {
+            let _ = try { gc_try_unlock(store, lock.epoch, opts.holder, gc_UNLOCK_TIMEOUT_MS)? } catch {
+                BlkErr { .. } => false,
+            }
+            fail e
+        }
+    }
+}
