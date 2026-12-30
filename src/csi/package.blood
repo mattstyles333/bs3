@@ -11,6 +11,8 @@ Package {
             "bs3_csi_recv_some",
             "bs3_csi_send_all",
             "bs3_csi_close",
+            "bs3_csi_statvfs",
+            "bs3_csi_statvfs_buf",
         ]
         linux: Link { c_sources: ["c/unix_sock.c"] }
     }

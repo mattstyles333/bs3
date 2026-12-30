@@ -18,6 +18,148 @@ pub const PATH_NODE_UNSTAGE_VOLUME: str = "/csi.v1.Node/NodeUnstageVolume"
 pub const PATH_NODE_PUBLISH_VOLUME: str = "/csi.v1.Node/NodePublishVolume"
 pub const PATH_NODE_UNPUBLISH_VOLUME: str = "/csi.v1.Node/NodeUnpublishVolume"
 pub const PATH_NODE_EXPAND_VOLUME: str = "/csi.v1.Node/NodeExpandVolume"
+pub const PATH_NODE_GET_VOLUME_STATS: str = "/csi.v1.Node/NodeGetVolumeStats"
+
+// VolumeUsage.Unit (csi.v1.NodeGetVolumeStatsResponse)
+pub const VOLUME_USAGE_UNIT_UNKNOWN: i32 = 0
+pub const VOLUME_USAGE_UNIT_BYTES: i32 = 1
+pub const VOLUME_USAGE_UNIT_INODES: i32 = 2
+
+/// POSIX `statvfs(3)` shim bound to `c/unix_sock.c`.
+pub shareable extern service VolumeStatsSys {
+    fn statvfs(@ptr path: [u8], path_len: u64, @ptr mut out: [u8], out_len: u64) -> i32 = "bs3_csi_statvfs_buf"
+}
+
+/// One `csi.v1.VolumeUsage` entry returned by `NodeGetVolumeStats`.
+@derive(Copy, std.Show)
+pub struct VolumeUsage {
+    pub available: i64
+    pub total: i64
+    pub used: i64
+    pub unit: i32
+}
+
+/// Aggregated volume usage returned by `NodeBackend.get_volume_stats`.
+pub struct VolumeStats {
+    pub usages: Vec<VolumeUsage>
+}
+
+/// Decoded `NodeGetVolumeStatsRequest`.
+pub struct NodeGetVolumeStatsRequest {
+    pub volume_id: str
+    pub volume_path: str
+    pub staging_target_path: str
+}
+
+/// Decoded `NodeGetVolumeStatsResponse`.
+pub struct NodeGetVolumeStatsResponse {
+    pub usage: Vec<VolumeUsage>
+}
+
+pub fn encode_node_get_volume_stats_request(m: NodeGetVolumeStatsRequest) -> Vec<u8> {
+    let w = PbWriter.with_capacity(m.volume_id.len() + m.volume_path.len() + m.staging_target_path.len() + 16)
+    if !m.volume_id.is_empty() {
+        w.write_str(1, m.volume_id)
+    }
+    if !m.volume_path.is_empty() {
+        w.write_str(2, m.volume_path)
+    }
+    if !m.staging_target_path.is_empty() {
+        w.write_str(3, m.staging_target_path)
+    }
+    w.into_bytes()
+}
+
+pub fn decode_node_get_volume_stats_request(b: [u8]) -> NodeGetVolumeStatsRequest fails { ProtoErr } {
+    let r = PbReader.from_slice(b)
+    let volume_id = ""
+    let volume_path = ""
+    let staging_target_path = ""
+    while !r.is_eof() {
+        let (field, wire) = r.read_tag()?
+        if field == 1 {
+            if wire != WIRE_LEN { fail ProtoErr.BadWireType }
+            volume_id = r.read_str()?
+        } else if field == 2 {
+            if wire != WIRE_LEN { fail ProtoErr.BadWireType }
+            volume_path = r.read_str()?
+        } else if field == 3 {
+            if wire != WIRE_LEN { fail ProtoErr.BadWireType }
+            staging_target_path = r.read_str()?
+        } else {
+            r.skip_field(wire)?
+        }
+    }
+    NodeGetVolumeStatsRequest { volume_id, volume_path, staging_target_path }
+}
+
+priv fn node_encode_volume_usage(mut w: PbWriter, u: VolumeUsage) {
+    let sub = PbWriter.with_capacity(36)
+    if u.available != 0 {
+        sub.write_i64(1, u.available)
+    }
+    if u.total != 0 {
+        sub.write_i64(2, u.total)
+    }
+    if u.used != 0 {
+        sub.write_i64(3, u.used)
+    }
+    if u.unit != 0 {
+        sub.write_i32(4, u.unit)
+    }
+    w.write_msg(1, sub.view_of())
+}
+
+pub fn encode_node_get_volume_stats_response(m: NodeGetVolumeStatsResponse) -> Vec<u8> {
+    let w = PbWriter.with_capacity(m.usage.len() * 40)
+    for i in 0..m.usage.len() {
+        node_encode_volume_usage(mut w, m.usage[i])
+    }
+    w.into_bytes()
+}
+
+priv fn node_decode_volume_usage_sub(mut r: PbReader) -> VolumeUsage fails { ProtoErr } {
+    let (prev_end, sub_end) = r.enter_sub()?
+    let available: i64 = 0
+    let total: i64 = 0
+    let used: i64 = 0
+    let unit: i32 = 0
+    while !r.is_eof() {
+        let (field, wire) = r.read_tag()?
+        if field == 1 {
+            if wire != WIRE_VARINT { fail ProtoErr.BadWireType }
+            available = r.read_i64()?
+        } else if field == 2 {
+            if wire != WIRE_VARINT { fail ProtoErr.BadWireType }
+            total = r.read_i64()?
+        } else if field == 3 {
+            if wire != WIRE_VARINT { fail ProtoErr.BadWireType }
+            used = r.read_i64()?
+        } else if field == 4 {
+            if wire != WIRE_VARINT { fail ProtoErr.BadWireType }
+            unit = r.read_i32()?
+        } else {
+            r.skip_field(wire)?
+        }
+    }
+    r.leave_sub(prev_end, sub_end)?
+    VolumeUsage { available, total, used, unit }
+}
+
+pub fn decode_node_get_volume_stats_response(b: [u8]) -> NodeGetVolumeStatsResponse fails { ProtoErr } {
+    let r = PbReader.from_slice(b)
+    let usage: Vec<VolumeUsage> = []
+    while !r.is_eof() {
+        let (field, wire) = r.read_tag()?
+        if field == 1 {
+            if wire != WIRE_LEN { fail ProtoErr.BadWireType }
+            usage.push(node_decode_volume_usage_sub(mut r)?)
+        } else {
+            r.skip_field(wire)?
+        }
+    }
+    NodeGetVolumeStatsResponse { usage }
+}
 
 /// Configuration for the CSI `Node` service.
 pub struct NodeConfig {
@@ -72,6 +214,11 @@ pub shareable service NodeBackend {
         limit_bytes: i64,
         is_block: bool,
     ) -> i64 fails { NodeErr };
+    fn get_volume_stats(
+        volume_id: str,
+        volume_path: str,
+        staging_target_path: str,
+    ) -> VolumeStats fails { NodeErr };
 }
 
 /// Returns true when `s` contains a NUL, CR, or LF byte.
@@ -123,17 +270,24 @@ priv fn node_is_safe_fs_type(s: str) -> bool {
 }
 
 /// Validates a CSI `VolumeCapability` and returns `(is_readonly, is_block, fs_type, mount_flags)`.
-pub fn validate_node_capability(cap: VolumeCapability) -> Result<(bool, bool, str, Vec<str>), str> {
+///
+/// `allow_rwx` is true only when the volume is an `rwx-fuse` volume: those must use mount
+/// access and additionally permit `MULTI_NODE_MULTI_WRITER`. Block volumes always reject it.
+pub fn validate_node_capability_mode(cap: VolumeCapability, allow_rwx: bool) -> Result<(bool, bool, str, Vec<str>), str> {
     let is_readonly = match cap.access_mode {
         ACCESS_MODE_SINGLE_NODE_WRITER => false,
         ACCESS_MODE_SINGLE_NODE_SINGLE_WRITER => false,
         ACCESS_MODE_SINGLE_NODE_READER_ONLY => true,
         ACCESS_MODE_MULTI_NODE_READER_ONLY => true,
+        ACCESS_MODE_MULTI_NODE_MULTI_WRITER => if allow_rwx { false } else { return .Err("unsupported volume access mode") },
         _ => return .Err("unsupported volume access mode"),
     }
     match cap.access_type {
         .None => .Err("missing volume access type"),
         .Block => {
+            if allow_rwx {
+                return .Err("rwx-fuse volumes require mount access type")
+            }
             let flags: Vec<str> = []
             .Ok((is_readonly, true, "", move flags))
         }
@@ -160,6 +314,28 @@ pub fn validate_node_capability(cap: VolumeCapability) -> Result<(bool, bool, st
             .Ok((is_readonly, false, fs_type, move flags))
         }
     }
+}
+
+/// Validates a capability against the strict RWO block rules (`allow_rwx = false`).
+pub fn validate_node_capability(cap: VolumeCapability) -> Result<(bool, bool, str, Vec<str>), str> {
+    validate_node_capability_mode(cap, false)
+}
+
+/// Looks up a string value in a protobuf map encoded as `(key, value)` pairs.
+pub fn csi_map_get(entries: Vec<(str, str)>, key: str) -> str {
+    for i in 0..entries.len() {
+        if entries[i].0 == key {
+            return entries[i].1.clone()
+        }
+    }
+    ""
+}
+
+priv fn node_volume_allows_rwx(volume_id: str, volume_context: Vec<(str, str)>) -> bool {
+    if volume_id.starts_with("rwx--") {
+        return true
+    }
+    csi_map_get(volume_context, "mode") == "rwx-fuse"
 }
 
 /// Validates an empty protobuf request or one containing only well-formed unknown fields.
@@ -192,7 +368,7 @@ priv fn node_get_capabilities(req: [u8]) -> GrpcReply {
     if !node_validate_empty_request(req) {
         return GrpcReply.err(GRPC_INVALID_ARGUMENT, "invalid NodeGetCapabilitiesRequest protobuf")
     }
-    let capabilities: Vec<i32> = [NODE_CAP_STAGE_UNSTAGE_VOLUME, NODE_CAP_EXPAND_VOLUME]
+    let capabilities: Vec<i32> = [NODE_CAP_STAGE_UNSTAGE_VOLUME, NODE_CAP_GET_VOLUME_STATS, NODE_CAP_EXPAND_VOLUME]
     let body = encode_node_get_capabilities_response(NodeGetCapabilitiesResponse {
         capabilities: move capabilities,
     })
@@ -232,7 +408,8 @@ priv fn node_stage_volume(req: [u8]) -> GrpcReply needs { NodeBackend } {
         .Some(c) => c,
         .None => return GrpcReply.err(GRPC_INVALID_ARGUMENT, "volume_capability is required"),
     }
-    let validated = match validate_node_capability(cap) {
+    let allow_rwx = node_volume_allows_rwx(r.volume_id.clone(), r.volume_context.clone())
+    let validated = match validate_node_capability_mode(cap, allow_rwx) {
         .Ok(v) => v,
         .Err(msg) => return GrpcReply.err(GRPC_INVALID_ARGUMENT, msg),
     }
@@ -305,7 +482,8 @@ priv fn node_publish_volume(req: [u8]) -> GrpcReply needs { NodeBackend } {
         .Some(c) => c,
         .None => return GrpcReply.err(GRPC_INVALID_ARGUMENT, "volume_capability is required"),
     }
-    let validated = match validate_node_capability(cap) {
+    let allow_rwx = node_volume_allows_rwx(r.volume_id.clone(), r.volume_context.clone())
+    let validated = match validate_node_capability_mode(cap, allow_rwx) {
         .Ok(v) => v,
         .Err(msg) => return GrpcReply.err(GRPC_INVALID_ARGUMENT, msg),
     }
@@ -408,8 +586,9 @@ priv fn node_expand_volume(req: [u8]) -> GrpcReply needs { NodeBackend } {
             return GrpcReply.err(NODE_GRPC_OUT_OF_RANGE, "limit_bytes below minimum volume size")
         }
     }
+    let allow_rwx = r.volume_id.starts_with("rwx--")
     let is_block = if r.volume_capability is .Some(cap) {
-        match validate_node_capability(cap) {
+        match validate_node_capability_mode(cap, allow_rwx) {
             .Ok(v) => v.1,
             .Err(msg) => return GrpcReply.err(GRPC_INVALID_ARGUMENT, msg),
         }
@@ -434,6 +613,30 @@ priv fn node_expand_volume(req: [u8]) -> GrpcReply needs { NodeBackend } {
     }
 }
 
+priv fn node_get_volume_stats(req: [u8]) -> GrpcReply needs { NodeBackend } {
+    let decoded = try decode_node_get_volume_stats_request(req)
+    let r = match decoded {
+        .Ok(v) => v,
+        .Err(_) => return GrpcReply.err(GRPC_INVALID_ARGUMENT, "invalid NodeGetVolumeStatsRequest protobuf"),
+    }
+    if r.volume_id.is_empty() {
+        return GrpcReply.err(GRPC_INVALID_ARGUMENT, "volume_id is required")
+    }
+    if !validate_abs_path(r.volume_path) {
+        return GrpcReply.err(GRPC_INVALID_ARGUMENT, "volume_path must be an absolute clean path")
+    }
+    if !r.staging_target_path.is_empty() && !validate_abs_path(r.staging_target_path) {
+        return GrpcReply.err(GRPC_INVALID_ARGUMENT, "staging_target_path must be an absolute clean path")
+    }
+    try {
+        let stats = NodeBackend.get_volume_stats(r.volume_id, r.volume_path, r.staging_target_path)?
+        let body = encode_node_get_volume_stats_response(NodeGetVolumeStatsResponse { usage: stats.usages })
+        GrpcReply.ok(move body)
+    } catch {
+        NodeErr { code, msg } => GrpcReply.err(code, msg),
+    }
+}
+
 /// Routes `/csi.v1.Node/*` RPCs using the supplied `cfg`.
 /// Returns `.None` for non-Node paths so Controller and Identity routers can compose cleanly.
 pub fn handle_node(cfg: NodeConfig, path: str, req: [u8]) -> Option<GrpcReply> needs { NodeBackend } {
@@ -451,6 +654,8 @@ pub fn handle_node(cfg: NodeConfig, path: str, req: [u8]) -> Option<GrpcReply> n
         .Some(node_unpublish_volume(req))
     } else if path == PATH_NODE_EXPAND_VOLUME {
         .Some(node_expand_volume(req))
+    } else if path == PATH_NODE_GET_VOLUME_STATS {
+        .Some(node_get_volume_stats(req))
     } else {
         .None
     }
