@@ -418,6 +418,7 @@ priv fn nbd_connect(unix_path: str, tcp_addr: str, export_name: str) -> NbdEnd n
         } catch {
             std.sys.IoError { kind, .. } => fail Fail { why: "tcp connect $tcp_addr failed: ${kind.message()}" }
         }
+        let _ = std.os.set_option(f, std.os.IPPROTO_TCP, std.os.TCP_NODELAY, 1) ?? ()
         fd = std.os.into_raw(move f)
     }
     let ans = nbd_handshake(fd, export_name) catch {

@@ -358,6 +358,7 @@ priv fn Wire.dial(mut t: Wire, mut poll: std.sys.Poller, addr: str, class: base.
             }
         }
     } catch { std.sys.IoError { .. } => return NONE }
+    // `std.sys.Net.connect_start` / `connect_finish` return the stream socket with TCP_NODELAY set.
     t.open_slot(mut poll, fd, Link.dial(eph, class, mode), connecting, t.last)
 }
 
@@ -585,6 +586,7 @@ priv fn Wire.take_calls(mut t: Wire, mut poll: std.sys.Poller) needs { std.sys.N
         let _ = std.os.into_raw(move l)
         match got {
             .Ok(fd) => {
+                // `std.sys.Net.accept_nonblocking` returns the stream socket with TCP_NODELAY set.
                 let eph = random32()
                 if strangers >= STRANGERS_MAX || eph.is_none() { std.sys.Net.close_quiet(move std.os.from_raw(fd)); continue }
                 let .Some(x) = eph else { continue }

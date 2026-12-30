@@ -935,7 +935,7 @@ priv fn target(url: str) -> Target fails { Broken } {
     Target { name, port, path }
 }
 
-priv fn dial(addr: std.sys.SocketAddr, deadline_ms: u64) -> Conn needs { bs3blk.BootClock, std.sys.Net, std.sys.Poll } fails { Broken } {
+priv fn dial(addr: std.sys.SocketAddr, deadline_ms: u64) -> Conn needs { bs3blk.BootClock, std.sys.Net, std.sys.Poll, std.os.Libc } fails { Broken } {
     let rem = rem_budget(deadline_ms)?
     let poll = match try std.sys.Poll.open() {
         .Ok(p) => p,
@@ -945,6 +945,8 @@ priv fn dial(addr: std.sys.SocketAddr, deadline_ms: u64) -> Conn needs { bs3blk.
         close_poll(mut poll)
         fail gone("can't connect")
     }
+    let delayed = (try std.os.set_option(fd, std.os.IPPROTO_TCP, std.os.TCP_NODELAY, 1)).is_err()
+    let _ = delayed
     let after = try { now_boot_ms()? } catch {
         Broken { .. } => 0
     }
@@ -1560,7 +1562,7 @@ priv fn budget_left(deadline_ms: u64) -> bool needs { bs3blk.BootClock } {
     now > 0 && now < deadline_ms
 }
 
-priv fn pooled(c: base.HttpCall, deadline_ms: u64) -> base.HttpReply needs { bs3blk.BootClock, BoundedDns, std.sys.Net, std.sys.Poll, PoolState } fails { base.Unreachable } {
+priv fn pooled(c: base.HttpCall, deadline_ms: u64) -> base.HttpReply needs { bs3blk.BootClock, BoundedDns, std.sys.Net, std.sys.Poll, PoolState, std.os.Libc } fails { base.Unreachable } {
     try {
         let t = target(c.url)?
         let request = request_head(c, t.path)?
@@ -1714,7 +1716,7 @@ priv fn call_https(c: base.HttpCall, deadline_ms: u64) -> base.HttpReply needs {
 /// What `bs3blk` talks through: a bounded-deadline keep-alive pool for `http://`,
 /// and `http.Client.Reactor` (no idle pooling) with the same total `CLOCK_BOOTTIME` budget for `https://`.
 /// Exiting the provider scope closes every idle connection and joins DNS helper threads.
-priv layer OutboundClient: base.Outbound needs { bs3blk.BootClock, BoundedDns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, tls.Tls, PoolState } {
+priv layer OutboundClient: base.Outbound needs { bs3blk.BootClock, BoundedDns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, tls.Tls, PoolState, std.os.Libc } {
     fn call(c: base.HttpCall) -> base.HttpReply fails { base.Unreachable } {
         if c.timeout_ms == 0 { fail base.Unreachable { why: "timeout_ms must be positive" } }
         let now = try { boottime_ms()? } catch {
