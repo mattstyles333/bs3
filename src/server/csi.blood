@@ -8,8 +8,6 @@ priv struct NodeBackendCfg {
     driver: str
     ctrl_dir: str
     server: Option<str>
-    access: Option<str>
-    secret: Option<str>
     r#region: Option<str>
     prefix: Option<str>
     plain_http: bool
@@ -1903,8 +1901,6 @@ priv fn run_block_csi(o: BlockOpts) -> u8 needs { std.sys.Host, base.Outbound, b
             driver: driver.clone(),
             ctrl_dir: ctrl_dir.clone(),
             server: o.server.clone(),
-            access: o.access.clone(),
-            secret: o.secret.clone(),
             r#region: o.r#region.clone(),
             prefix: o.prefix.clone(),
             plain_http: o.plain_http,

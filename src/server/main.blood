@@ -14,26 +14,14 @@ pub fn main() -> u8 needs { std.sys.Host, std.os.Libc } {
     if !args.is_empty() && args[0] == "block" {
         let pool = bs3blk.BoundedPool.new()
         defer bs3blk.BoundedPool.close(move pool)
-        return provide { tls.awslc.Sys, bs3blk.BootClock, std.tasks.PoolTasks, std.sys.Threads.Live, BlockEnv, PooledOutbound, nbd.NbdSys, ublk.UblkSys, csi.UnixSock, UnixConnect, WaitPid } {
-            let handle = bs3blk.BoundedPool.box_handle(pool)
-            if handle == 0 {
+        return provide { tls.awslc.Sys, bs3blk.BootClock, bs3blk.BlkSlots, std.tasks.PoolTasks, std.sys.Threads.Live, PooledOutbound, nbd.NbdSys, ublk.UblkSys, csi.UnixSock, UnixConnect, WaitPid } {
+            if !bs3blk.BoundedPool.box_handle(pool) {
                 std.sys.Stdio.eprintln("bs3: cannot register outbound pool")
                 1
             } else {
-                let value = "${handle}"
-                let name_z = cstr_z("BS3_OUTBOUND_POOL_HANDLE")
-                let val_z = cstr_z(value.clone())
-                let env_ok = try { BlockEnv.setenv(name_z.view_of(), val_z.view_of(), 1)?; true } catch { std.os.Errno { .. } => false }
-                if !env_ok {
-                    bs3blk.BoundedPool.unbox_close(handle)
-                    std.sys.Stdio.eprintln("bs3: cannot register outbound pool")
-                    1
-                } else {
-                    let code = run_block(args)
-                    let _ = BlockEnv.unsetenv(name_z.view_of())
-                    bs3blk.BoundedPool.unbox_close(handle)
-                    code
-                }
+                let code = run_block(args)
+                bs3blk.BoundedPool.unbox_close()
+                code
             }
         }
     }

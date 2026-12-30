@@ -2,7 +2,7 @@ Package {
     name: "bs3blk"
     version: "0.1.0"
     ffi: Ffi {
-        symbols: ["bs3_boottime_ms"]
+        symbols: ["bs3_boottime_ms", "bs3_blk_slot_store", "bs3_blk_slot_load", "bs3_blk_slot_next_rr"]
         linux: Link { c_sources: ["c/boottime.c"] }
     }
     deps: [

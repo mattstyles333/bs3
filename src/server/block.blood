@@ -1028,85 +1028,96 @@ pub shareable extern service UnixConnect {
     fn connect(fd: i32, @ptr addr: [u8], len: u32) -> i32 fails { std.os.Errno } = "connect"
 }
 
-/// Process environment access for registering the outbound pool handle.
-pub shareable extern service BlockEnv {
-    fn setenv(@ptr name: [u8], @ptr value: [u8], overwrite: i32) -> i32 fails { std.os.Errno } = "setenv"
-    fn unsetenv(@ptr name: [u8]) -> i32 = "unsetenv"
-    fn getenv(@ptr name: [u8]) -> Option<std.ffi.CStr> = "getenv"
-}
+const VOL_SLOT_BASE: u32 = 0
+const VOL_SLOT_SHARDS: u64 = 8
 
-priv fn cstr_z(s: str) -> Vec<u8> {
-    let b = std.bytes.Bytes.from_vec(std.bytes.of_str(s.clone()))
-    b.push_byte(0)
-    std.bytes.Bytes.into_vec(move b)
-}
-
-priv fn block_set_volume_env(handle: u64) -> bool needs { BlockEnv } {
-    let name_z = cstr_z("BS3_BLOCK_VOLUME_HANDLE")
-    let val_z = cstr_z("${handle}")
-    try { BlockEnv.setenv(name_z.view_of(), val_z.view_of(), 1)?; true } catch { std.os.Errno { .. } => false }
-}
-
-priv fn block_unset_volume_env() needs { BlockEnv } {
-    let name_z = cstr_z("BS3_BLOCK_VOLUME_HANDLE")
-    let _ = BlockEnv.unsetenv(name_z.view_of())
-}
-
-priv fn block_box_volume(v: bs3blk.Volume) -> u64 needs { std.sys.Fs } {
-    match std.hot.try_box_new_shared<bs3blk.Volume>(bs3blk.Volume.clone_handle(v)) {
-        .Ok(h) => h,
-        .Err(back) => {
-            bs3blk.Volume.close(move back)
-            0
-        },
+priv fn clear_volume_slots() needs { bs3blk.BlkSlots, std.sys.Fs, std.sys.Clock } {
+    let raws: Vec<u64> = Vec.with_capacity(VOL_SLOT_SHARDS)
+    let i: u64 = 0
+    while i < VOL_SLOT_SHARDS {
+        let idx = VOL_SLOT_BASE + i.to_u32()
+        let raw = bs3blk.BlkSlots.load(idx)
+        bs3blk.BlkSlots.store(idx, 0)
+        if raw != 0 { raws.push(raw) }
+        i += 1
     }
-}
-
-priv fn block_unbox_volume(handle: u64) needs { std.sys.Fs } {
-    if handle == 0 { return }
-    let back = std.hot.box_take<bs3blk.Volume>(handle)
-    bs3blk.Volume.close(move back)
-}
-
-priv fn block_volume_clone() -> Option<bs3blk.Volume> needs { BlockEnv } {
-    let name_z = cstr_z("BS3_BLOCK_VOLUME_HANDLE")
-    let text = match BlockEnv.getenv(name_z.view_of()) {
-        .Some(raw) => raw.to_str() catch {
-            std.Malformed { .. } => { return .None },
-        },
-        .None => { return .None },
-    }
-    let handle = std.num.parse_u64(text.trim()) catch {
-        std.Malformed { .. } => { return .None },
-        std.Overflow { .. } => { return .None },
-    }
-    if handle == 0 { return .None }
-    let tries: u64 = 0
-    while tries < 1_000_000 {
-        match std.hot.try_with_box<bs3blk.Volume, bs3blk.Volume>(handle, { v => bs3blk.Volume.clone_handle(v) }) {
-            .Some(c) => return .Some(move c),
-            .None => tries += 1,
+    for raw in raws {
+        let tries: u64 = 0
+        while tries < 2_000 {
+            match std.hot.try_box_into_inner<bs3blk.Volume>(raw) {
+                .Some(back) => {
+                    bs3blk.Volume.close(move back)
+                    break
+                },
+                .None => {
+                    tries += 1
+                    std.sys.Clock.sleep(std.time.nanos(1_000_000))
+                },
+            }
         }
+    }
+}
+
+priv fn block_publish_volume(v: bs3blk.Volume) -> bool needs { bs3blk.BlkSlots, std.sys.Fs, std.sys.Clock } {
+    let key = std.hot.box_key<bs3blk.Volume>()
+    let i: u64 = 0
+    while i < VOL_SLOT_SHARDS {
+        let h = bs3blk.Volume.clone_handle(v)
+        match std.hot.try_box_new_shared_with_key<bs3blk.Volume>(move h, key) {
+            .Ok(raw) => bs3blk.BlkSlots.store(VOL_SLOT_BASE + i.to_u32(), raw),
+            .Err(back) => {
+                bs3blk.Volume.close(move back)
+                clear_volume_slots()
+                return false
+            },
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn block_unpublish_volume() needs { bs3blk.BlkSlots, std.sys.Fs, std.sys.Clock } {
+    clear_volume_slots()
+}
+
+priv fn block_volume_clone() -> Option<bs3blk.Volume> needs { bs3blk.BlkSlots, std.sys.Clock } {
+    let key = std.hot.box_key<bs3blk.Volume>()
+    let start = bs3blk.BlkSlots.next_rr() % VOL_SLOT_SHARDS
+    let tries: u64 = 0
+    while tries < 200 {
+        let any = false
+        let k: u64 = 0
+        while k < VOL_SLOT_SHARDS {
+            let idx = VOL_SLOT_BASE + ((start + k) % VOL_SLOT_SHARDS).to_u32()
+            let raw = bs3blk.BlkSlots.load(idx)
+            if raw != 0 {
+                any = true
+                match std.hot.try_box_lease<bs3blk.Volume>(raw, key) {
+                    .Claimed { value } => {
+                        let (lease, v) = value
+                        let cloned = bs3blk.Volume.clone_handle(v)
+                        std.hot.box_restore(move lease, move v)
+                        return .Some(move cloned)
+                    },
+                    .Busy => {},
+                    .Invalid => return .None,
+                }
+            }
+            k += 1
+        }
+        if !any { return .None }
+        tries += 1
+        std.sys.Clock.sleep(std.time.nanos(50_000))
     }
     .None
 }
 
-/// Stateless outbound layer over a `BoundedPool` published in a shared hot box.
+/// Stateless outbound layer over a `BoundedPool` published in shared atomic slots.
 /// A stateless shareable layer is required because bs3blk flush upload workers run
 /// on dedicated OS threads.
-priv layer PooledOutbound: base.Outbound needs { BlockEnv, bs3blk.BootClock, std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, tls.awslc.Sys, std.sys.Threads, std.os.Libc } {
+priv layer PooledOutbound: base.Outbound needs { bs3blk.BlkSlots, bs3blk.BootClock, std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, tls.awslc.Sys, std.sys.Threads, std.os.Libc } {
     fn call(c: base.HttpCall) -> base.HttpReply fails { base.Unreachable } {
-        let name_z = cstr_z("BS3_OUTBOUND_POOL_HANDLE")
-        let text = match BlockEnv.getenv(name_z.view_of()) {
-            .Some(raw) => raw.to_str() catch {
-                std.Malformed { .. } => fail base.Unreachable { why: "invalid outbound pool handle" },
-            },
-            .None => fail base.Unreachable { why: "outbound pool is not registered" },
-        }
-        let handle = std.num.parse_u64(text.trim()) catch {
-            _ => fail base.Unreachable { why: "invalid outbound pool handle" },
-        }
-        let p = match bs3blk.BoundedPool.from_box(handle) {
+        let p = match bs3blk.BoundedPool.from_box() {
             .Some(v) => v,
             .None => fail base.Unreachable { why: "outbound pool is unavailable" },
         }
@@ -1187,7 +1198,7 @@ priv fn ctrl_send_line(path: str, line: str) -> Result<str, str> needs { UnixCon
     .Ok(std.text.from_utf8_lossy(resp.view_of()).trim().clone())
 }
 
-priv layer Bs3NbdBackend: nbd.BlockBackend needs { BlockEnv, base.Outbound, bs3blk.BootClock, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Threads } {
+priv layer Bs3NbdBackend: nbd.BlockBackend needs { bs3blk.BlkSlots, base.Outbound, bs3blk.BootClock, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Threads } {
     fn size_bytes() -> u64 {
         let v = match block_volume_clone() { .Some(v) => v, .None => return 0 }
         defer bs3blk.Volume.close(move v)
@@ -1199,7 +1210,7 @@ priv layer Bs3NbdBackend: nbd.BlockBackend needs { BlockEnv, base.Outbound, bs3b
         bs3blk.Volume.chunk_bytes(v)
     }
     fn is_read_only() -> bool {
-        let v = match block_volume_clone() { .Some(v) => v, .None => return false }
+        let v = match block_volume_clone() { .Some(v) => v, .None => return true }
         defer bs3blk.Volume.close(move v)
         bs3blk.Volume.is_read_only(v)
     }
@@ -1259,7 +1270,7 @@ priv layer Bs3NbdBackend: nbd.BlockBackend needs { BlockEnv, base.Outbound, bs3b
     }
 }
 
-priv layer Bs3UblkBackend: ublk.BlockBackend needs { BlockEnv, base.Outbound, bs3blk.BootClock, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Threads } {
+priv layer Bs3UblkBackend: ublk.BlockBackend needs { bs3blk.BlkSlots, base.Outbound, bs3blk.BootClock, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Threads } {
     fn size_bytes() -> u64 {
         let v = match block_volume_clone() { .Some(v) => v, .None => return 0 }
         defer bs3blk.Volume.close(move v)
@@ -1271,7 +1282,7 @@ priv layer Bs3UblkBackend: ublk.BlockBackend needs { BlockEnv, base.Outbound, bs
         bs3blk.Volume.chunk_bytes(v)
     }
     fn is_read_only() -> bool {
-        let v = match block_volume_clone() { .Some(v) => v, .None => return false }
+        let v = match block_volume_clone() { .Some(v) => v, .None => return true }
         defer bs3blk.Volume.close(move v)
         bs3blk.Volume.is_read_only(v)
     }
@@ -1329,7 +1340,7 @@ priv fn serve_nbd_run(
     tcp_port: u16,
     cfg: nbd.ServeConfig,
     stop: std.sync.Shared<std.sync.Atomic<bool>>,
-) -> u8 needs { BlockEnv, base.Outbound, bs3blk.BootClock, nbd.NbdSys, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Threads, std.tasks.Tasks, std.sys.Stdio } {
+) -> u8 needs { bs3blk.BlkSlots, base.Outbound, bs3blk.BootClock, nbd.NbdSys, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Threads, std.tasks.Tasks, std.sys.Stdio } {
     provide { Bs3NbdBackend } {
         if has_unix {
             nbd.serve_unix(unix_path.clone(), cfg, stop)
@@ -1345,7 +1356,7 @@ priv fn nbd_attach_run(
     timeout_s: u32,
     ctrl_sock_path: str,
     stop: std.sync.Shared<std.sync.Atomic<bool>>,
-) -> Result<(), nbd.NbdErr> needs { BlockEnv, base.Outbound, bs3blk.BootClock, nbd.NbdSys, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Threads, std.tasks.Tasks } {
+) -> Result<(), nbd.NbdErr> needs { bs3blk.BlkSlots, base.Outbound, bs3blk.BootClock, nbd.NbdSys, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Threads, std.tasks.Tasks } {
     provide { Bs3NbdBackend } {
         try {
             nbd.attach_nbd_dev(dev_path.clone(), blksize, timeout_s, ctrl_sock_path.clone(), stop)?
@@ -1618,7 +1629,7 @@ priv fn run_renewer_stoppable(
     }
 }
 
-priv fn serve_cmd(o: BlockOpts, bucket: str, vol: str) -> u8 needs { BlockEnv, std.sys.Host, base.Outbound, bs3blk.BootClock, nbd.NbdSys, UnixConnect, std.sys.Threads, std.tasks.Tasks, std.os.Libc } fails { BadUsage, bs3blk.BlkErr } {
+priv fn serve_cmd(o: BlockOpts, bucket: str, vol: str) -> u8 needs { bs3blk.BlkSlots, std.sys.Host, base.Outbound, bs3blk.BootClock, nbd.NbdSys, UnixConnect, std.sys.Threads, std.tasks.Tasks, std.os.Libc } fails { BadUsage, bs3blk.BlkErr } {
     validate_volume_flags(o)?
     let has_unix = o.unix.is_some()
     let has_tcp = o.tcp.is_some()
@@ -1678,9 +1689,7 @@ priv fn serve_cmd(o: BlockOpts, bucket: str, vol: str) -> u8 needs { BlockEnv, s
             return 1
         }
     }
-    let vol_box = block_box_volume(vol_handle)
-    if vol_box == 0 || !block_set_volume_env(vol_box) {
-        if vol_box != 0 { block_unbox_volume(vol_box) }
+    if !block_publish_volume(vol_handle) {
         let _ = try { std.sys.Signals.close(move signals)?; true } catch { std.sys.IoError { .. } => false }
         cleanup_open_guard(move guard, vol_handle, timeout_ms)
         bs3blk.Volume.close(move vol_handle)
@@ -1742,8 +1751,7 @@ priv fn serve_cmd(o: BlockOpts, bucket: str, vol: str) -> u8 needs { BlockEnv, s
         }
         std.sync.Shared.release_atomic(move stop)
     }
-    block_unset_volume_env()
-    block_unbox_volume(vol_box)
+    block_unpublish_volume()
     bs3blk.Volume.close(move watch_vol)
     bs3blk.Volume.close(move renew_vol)
     bs3blk.Volume.close(move hydrate_vol)
@@ -1756,7 +1764,7 @@ priv fn ublk_attach_run(
     cfg: ublk.DriverConfig,
     stop: std.sync.Shared<std.sync.Atomic<bool>>,
     attached_id: std.sync.Shared<std.sync.Atomic<i32>>,
-) -> Result<i32, ublk.UblkErr> needs { BlockEnv, base.Outbound, bs3blk.BootClock, ublk.UblkSys, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Threads, std.tasks.Tasks } {
+) -> Result<i32, ublk.UblkErr> needs { bs3blk.BlkSlots, base.Outbound, bs3blk.BootClock, ublk.UblkSys, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Threads, std.tasks.Tasks } {
     provide { Bs3UblkBackend } {
         try {
             Result.Ok(ublk.attach_and_run_with_id(cfg, stop, attached_id)?)
@@ -1764,7 +1772,7 @@ priv fn ublk_attach_run(
     }
 }
 
-priv fn attach_cmd(o: BlockOpts, bucket: str, vol: str) -> u8 needs { BlockEnv, std.sys.Host, base.Outbound, bs3blk.BootClock, nbd.NbdSys, ublk.UblkSys, UnixConnect, std.sys.Threads, std.tasks.Tasks, std.os.Libc } fails { BadUsage, bs3blk.BlkErr } {
+priv fn attach_cmd(o: BlockOpts, bucket: str, vol: str) -> u8 needs { bs3blk.BlkSlots, std.sys.Host, base.Outbound, bs3blk.BootClock, nbd.NbdSys, ublk.UblkSys, UnixConnect, std.sys.Threads, std.tasks.Tasks, std.os.Libc } fails { BadUsage, bs3blk.BlkErr } {
     validate_volume_flags(o)?
     let driver_raw = o.driver ?? "auto"
     let driver: str = if driver_raw == "auto" {
@@ -1845,10 +1853,11 @@ priv fn attach_cmd(o: BlockOpts, bucket: str, vol: str) -> u8 needs { BlockEnv, 
         ctrl_fd = listener.into_raw_fd()
         ctrl_id = id
     }
-    let vol_box = block_box_volume(vol_handle)
-    if vol_box == 0 || !block_set_volume_env(vol_box) {
-        if vol_box != 0 { block_unbox_volume(vol_box) }
-        if ctrl_fd >= 0 { let _ = nbd.NbdSys.close_fd(ctrl_fd) }
+    if !block_publish_volume(vol_handle) {
+        if ctrl_fd >= 0 {
+            let _ = try { nbd.unix_unlink_owned(ctrl_sock.clone(), ctrl_id)?; true } catch { nbd.NbdErr { .. } => false }
+            let _ = nbd.NbdSys.close_fd(ctrl_fd)
+        }
         let _ = try { std.sys.Signals.close(move signals)?; true } catch { std.sys.IoError { .. } => false }
         cleanup_open_guard(move guard, vol_handle, timeout_ms)
         bs3blk.Volume.close(move vol_handle)
@@ -1952,8 +1961,7 @@ priv fn attach_cmd(o: BlockOpts, bucket: str, vol: str) -> u8 needs { BlockEnv, 
         std.sync.Shared.release_atomic(move attached_id)
         std.sync.Shared.release_atomic(move stop)
     }
-    block_unset_volume_env()
-    block_unbox_volume(vol_box)
+    block_unpublish_volume()
     bs3blk.Volume.close(move watch_vol)
     bs3blk.Volume.close(move renew_vol)
     bs3blk.Volume.close(move hydrate_vol)
@@ -1962,7 +1970,7 @@ priv fn attach_cmd(o: BlockOpts, bucket: str, vol: str) -> u8 needs { BlockEnv, 
     code
 }
 
-priv fn dispatch(o: BlockOpts) -> u8 needs { BlockEnv, std.sys.Host, base.Outbound, bs3blk.BootClock, nbd.NbdSys, ublk.UblkSys, csi.UnixSock, std.sys.Threads, std.tasks.Tasks, std.os.Libc, UnixConnect, WaitPid } fails { BadUsage, bs3blk.BlkErr } {
+priv fn dispatch(o: BlockOpts) -> u8 needs { bs3blk.BlkSlots, std.sys.Host, base.Outbound, bs3blk.BootClock, nbd.NbdSys, ublk.UblkSys, csi.UnixSock, std.sys.Threads, std.tasks.Tasks, std.os.Libc, UnixConnect, WaitPid } fails { BadUsage, bs3blk.BlkErr } {
     let w = o.words.clone()
     if w.is_empty() {
         fail BadUsage { why: "no block command given. Run: bs3 block --help" }
@@ -2597,7 +2605,7 @@ Run `bs3 block --help` for the command list.
 """
 }
 
-priv fn run_block(args: [str]) -> u8 needs { BlockEnv, std.sys.Host, base.Outbound, bs3blk.BootClock, nbd.NbdSys, ublk.UblkSys, csi.UnixSock, std.sys.Threads, std.tasks.Tasks, std.os.Libc, UnixConnect, WaitPid } {
+priv fn run_block(args: [str]) -> u8 needs { bs3blk.BlkSlots, std.sys.Host, base.Outbound, bs3blk.BootClock, nbd.NbdSys, ublk.UblkSys, csi.UnixSock, std.sys.Threads, std.tasks.Tasks, std.os.Libc, UnixConnect, WaitPid } {
     try {
         let o = parse_opts(args)?
         if o.help {

@@ -6,6 +6,7 @@ Package {
         symbols: [
             "bs3_csi_unix_listen",
             "bs3_csi_unix_accept",
+            "bs3_csi_unix_accept_timeout",
             "bs3_csi_unix_unlink",
             "bs3_csi_recv_some",
             "bs3_csi_send_all",

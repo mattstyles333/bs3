@@ -49,6 +49,13 @@ pub shareable extern service BootClock {
     fn boottime_ms() -> u64 = "bs3_boottime_ms"
 }
 
+/// Process-wide atomic slots for shared block handles (`c/boottime.c`).
+pub shareable extern service BlkSlots {
+    fn store(idx: u32, val: u64) -> () = "bs3_blk_slot_store"
+    fn load(idx: u32) -> u64 = "bs3_blk_slot_load"
+    fn next_rr() -> u64 = "bs3_blk_slot_next_rr"
+}
+
 /// Monotonic milliseconds since boot (`CLOCK_BOOTTIME`). Fails `EIO` if C returns `0`.
 pub fn boottime_ms() -> u64 needs { bs3blk.BootClock } fails { BlkErr } {
     let ms = BootClock.boottime_ms()
