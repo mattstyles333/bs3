@@ -1,0 +1,720 @@
+namespace nbd
+
+/// Block-device operations behind an NBD export.
+/// Implementations wrap any volume (for example `bs3blk.Volume`) and are shared by all connections.
+pub shareable service BlockBackend {
+    fn size_bytes() -> u64
+    fn preferred_block_size() -> u32
+    fn is_read_only() -> bool
+    fn read(off: u64, len: u64) -> Vec<u8> fails { NbdErr }
+    fn write(off: u64, data: [u8], fua: bool) fails { NbdErr }
+    fn trim(off: u64, len: u64, fua: bool) fails { NbdErr }
+    fn write_zeroes(off: u64, len: u64, fua: bool, no_hole: bool) fails { NbdErr }
+    fn flush() fails { NbdErr }
+    fn resize_online(new_size: u64) -> u64 fails { NbdErr }
+}
+
+/// Configuration for a multi-connection NBD server.
+pub struct ServeConfig {
+    pub export_name: str
+    pub max_conns: u64 = 16
+    pub ctrl_sock_path: str = ""
+}
+
+const IO_TIMEOUT_MS: i32 = 250
+const ACCEPT_TIMEOUT_MS: i32 = 100
+const MAX_OPTIONS: u64 = 64
+const SECTOR_BYTES: u64 = 512
+const EROFS: i32 = 30
+const EAGAIN: i32 = 11
+const EINTR: i32 = 4
+const DEFAULT_BLOCK_SIZE: u32 = 4096
+const SOCK_MODE_0600: i32 = 384
+const CTRL_WORKERS: u64 = 8
+const CTRL_IDLE_TICKS: u64 = 20
+
+/// Computes the transmission flags advertised for the current backend.
+pub fn transmission_flags() -> u16 needs { BlockBackend } {
+    if BlockBackend.is_read_only() {
+        TRANSMISSION_HAS_FLAGS | TRANSMISSION_READ_ONLY | TRANSMISSION_CAN_MULTI_CONN
+    } else {
+        TRANSMISSION_HAS_FLAGS |
+            TRANSMISSION_SEND_FLUSH |
+            TRANSMISSION_SEND_FUA |
+            TRANSMISSION_SEND_TRIM |
+            TRANSMISSION_SEND_WRITE_ZEROES |
+            TRANSMISSION_CAN_MULTI_CONN
+    }
+}
+
+priv fn stopping(stop: std.sync.Shared<std.sync.Atomic<bool>>) -> bool {
+    std.sync.Shared.with(stop) { s => s.load(.Acquire) }
+}
+
+priv fn set_stopping(stop: std.sync.Shared<std.sync.Atomic<bool>>, value: bool) {
+    std.sync.Shared.with(stop) { s => s.store(value, .Release) }
+}
+
+priv fn recv_exact(sock: NbdSock, mut buf: std.bytes.Bytes, stop: std.sync.Shared<std.sync.Atomic<bool>>) -> bool needs { NbdSys } {
+    let want = buf.len()
+    let off: u64 = 0
+    while off < want {
+        if stopping(stop) { return false }
+        let dst = buf.slice_mut(off, want)
+        match try sock.recv_some(mut dst) {
+            .Ok(got) => {
+                if got == 0 { return false }
+                off += got
+            },
+            .Err(e) => {
+                if e.errno == EINTR || e.errno == EAGAIN { continue }
+                return false
+            },
+        }
+    }
+    true
+}
+
+priv fn send_bytes(sock: NbdSock, data: [u8]) -> bool needs { NbdSys } {
+    if data.len() == 0 { return true }
+    match try sock.send_all(data) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+priv fn send_str(sock: NbdSock, text: str) -> bool needs { NbdSys } {
+    let bytes = std.bytes.of_str(text)
+    send_bytes(sock, bytes.view_of())
+}
+
+priv fn send_rep_err(sock: NbdSock, opt: u32, code: u32, msg: str) -> bool needs { NbdSys } {
+    let out: Vec<u8> = []
+    encode_rep_err(mut out, opt, code, msg)
+    send_bytes(sock, out.view_of())
+}
+
+priv fn negotiate(sock: NbdSock, export_name: str, stop: std.sync.Shared<std.sync.Atomic<bool>>) -> bool needs { BlockBackend, NbdSys } {
+    let greeting: Vec<u8> = []
+    encode_server_greeting(mut greeting)
+    if !send_bytes(sock, greeting.view_of()) { return false }
+
+    let flags_buf = std.bytes.Bytes.zeroed(CLIENT_FLAGS_LEN)
+    if !recv_exact(sock, mut flags_buf, stop) { return false }
+    let client_flags = match try decode_client_flags(flags_buf.view_of()) {
+        .Ok(v) => v,
+        .Err(_) => return false,
+    }
+    let no_zeroes = (client_flags & NBD_FLAG_C_NO_ZEROES) != 0
+
+    let count: u64 = 0
+    while !stopping(stop) {
+        if count >= MAX_OPTIONS {
+            let _ = send_rep_err(sock, 0, REP_ERR_POLICY, "too many options")
+            return false
+        }
+        count += 1
+        let hdr = std.bytes.Bytes.zeroed(OPT_HEADER_LEN)
+        if !recv_exact(sock, mut hdr, stop) { return false }
+        let (opt, len): (u32, u32) = match try decode_option_header(hdr.view_of()) {
+            .Ok(v) => v,
+            .Err(_) => return false,
+        }
+        let body = std.bytes.Bytes.zeroed(len.to_u64())
+        if !recv_exact(sock, mut body, stop) { return false }
+
+        if opt == OPT_ABORT {
+            let out: Vec<u8> = []
+            encode_rep_ack(mut out, opt)
+            let _ = send_bytes(sock, out.view_of())
+            return false
+        } else if opt == OPT_LIST {
+            if len != 0 {
+                if !send_rep_err(sock, opt, REP_ERR_INVALID, "OPT_LIST takes no payload") { return false }
+            } else {
+                let out: Vec<u8> = []
+                encode_rep_server(mut out, opt, export_name, "bs3 nbd export")
+                encode_rep_ack(mut out, opt)
+                if !send_bytes(sock, out.view_of()) { return false }
+            }
+        } else if opt == OPT_EXPORT_NAME {
+            // Legacy option: on success reply with size + flags (+ zeros), on any error
+            // close the connection immediately without an NBD_REP_* frame.
+            let name = match try std.text.from_utf8_slice(body.view_of()) {
+                .Ok(v) => v,
+                .Err(_) => return false,
+            }
+            if !(name.is_empty() || name == export_name) { return false }
+            let out: Vec<u8> = []
+            encode_export_name_reply(mut out, BlockBackend.size_bytes(), transmission_flags(), no_zeroes)
+            if !send_bytes(sock, out.view_of()) { return false }
+            return true
+        } else if opt == OPT_INFO || opt == OPT_GO {
+            let decoded = match try decode_go_info_body(body.view_of()) {
+                .Ok(v) => v,
+                .Err(_) => {
+                    if !send_rep_err(sock, opt, REP_ERR_INVALID, "invalid OPT_INFO/OPT_GO payload") { return false }
+                    continue
+                },
+            }
+            let (name, infos) = decoded
+            if !(name.is_empty() || name == export_name) {
+                if !send_rep_err(sock, opt, REP_ERR_UNKNOWN, "unknown export") { return false }
+                continue
+            }
+            let raw_pref = BlockBackend.preferred_block_size()
+            let pref = if raw_pref < 512 || raw_pref > MAX_IO_BYTES { DEFAULT_BLOCK_SIZE } else { raw_pref }
+            let size = BlockBackend.size_bytes()
+            let tflags = transmission_flags()
+            let wants_name = false
+            for info in infos {
+                if info == INFO_NAME { wants_name = true }
+            }
+            let out: Vec<u8> = []
+            encode_rep_info_export(mut out, opt, size, tflags)
+            encode_rep_info_block_size(mut out, opt, 512, pref, MAX_IO_BYTES)
+            if wants_name { encode_rep_info_name(mut out, opt, export_name) }
+            encode_rep_ack(mut out, opt)
+            if !send_bytes(sock, out.view_of()) { return false }
+            if opt == OPT_GO { return true }
+        } else {
+            if !send_rep_err(sock, opt, REP_ERR_UNSUP, "unsupported option") { return false }
+        }
+    }
+    false
+}
+
+/// Serves one fixed-newstyle NBD connection: greeting, option negotiation, then transmission.
+pub fn serve_socket(move sock: NbdSock, export_name: str, stop: std.sync.Shared<std.sync.Atomic<bool>>) needs { BlockBackend, NbdSys } {
+    let _ = sock.set_timeout_ms(IO_TIMEOUT_MS)
+    if stopping(stop) {
+        NbdSock.close(move sock)
+        return
+    }
+    if negotiate(sock, export_name, stop) {
+        serve_transmission(move sock, stop)
+    } else {
+        NbdSock.close(move sock)
+    }
+}
+
+/// Serves raw NBD transmission requests until disconnect, EOF, stop, or fatal framing error.
+/// Recoverable request errors drain any write payload first and reply on the same connection.
+pub fn serve_transmission(move sock: NbdSock, stop: std.sync.Shared<std.sync.Atomic<bool>>) needs { BlockBackend, NbdSys } {
+    let _ = sock.set_timeout_ms(IO_TIMEOUT_MS)
+    while !stopping(stop) {
+        let hdr = std.bytes.Bytes.zeroed(REQUEST_HEADER_LEN)
+        if !recv_exact(sock, mut hdr, stop) { break }
+        let req = match try decode_request_header(hdr.view_of()) {
+            .Ok(r) => r,
+            .Err(_) => break,
+        }
+        let payload_len = if req.cmd == CMD_WRITE { req.length.to_u64() } else { 0 }
+        let payload = std.bytes.Bytes.zeroed(payload_len)
+        if payload_len > 0 && !recv_exact(sock, mut payload, stop) { break }
+        if req.cmd == CMD_DISC { break }
+
+        let err: u32 = 0
+        let read_data: Vec<u8> = []
+        let is_read = req.cmd == CMD_READ
+
+        if !is_known_command(req.cmd) || !validate_request_flags(req.cmd, req.flags) {
+            err = NBD_EINVAL
+        }
+        if err == 0 && BlockBackend.is_read_only() && (req.cmd == CMD_WRITE || req.cmd == CMD_TRIM || req.cmd == CMD_WRITE_ZEROES || req.cmd == CMD_FLUSH) {
+            err = errno_to_nbd(EROFS)
+        }
+        if err == 0 {
+            let off = req.offset
+            let len = req.length.to_u64()
+            if req.cmd == CMD_READ && req.length > MAX_IO_BYTES {
+                err = NBD_EINVAL
+            } else if req.cmd == CMD_FLUSH && (off != 0 || req.length != 0) {
+                err = NBD_EINVAL
+            } else if req.cmd == CMD_TRIM && req.length == 0 {
+                err = NBD_EINVAL
+            } else {
+                let size = BlockBackend.size_bytes()
+                let aligned = (off % SECTOR_BYTES == 0) && (len % SECTOR_BYTES == 0)
+                let overflow = off > std.u64.MAX - len
+                let in_bounds = false
+                if !overflow && off <= size {
+                    in_bounds = len <= size - off
+                }
+                if !aligned || !in_bounds { err = NBD_EINVAL }
+            }
+        }
+        if err == 0 {
+            let fua = (req.flags & CMD_FLAG_FUA) != 0
+            let no_hole = (req.flags & CMD_FLAG_NO_HOLE) != 0
+            if req.cmd == CMD_READ {
+                match try BlockBackend.read(req.offset, req.length.to_u64()) {
+                    .Ok(data) => {
+                        if data.len() != req.length.to_u64() {
+                            err = NBD_EIO
+                        } else {
+                            read_data = move data
+                        }
+                    },
+                    .Err(e) => { err = errno_to_nbd(e.errno) },
+                }
+            } else if req.cmd == CMD_WRITE {
+                match try BlockBackend.write(req.offset, payload.view_of(), fua) {
+                    .Ok(_) => {},
+                    .Err(e) => { err = errno_to_nbd(e.errno) },
+                }
+            } else if req.cmd == CMD_TRIM {
+                match try BlockBackend.trim(req.offset, req.length.to_u64(), fua) {
+                    .Ok(_) => {},
+                    .Err(e) => { err = errno_to_nbd(e.errno) },
+                }
+            } else if req.cmd == CMD_WRITE_ZEROES {
+                match try BlockBackend.write_zeroes(req.offset, req.length.to_u64(), fua, no_hole) {
+                    .Ok(_) => {},
+                    .Err(e) => { err = errno_to_nbd(e.errno) },
+                }
+            } else if req.cmd == CMD_FLUSH {
+                // FLUSH already flushes and waits for durability; FUA adds no extra work.
+                match try BlockBackend.flush() {
+                    .Ok(_) => {},
+                    .Err(e) => { err = errno_to_nbd(e.errno) },
+                }
+            } else {
+                err = NBD_EINVAL
+            }
+        }
+
+        let reply = encode_simple_reply(req.handle, err)
+        if !send_bytes(sock, reply.view_of()) { break }
+        if is_read && err == 0 {
+            if !send_bytes(sock, read_data.view_of()) { break }
+        }
+    }
+    NbdSock.close(move sock)
+}
+
+@derive(Copy)
+priv struct AttachState {
+    fd: i64,
+    blksize: u32,
+}
+
+@derive(Copy)
+priv struct ControlState {
+    detached: bool,
+    size_bytes: u64,
+}
+
+priv fn ctrl_unlink_quiet(path: str, id: UnixId) needs { NbdSys } {
+    if path.is_empty() {
+        return
+    }
+    let bytes = std.bytes.of_str(path)
+    let _ = NbdSys.unix_unlink_owned(bytes.view_of(), bytes.len(), id.dev, id.ino)
+}
+
+priv fn cleanup_attached_device(dev_fd: i32, attached_socks: u64) needs { NbdSys } {
+    if attached_socks > 0 {
+        let _ = NbdSys.disconnect(dev_fd)
+    }
+}
+
+priv fn ctrl_resize_attach(attach: std.sync.Shared<std.sync.Mutex<AttachState>>) -> (Option<i32>, u32) {
+    std.sync.Shared.with_mutex(attach) { mut st =>
+        let f: Option<i32> = if st.fd < 0 { Option<i32>.None } else { .Some(st.fd.to_i32()) }
+        (f, st.blksize)
+    }
+}
+
+priv fn handle_ctrl_line(line: str, stop: std.sync.Shared<std.sync.Atomic<bool>>, attach: std.sync.Shared<std.sync.Mutex<AttachState>>, ctrl: std.sync.Shared<std.sync.Mutex<ControlState>>) -> str needs { BlockBackend, NbdSys } {
+    let text = line.trim()
+    if text == "" {
+        return "ERR empty command\n"
+    }
+    if text == "STATUS" {
+        let size = std.sync.Shared.with_mutex(ctrl) { mut st => st.size_bytes }
+        let ro: u32 = if BlockBackend.is_read_only() { 1 } else { 0 }
+        return "OK size=${size} ro=${ro}\n"
+    }
+    if text == "DETACH" {
+        std.sync.Shared.with_mutex(ctrl) { mut st =>
+            if !st.detached {
+                st.detached = true
+                set_stopping(stop, true)
+                let (fd_opt, _) = ctrl_resize_attach(attach)
+                if fd_opt is .Some(fd) { let _ = NbdSys.disconnect(fd) }
+            }
+        }
+        return "OK\n"
+    }
+    let parts = text.split(" ")
+    if parts.len() == 2 && parts[0] == "RESIZE" {
+        let requested = std.num.parse_u64(parts[1]) catch { std.Malformed { .. } => return "ERR invalid size\n", std.Overflow { .. } => return "ERR invalid size\n" }
+        let outcome: Result<u64, str> = std.sync.Shared.with_mutex(ctrl) { mut st =>
+            if st.detached {
+                .Err("ERR EINVAL detaching\n")
+            } else {
+                match try BlockBackend.resize_online(requested) {
+                    .Err(e) => .Err("ERR ${e.why}\n"),
+                    .Ok(new_size) => {
+                        st.size_bytes = new_size
+                        let (fd_opt, blksize) = ctrl_resize_attach(attach)
+                        if fd_opt is .Some(fd) {
+                            let rc = NbdSys.set_size(fd, blksize, new_size)
+                            if rc < 0 {
+                                let code = NbdSys.last_errno()
+                                .Err("ERR set_size errno ${code}\n")
+                            } else {
+                                .Ok(new_size)
+                            }
+                        } else {
+                            .Ok(new_size)
+                        }
+                    },
+                }
+            }
+        }
+        match outcome {
+            .Ok(new_size) => return "OK ${new_size}\n",
+            .Err(msg) => return msg,
+        }
+    }
+    "ERR unknown command\n"
+}
+
+priv fn ctrl_process_lines(sock: NbdSock, mut acc: std.bytes.Bytes, stop: std.sync.Shared<std.sync.Atomic<bool>>, attach: std.sync.Shared<std.sync.Mutex<AttachState>>, ctrl: std.sync.Shared<std.sync.Mutex<ControlState>>) -> bool needs { BlockBackend, NbdSys } {
+    let done = false
+    while !done {
+        if stopping(stop) { return false }
+        let i: u64 = 0
+        let found = false
+        while i < acc.len() {
+            if acc.byte(i) == 10 { found = true; break }
+            i += 1
+        }
+        if !found { break }
+        let raw = acc.view_range(0, i)
+        let parsed: Option<str> = match try std.text.from_utf8_slice(raw) {
+            .Ok(s) => .Some(s),
+            .Err(_) => .None,
+        }
+        acc.consume(i + 1)
+        let reply = if parsed is .Some(line) {
+            handle_ctrl_line(line, stop, attach, ctrl)
+        } else {
+            "ERR invalid utf8\n"
+        }
+        if !send_str(sock, reply) { return false }
+        if stopping(stop) { return false }
+    }
+    true
+}
+
+priv fn serve_ctrl_conn(move sock: NbdSock, stop: std.sync.Shared<std.sync.Atomic<bool>>, attach: std.sync.Shared<std.sync.Mutex<AttachState>>, ctrl: std.sync.Shared<std.sync.Mutex<ControlState>>) needs { BlockBackend, NbdSys } {
+    let _ = sock.set_timeout_ms(IO_TIMEOUT_MS)
+    let acc = std.bytes.Bytes.with_capacity(512)
+    let temp = std.bytes.Bytes.zeroed(512)
+    let idle_ticks: u64 = 0
+    while !stopping(stop) {
+        let dst = temp.slice_mut(0, 512)
+        let got = match try sock.recv_some(mut dst) {
+            .Ok(n) => n,
+            .Err(e) => {
+                if e.errno == EINTR { continue }
+                if e.errno == EAGAIN {
+                    if stopping(stop) { break }
+                    idle_ticks += 1
+                    if idle_ticks >= CTRL_IDLE_TICKS { break }
+                    continue
+                }
+                break
+            },
+        }
+        idle_ticks = 0
+        if got == 0 { break }
+        acc.push_bytes(temp.view_range(0, got))
+        if acc.len() > 4096 {
+            let _ = send_str(sock, "ERR line too long\n")
+            break
+        }
+        if !ctrl_process_lines(sock, mut acc, stop, attach, ctrl) { break }
+    }
+    NbdSock.close(move sock)
+}
+
+priv fn ctrl_release_slot(active: std.sync.Shared<std.sync.Atomic<u64>>) {
+    std.sync.Shared.with(active) { a => { let _ = a.fetch_sub(1, .AcqRel) } }
+}
+
+priv fn ctrl_accept_loop(fd: i32, path: str, id: UnixId, stop: std.sync.Shared<std.sync.Atomic<bool>>, conns: std.sync.Channel<i32>, active: std.sync.Shared<std.sync.Atomic<u64>>) needs { NbdSys } {
+    let listener = NbdSock.from_fd(fd)
+    while !stopping(stop) {
+        match accept_timeout(listener, ACCEPT_TIMEOUT_MS) {
+            .Some(conn) => {
+                let admitted = std.sync.Shared.with(active) { a =>
+                    if a.load(.Acquire) >= CTRL_WORKERS {
+                        false
+                    } else {
+                        let _ = a.fetch_add(1, .AcqRel)
+                        true
+                    }
+                }
+                if !admitted {
+                    NbdSock.close(move conn)
+                } else {
+                    let raw = conn.into_raw_fd()
+                    match std.sync.Channel.try_send(conns, raw) {
+                        .Ok(_) => {},
+                        .Err(.Full { item }) => {
+                            let _ = NbdSys.close_fd(item)
+                            ctrl_release_slot(active)
+                        },
+                        .Err(.Closed { item }) => {
+                            let _ = NbdSys.close_fd(item)
+                            ctrl_release_slot(active)
+                        },
+                    }
+                }
+            },
+            .None => {},
+        }
+    }
+    loop {
+        match std.sync.Channel.try_recv(conns) {
+            .Ok(cfd) => {
+                let _ = NbdSys.close_fd(cfd)
+                ctrl_release_slot(active)
+            },
+            .Err(_) => break,
+        }
+    }
+    for _ in 0..CTRL_WORKERS {
+        let _ = std.sync.Channel.send(conns, -1)
+    }
+    // Unlink while the listener fd still pins the owned inode so a replacing
+    // server cannot reuse the inode before cleanup completes.
+    ctrl_unlink_quiet(path, id)
+    NbdSock.close(move listener)
+}
+
+priv fn run_ctrl_pool(fd: i32, path: str, id: UnixId, stop: std.sync.Shared<std.sync.Atomic<bool>>, attach: std.sync.Shared<std.sync.Mutex<AttachState>>) needs { BlockBackend, NbdSys, std.tasks.Tasks } {
+    let conns = std.sync.Channel.new<i32>(CTRL_WORKERS)
+    let active = std.sync.Shared.new_atomic<u64>(0)
+    let ctrl = std.sync.Shared.new_mutex<ControlState>(ControlState { detached: false, size_bytes: BlockBackend.size_bytes() })
+    std.tasks.parallel_for(CTRL_WORKERS + 1) { i =>
+        if i == 0 {
+            ctrl_accept_loop(fd, path.clone(), id, stop, conns, active)
+        } else {
+            loop {
+                match try std.sync.Channel.recv(conns) {
+                    .Ok(cfd) => {
+                        if cfd < 0 { break }
+                        let sock = NbdSock.from_fd(cfd)
+                        serve_ctrl_conn(move sock, stop, attach, ctrl)
+                        ctrl_release_slot(active)
+                    },
+                    .Err(_) => break,
+                }
+            }
+        }
+    }
+    std.sync.Shared.release_atomic(move active)
+    std.sync.Shared.release_mutex(move ctrl)
+    std.sync.Channel.release(move conns)
+}
+
+priv fn run_listener(move listener: NbdSock, cfg: ServeConfig, stop: std.sync.Shared<std.sync.Atomic<bool>>, data_path: str, data_id: UnixId) -> u8 needs { BlockBackend, NbdSys, std.tasks.Tasks, std.sys.Stdio } {
+    let attach = std.sync.Shared.new_mutex<AttachState>(AttachState { fd: -1, blksize: 512 })
+    let (ctrl_fd, ctrl_id): (i32, UnixId) = if cfg.ctrl_sock_path.is_empty() {
+        (-1, UnixId { dev: 0, ino: 0 })
+    } else {
+        match try unix_listen(cfg.ctrl_sock_path, SOCK_MODE_0600) {
+            .Ok(pair) => {
+                let (ctrl_listener, id) = pair
+                (ctrl_listener.into_raw_fd(), id)
+            },
+            .Err(e) => {
+                std.sys.Stdio.eprintln("nbd: cannot listen on ${cfg.ctrl_sock_path}: ${e.why}")
+                std.sync.Shared.release_mutex(move attach)
+                ctrl_unlink_quiet(data_path, data_id)
+                NbdSock.close(move listener)
+                return 1
+            },
+        }
+    }
+    let max_conns = std.num.min(std.num.max(cfg.max_conns, 1), 63)
+    let conns = std.sync.Channel.new<i32>(max_conns)
+    let code: u8 = 0
+    scope {
+        let pool = fork {
+            std.tasks.parallel_for(max_conns) { _worker =>
+                loop {
+                    match try std.sync.Channel.recv(conns) {
+                        .Ok(cfd) => {
+                            if cfd < 0 { break }
+                            let sock = NbdSock.from_fd(cfd)
+                            serve_socket(move sock, cfg.export_name.clone(), stop)
+                        },
+                        .Err(_) => break,
+                    }
+                }
+            }
+        }
+        let ctrl_pool = fork {
+            if ctrl_fd >= 0 {
+                run_ctrl_pool(ctrl_fd, cfg.ctrl_sock_path.clone(), ctrl_id, stop, attach)
+            }
+        }
+        while !stopping(stop) {
+            match accept_timeout(listener, ACCEPT_TIMEOUT_MS) {
+                .Some(conn) => {
+                    let raw = conn.into_raw_fd()
+                    match std.sync.Channel.try_send(conns, raw) {
+                        .Ok(_) => {},
+                        .Err(.Full { item }) => { let _ = NbdSys.close_fd(item) },
+                        .Err(.Closed { item }) => { let _ = NbdSys.close_fd(item) },
+                    }
+                },
+                .None => {},
+            }
+        }
+        loop {
+            match std.sync.Channel.try_recv(conns) {
+                .Ok(fd) => { let _ = NbdSys.close_fd(fd) },
+                .Err(_) => break,
+            }
+        }
+        for _ in 0..max_conns {
+            let _ = std.sync.Channel.send(conns, -1)
+        }
+        std.tasks.Task.join_ok(move pool)
+        std.tasks.Task.join_ok(move ctrl_pool)
+    }
+    std.sync.Channel.release(move conns)
+    // Unlink while the listener fd still pins the owned inode so a replacing
+    // server cannot reuse the inode before cleanup completes.
+    ctrl_unlink_quiet(data_path, data_id)
+    NbdSock.close(move listener)
+    std.sync.Shared.release_mutex(move attach)
+    code
+}
+
+/// Binds a Unix socket (mode 0600) and serves NBD over it until `stop` is set.
+pub fn serve_unix(sock_path: str, cfg: ServeConfig, stop: std.sync.Shared<std.sync.Atomic<bool>>) -> u8 needs { BlockBackend, NbdSys, std.tasks.Tasks, std.sys.Stdio } {
+    if sock_path.is_empty() {
+        std.sys.Stdio.eprintln("nbd: data socket path must not be empty (EINVAL)")
+        return 1
+    }
+    if !cfg.ctrl_sock_path.is_empty() && std.path.normalize(sock_path) == std.path.normalize(cfg.ctrl_sock_path) {
+        std.sys.Stdio.eprintln("nbd: data and control socket paths must differ (EINVAL)")
+        return 1
+    }
+    let (listener, data_id) = match try unix_listen(sock_path, SOCK_MODE_0600) {
+        .Ok((sock, id)) => (sock, id),
+        .Err(e) => {
+            std.sys.Stdio.eprintln("nbd: cannot listen on ${sock_path}: ${e.why}")
+            return 1
+        },
+    }
+    run_listener(move listener, cfg, stop, sock_path, data_id)
+}
+
+/// Binds a TCP listener on `host:port` and serves NBD over it until `stop` is set.
+pub fn serve_tcp(host: str, port: u16, cfg: ServeConfig, stop: std.sync.Shared<std.sync.Atomic<bool>>) -> u8 needs { BlockBackend, NbdSys, std.tasks.Tasks, std.sys.Stdio } {
+    let listener = match try tcp_listen(host, port, 128) {
+        .Ok(s) => s,
+        .Err(e) => {
+            std.sys.Stdio.eprintln("nbd: cannot listen on ${host}:${port}: ${e.why}")
+            return 1
+        },
+    }
+    run_listener(move listener, cfg, stop, "", UnixId { dev: 0, ino: 0 })
+}
+
+/// Opens `/dev/nbdX`, attaches the server end of a socketpair, configures the device, serves
+/// transmission in a scoped task, and blocks in `NBD_DO_IT` until decoded stop/disconnect.
+pub fn attach_nbd_dev(dev_path: str, blksize: u32, timeout_s: u32, ctrl_sock_path: str, stop: std.sync.Shared<std.sync.Atomic<bool>>) needs { BlockBackend, NbdSys, std.tasks.Tasks } fails { NbdErr } {
+    let abi = abi_check()
+    if abi != 0 {
+        fail NbdErr { errno: 22, why: "nbd abi check failed" }
+    }
+    let size = BlockBackend.size_bytes()
+    let flags = transmission_flags().to_u32()
+    let dev = NbdDev.open(dev_path)?
+    defer NbdDev.close(move dev)
+    let dev_fd = dev.raw_fd()
+
+    let (kernel_sock, server_sock) = socketpair()?
+    let attached_socks: u64 = 0
+    match NbdDev.add_sock(dev, move kernel_sock) {
+        .Ok(_) => { attached_socks += 1 },
+        .Err((sock, e)) => {
+            NbdSock.close(move sock)
+            NbdSock.close(move server_sock)
+            // Never mutate or disconnect a device this invocation did not attach to.
+            cleanup_attached_device(dev_fd, attached_socks)
+            fail e
+        },
+    }
+    match try NbdDev.configure(dev, blksize, size, flags, timeout_s) {
+        .Ok(_) => {},
+        .Err(e) => {
+            NbdSock.close(move server_sock)
+            cleanup_attached_device(dev_fd, attached_socks)
+            fail e
+        },
+    }
+
+    let ctrl_fd: i32 = -1
+    let ctrl_id = UnixId { dev: 0, ino: 0 }
+    if !ctrl_sock_path.is_empty() {
+        match try unix_listen(ctrl_sock_path, SOCK_MODE_0600) {
+            .Ok(pair) => {
+                let (l, id) = pair
+                ctrl_fd = l.into_raw_fd()
+                ctrl_id = id
+            },
+            .Err(e) => {
+                NbdSock.close(move server_sock)
+                cleanup_attached_device(dev_fd, attached_socks)
+                fail e
+            },
+        }
+    }
+    let server_fd = server_sock.into_raw_fd()
+    let attach = std.sync.Shared.new_mutex<AttachState>(AttachState { fd: dev_fd.to_i64(), blksize })
+    let do_err: Option<NbdErr> = Option.None
+    let was_stopped = false
+    scope {
+        let trans = fork {
+            let sock = NbdSock.from_fd(server_fd)
+            serve_transmission(move sock, stop)
+        }
+        let watch = fork {
+            while !stopping(stop) {
+                match try std.tasks.sleep(std.time.millis(25)) {
+                    .Ok(_) => {},
+                    .Err(std.tasks.Cancelled { .. }) => break,
+                }
+            }
+            cleanup_attached_device(dev_fd, attached_socks)
+        }
+        let ctrl = fork {
+            if ctrl_fd >= 0 {
+                run_ctrl_pool(ctrl_fd, ctrl_sock_path.clone(), ctrl_id, stop, attach)
+            }
+        }
+        do_err = match try NbdDev.do_it(dev) {
+            .Ok(_) => Option.None,
+            .Err(e) => Option.Some(e),
+        }
+        was_stopped = stopping(stop)
+        set_stopping(stop, true)
+        cleanup_attached_device(dev_fd, attached_socks)
+        std.tasks.Task.join_ok(move trans)
+        std.tasks.Task.join_ok(move watch)
+        std.tasks.Task.join_ok(move ctrl)
+    }
+    std.sync.Shared.release_mutex(move attach)
+    if do_err is .Some(e) && !was_stopped { fail e }
+}

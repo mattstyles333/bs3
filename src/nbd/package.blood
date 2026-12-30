@@ -1,7 +1,7 @@
 Package {
     name: "nbd"
     version: "0.1.0"
-    /// Linux 6.8+ `/dev/nbdX` ioctl & AF_UNIX socketpair shim (`c/nbd_ioctl.c`); zero external C library dependencies.
+    /// Linux 6.8+ `/dev/nbdX` ioctl, socketpair and listener shim (`c/nbd_ioctl.c`); zero external C library dependencies.
     ffi: Ffi {
         symbols: [
             "bs3_nbd_abi_check",
@@ -16,6 +16,12 @@ Package {
             "bs3_nbd_close_fd",
             "bs3_nbd_sock_send_all",
             "bs3_nbd_sock_recv_some",
+            "bs3_nbd_sock_set_timeout",
+            "bs3_nbd_unix_listen",
+            "bs3_nbd_unix_unlink_owned",
+            "bs3_nbd_tcp_listen",
+            "bs3_nbd_tcp_local_port",
+            "bs3_nbd_accept_timeout",
         ]
         linux: Link { c_sources: ["c/nbd_ioctl.c"] }
     }

@@ -7,13 +7,22 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <arpa/inet.h>
 #include <linux/fs.h>
 #include <linux/nbd.h>
+#include <netinet/in.h>
+#include <poll.h>
+#include <stdatomic.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/time.h>
+#include <sys/un.h>
 #include <unistd.h>
 
 /* Userspace NBD transmission flag for WRITE_ZEROES (gap bit 6 in <linux/nbd.h>). */
@@ -312,4 +321,667 @@ long long bs3_nbd_sock_recv_some(int fd, uint8_t *buf, size_t len) {
     }
     g_last_errno = 0;
     return (long long)n;
+}
+
+
+/* Sets send and receive timeouts on a socket so blocking userspace NBD loops
+ * can observe the server stop flag. Returns 0 or -1 with errno. */
+int bs3_nbd_sock_set_timeout(int fd, int timeout_ms) {
+    if (fd < 0) {
+        return fail_errno(EBADF);
+    }
+    if (timeout_ms < 0) {
+        return fail_errno(EINVAL);
+    }
+    struct timeval tv;
+    tv.tv_sec = (time_t)(timeout_ms / 1000);
+    tv.tv_usec = (suseconds_t)((timeout_ms % 1000) * 1000);
+    if (setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, (socklen_t)sizeof(tv)) != 0) {
+        return fail_errno(errno);
+    }
+    if (setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, (socklen_t)sizeof(tv)) != 0) {
+        return fail_errno(errno);
+    }
+    g_last_errno = 0;
+    return 0;
+}
+
+/* Validates and copies a filesystem Unix socket path plus its sockaddr_un. */
+static int make_unix_addr(const uint8_t *path_bytes, size_t len, char *path_out,
+                          size_t path_cap, struct sockaddr_un *addr_out) {
+    if (path_bytes == NULL || len == 0u) {
+        return fail_errno(EINVAL);
+    }
+    if (memchr(path_bytes, '\0', len) != NULL) {
+        return fail_errno(EINVAL);
+    }
+    if (len >= sizeof(addr_out->sun_path)) {
+        return fail_errno(ENAMETOOLONG);
+    }
+    if (path_out == NULL || path_cap < sizeof(addr_out->sun_path)) {
+        return fail_errno(EINVAL);
+    }
+    memset(addr_out, 0, sizeof(*addr_out));
+    addr_out->sun_family = (sa_family_t)AF_UNIX;
+    memcpy(addr_out->sun_path, path_bytes, len);
+    addr_out->sun_path[len] = '\0';
+    memcpy(path_out, path_bytes, len);
+    path_out[len] = '\0';
+    return 0;
+}
+
+/* Sets the mode on an O_PATH fd's inode via /proc without following path symlinks. */
+static int set_socket_mode(int pfd, mode_t mode) {
+    char proc[64];
+    static const char prefix[] = "/proc/self/fd/";
+    size_t prefix_len = sizeof(prefix) - 1u;
+    memcpy(proc, prefix, prefix_len);
+    char digits[24];
+    size_t nd = 0u;
+    unsigned int v = (unsigned int)pfd;
+    if (v == 0u) {
+        digits[nd++] = '0';
+    }
+    while (v > 0u && nd < sizeof(digits)) {
+        digits[nd++] = (char)('0' + (int)(v % 10u));
+        v /= 10u;
+    }
+    if (prefix_len + nd + 1u > sizeof(proc)) {
+        return fail_errno(ENAMETOOLONG);
+    }
+    for (size_t i = 0u; i < nd; i++) {
+        proc[prefix_len + i] = digits[nd - 1u - i];
+    }
+    proc[prefix_len + nd] = '\0';
+    if (chmod(proc, mode) != 0) {
+        return fail_errno(errno);
+    }
+    return 0;
+}
+
+static _Atomic unsigned long g_tmp_seq = 0u;
+
+/* Splits a validated Unix socket path into its parent directory and basename.
+ * Rejects empty paths, trailing slashes, and "." / ".." basenames. */
+static int split_unix_path(const char *path, char *parent_out, size_t parent_cap,
+                           char *base_out, size_t base_cap) {
+    size_t len = strlen(path);
+    if (len == 0u || path[len - 1u] == '/') {
+        return fail_errno(EINVAL);
+    }
+    const char *slash = strrchr(path, '/');
+    const char *base = slash != NULL ? slash + 1 : path;
+    size_t base_len = strlen(base);
+    if (base_len == 0u || strcmp(base, ".") == 0 || strcmp(base, "..") == 0) {
+        return fail_errno(EINVAL);
+    }
+    if (base_len + 1u > base_cap) {
+        return fail_errno(ENAMETOOLONG);
+    }
+    memcpy(base_out, base, base_len + 1u);
+    if (slash == NULL) {
+        if (parent_cap < 2u) {
+            return fail_errno(ENAMETOOLONG);
+        }
+        parent_out[0] = '.';
+        parent_out[1] = '\0';
+    } else {
+        size_t parent_len = (size_t)(slash - path);
+        if (parent_len == 0u) {
+            if (parent_cap < 2u) {
+                return fail_errno(ENAMETOOLONG);
+            }
+            parent_out[0] = '/';
+            parent_out[1] = '\0';
+        } else {
+            if (parent_len + 1u > parent_cap) {
+                return fail_errno(ENAMETOOLONG);
+            }
+            memcpy(parent_out, path, parent_len);
+            parent_out[parent_len] = '\0';
+        }
+    }
+    return 0;
+}
+
+/* Joins parent directory and basename into out, avoiding a doubled slash. */
+static int join_unix_path(const char *parent, const char *base, char *out, size_t cap) {
+    if (cap == 0u) {
+        return fail_errno(EINVAL);
+    }
+    size_t plen = strlen(parent);
+    size_t blen = strlen(base);
+    const char *sep = (plen > 0u && parent[plen - 1u] == '/') ? "" : "/";
+    size_t slen = strlen(sep);
+    if (plen > cap - 1u || slen > cap - 1u - plen || blen > cap - 1u - plen - slen) {
+        return fail_errno(ENAMETOOLONG);
+    }
+    memcpy(out, parent, plen);
+    memcpy(out + plen, sep, slen);
+    memcpy(out + plen + slen, base, blen);
+    out[plen + slen + blen] = '\0';
+    return 0;
+}
+
+/* Acquires an exclusive flock on the parent directory fd, retrying EINTR. */
+static int lock_dir_exclusive(int dirfd) {
+    for (;;) {
+        if (flock(dirfd, LOCK_EX) == 0) {
+            return 0;
+        }
+        if (errno != EINTR) {
+            return fail_errno(errno);
+        }
+    }
+}
+
+static void release_dir_lock(int dirfd) {
+    (void)flock(dirfd, LOCK_UN);
+    (void)close(dirfd);
+}
+
+/* Nonblocking connect probe: 0 = live/occupied, 1 = stale (ECONNREFUSED),
+ * 2 = gone (ENOENT), -1 = probe error with g_last_errno set. */
+static int probe_unix_socket(const struct sockaddr_un *addr) {
+    int pfd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+    if (pfd < 0) {
+        (void)fail_errno(errno);
+        return -1;
+    }
+    int pr = connect(pfd, (const struct sockaddr *)addr, (socklen_t)sizeof(*addr));
+    int pe = pr == 0 ? 0 : errno;
+    (void)close(pfd);
+    if (pr == 0 || pe == EINPROGRESS || pe == EAGAIN) {
+        return 0;
+    }
+    if (pe == ECONNREFUSED) {
+        return 1;
+    }
+    if (pe == ENOENT) {
+        return 2;
+    }
+    return 0;
+}
+
+/* Applies mode to the socket at `name` relative to dirfd after verifying that the
+ * opened O_PATH inode is still the expected socket. */
+static int apply_socket_mode_at(int dirfd, const char *name, int safe_mode,
+                                const struct stat *expected) {
+    int pfd = openat(dirfd, name, O_PATH | O_NOFOLLOW | O_CLOEXEC);
+    if (pfd < 0) {
+        return fail_errno(errno);
+    }
+    struct stat held;
+    if (fstat(pfd, &held) != 0) {
+        int e = errno;
+        (void)close(pfd);
+        return fail_errno(e);
+    }
+    if (!S_ISSOCK(held.st_mode) || held.st_dev != expected->st_dev ||
+        held.st_ino != expected->st_ino) {
+        (void)close(pfd);
+        return fail_errno(EADDRINUSE);
+    }
+    int rc = set_socket_mode(pfd, (mode_t)safe_mode);
+    int e = rc == 0 ? 0 : g_last_errno;
+    (void)close(pfd);
+    if (rc != 0) {
+        return fail_errno(e);
+    }
+    return 0;
+}
+
+/* Clears an existing target path during publish under the directory flock.
+ * Returns 0 when the target is gone/stale and may be retried, or -1 with
+ * EADDRINUSE/errno when a live listener or non-socket path occupies it. */
+static int clear_stale_unix_target(int dirfd, const char *base,
+                                   const struct sockaddr_un *full_addr) {
+    struct stat st;
+    if (fstatat(dirfd, base, &st, AT_SYMLINK_NOFOLLOW) != 0) {
+        if (errno == ENOENT) {
+            return 0;
+        }
+        return fail_errno(errno);
+    }
+    if (!S_ISSOCK(st.st_mode)) {
+        return fail_errno(EADDRINUSE);
+    }
+    int pr = probe_unix_socket(full_addr);
+    if (pr < 0) {
+        return -1;
+    }
+    if (pr == 0) {
+        return fail_errno(EADDRINUSE);
+    }
+    if (pr == 2) {
+        return 0;
+    }
+    struct stat st2;
+    if (fstatat(dirfd, base, &st2, AT_SYMLINK_NOFOLLOW) != 0) {
+        if (errno == ENOENT) {
+            return 0;
+        }
+        return fail_errno(errno);
+    }
+    if (!S_ISSOCK(st2.st_mode) || st2.st_dev != st.st_dev || st2.st_ino != st.st_ino) {
+        return fail_errno(EADDRINUSE);
+    }
+    if (unlinkat(dirfd, base, 0) != 0 && errno != ENOENT) {
+        return fail_errno(errno);
+    }
+    return 0;
+}
+
+/* Binds a unique sibling temp socket, chmods it, calls listen() BEFORE publishing
+ * it via linkat(dirfd, tmp, dirfd, base), then unlinks the temp name. Returns 0
+ * on success, -2 when the caller should fall back to direct bind under the same
+ * directory flock, or -1 on error with g_last_errno set. */
+static int listen_via_temp_link(int fd, int dirfd, const char *parent,
+                                const char *base, const struct sockaddr_un *full_addr,
+                                int safe_mode, struct stat *bound_out) {
+    char tmp_base[64];
+    char tmp_path[sizeof(full_addr->sun_path)];
+    char tmp_verified[sizeof(full_addr->sun_path)];
+    struct sockaddr_un tmp_addr;
+    int bound = 0;
+    for (unsigned int attempt = 0u; attempt < 16u; attempt++) {
+        unsigned long seq = atomic_fetch_add_explicit(&g_tmp_seq, 1u, memory_order_relaxed);
+        int n = snprintf(tmp_base, sizeof(tmp_base), ".bs3-nbd.%ld.%lu.sock",
+                         (long)getpid(), seq);
+        if (n <= 0 || (size_t)n >= sizeof(tmp_base)) {
+            return -2;
+        }
+        if (join_unix_path(parent, tmp_base, tmp_path, sizeof(tmp_path)) != 0) {
+            return -2;
+        }
+        if (strlen(tmp_path) >= sizeof(full_addr->sun_path)) {
+            return -2;
+        }
+        if (make_unix_addr((const uint8_t *)tmp_path, strlen(tmp_path), tmp_verified,
+                           sizeof(tmp_verified), &tmp_addr) != 0) {
+            int e = g_last_errno;
+            if (e == ENAMETOOLONG) {
+                return -2;
+            }
+            return -1;
+        }
+        if (bind(fd, (const struct sockaddr *)&tmp_addr, (socklen_t)sizeof(tmp_addr)) == 0) {
+            bound = 1;
+            break;
+        }
+        int be = errno;
+        if (be != EADDRINUSE) {
+            return fail_errno(be);
+        }
+    }
+    if (!bound) {
+        return -2;
+    }
+
+    struct stat tmp_st;
+    if (fstatat(dirfd, tmp_base, &tmp_st, AT_SYMLINK_NOFOLLOW) != 0) {
+        int e = errno;
+        (void)unlinkat(dirfd, tmp_base, 0);
+        return fail_errno(e);
+    }
+    if (!S_ISSOCK(tmp_st.st_mode)) {
+        (void)unlinkat(dirfd, tmp_base, 0);
+        return fail_errno(EADDRINUSE);
+    }
+    if (apply_socket_mode_at(dirfd, tmp_base, safe_mode, &tmp_st) != 0) {
+        int e = g_last_errno;
+        (void)unlinkat(dirfd, tmp_base, 0);
+        return fail_errno(e);
+    }
+    if (listen(fd, 128) != 0) {
+        int e = errno;
+        (void)unlinkat(dirfd, tmp_base, 0);
+        return fail_errno(e);
+    }
+
+    int linked = 0;
+    for (int link_attempt = 0; link_attempt < 2 && !linked; link_attempt++) {
+        if (linkat(dirfd, tmp_base, dirfd, base, 0) == 0) {
+            linked = 1;
+            break;
+        }
+        int le = errno;
+        if (le == EEXIST) {
+            if (clear_stale_unix_target(dirfd, base, full_addr) != 0) {
+                int e = g_last_errno;
+                (void)unlinkat(dirfd, tmp_base, 0);
+                return fail_errno(e);
+            }
+            continue;
+        }
+        if (le == EPERM || le == EOPNOTSUPP || le == EXDEV || le == ENOSYS) {
+            (void)unlinkat(dirfd, tmp_base, 0);
+            return -2;
+        }
+        (void)unlinkat(dirfd, tmp_base, 0);
+        return fail_errno(le);
+    }
+    if (!linked) {
+        (void)unlinkat(dirfd, tmp_base, 0);
+        return fail_errno(EADDRINUSE);
+    }
+    (void)unlinkat(dirfd, tmp_base, 0);
+    struct stat st;
+    if (fstatat(dirfd, base, &st, AT_SYMLINK_NOFOLLOW) != 0) {
+        return fail_errno(errno);
+    }
+    if (!S_ISSOCK(st.st_mode)) {
+        return fail_errno(EADDRINUSE);
+    }
+    *bound_out = st;
+    return 0;
+}
+
+/* Fallback direct bind for filesystems that cannot hard-link sockets. Runs under
+ * the parent-directory flock, probes stale targets, chmods, then listens before
+ * the caller releases the flock. */
+static int listen_direct_locked(int fd, int dirfd, const char *base,
+                                const struct sockaddr_un *full_addr, int safe_mode,
+                                struct stat *bound_out) {
+    int bound = 0;
+    for (int attempt = 0; attempt < 2; attempt++) {
+        if (bind(fd, (const struct sockaddr *)full_addr, (socklen_t)sizeof(*full_addr)) == 0) {
+            bound = 1;
+            break;
+        }
+        int be = errno;
+        if (be != EADDRINUSE) {
+            return fail_errno(be);
+        }
+        if (clear_stale_unix_target(dirfd, base, full_addr) != 0) {
+            return -1;
+        }
+    }
+    if (!bound) {
+        return fail_errno(EADDRINUSE);
+    }
+    struct stat st;
+    if (fstatat(dirfd, base, &st, AT_SYMLINK_NOFOLLOW) != 0) {
+        return fail_errno(errno);
+    }
+    if (!S_ISSOCK(st.st_mode)) {
+        return fail_errno(EADDRINUSE);
+    }
+    if (apply_socket_mode_at(dirfd, base, safe_mode, &st) != 0) {
+        return -1;
+    }
+    if (listen(fd, 128) != 0) {
+        return fail_errno(errno);
+    }
+    *bound_out = st;
+    return 0;
+}
+
+/* Binds, chmods, and listens on a non-blocking AF_UNIX stream socket.
+ * Serialized by an exclusive flock on the parent directory: startup either
+ * listens before publishing via linkat (atomic 0600 listening socket) or falls
+ * back to direct bind under the same lock. Refuses to displace a live listener
+ * or any non-socket path; only a verified stale socket (ECONNREFUSED) is replaced.
+ * Writes the bound socket's (dev, ino) as two native uint64_t values into out_id. */
+int bs3_nbd_unix_listen(const uint8_t *path_bytes, size_t len, int mode,
+                        uint8_t *out_id, size_t out_id_len) {
+    if (out_id == NULL || out_id_len < 2u * sizeof(uint64_t)) {
+        return fail_errno(EINVAL);
+    }
+    struct sockaddr_un addr;
+    char path[sizeof(addr.sun_path)];
+    if (make_unix_addr(path_bytes, len, path, sizeof(path), &addr) != 0) {
+        return -1;
+    }
+    char parent[sizeof(addr.sun_path)];
+    char base[sizeof(addr.sun_path)];
+    if (split_unix_path(path, parent, sizeof(parent), base, sizeof(base)) != 0) {
+        return -1;
+    }
+    int dirfd = open(parent, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dirfd < 0) {
+        return fail_errno(errno);
+    }
+    if (lock_dir_exclusive(dirfd) != 0) {
+        int e = g_last_errno;
+        release_dir_lock(dirfd);
+        return fail_errno(e);
+    }
+    int safe_mode = mode & 0777;
+    if (safe_mode == 0) {
+        safe_mode = 0600;
+    }
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+    if (fd < 0) {
+        int e = errno;
+        release_dir_lock(dirfd);
+        return fail_errno(e);
+    }
+    struct stat bound;
+    int rc = listen_via_temp_link(fd, dirfd, parent, base, &addr, safe_mode, &bound);
+    if (rc == -2) {
+        (void)close(fd);
+        fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+        if (fd < 0) {
+            int e = errno;
+            release_dir_lock(dirfd);
+            return fail_errno(e);
+        }
+        rc = listen_direct_locked(fd, dirfd, base, &addr, safe_mode, &bound);
+    }
+    if (rc != 0) {
+        int e = g_last_errno;
+        (void)close(fd);
+        release_dir_lock(dirfd);
+        return fail_errno(e);
+    }
+    struct stat final_st;
+    if (fstatat(dirfd, base, &final_st, AT_SYMLINK_NOFOLLOW) != 0) {
+        int e = errno;
+        (void)close(fd);
+        release_dir_lock(dirfd);
+        return fail_errno(e);
+    }
+    if (!S_ISSOCK(final_st.st_mode)) {
+        (void)close(fd);
+        release_dir_lock(dirfd);
+        return fail_errno(EADDRINUSE);
+    }
+    bound = final_st;
+    release_dir_lock(dirfd);
+
+    uint64_t dev = (uint64_t)bound.st_dev;
+    uint64_t ino = (uint64_t)bound.st_ino;
+    memcpy(out_id, &dev, sizeof(dev));
+    memcpy(out_id + sizeof(dev), &ino, sizeof(ino));
+    g_last_errno = 0;
+    return fd;
+}
+
+/* Unlinks path only when it is a socket with the recorded (dev, ino), serialized
+ * by the parent-directory flock. Missing or non-matching paths are a successful no-op. */
+int bs3_nbd_unix_unlink_owned(const uint8_t *path_bytes, size_t len,
+                              uint64_t dev, uint64_t ino) {
+    struct sockaddr_un addr;
+    char path[sizeof(addr.sun_path)];
+    if (make_unix_addr(path_bytes, len, path, sizeof(path), &addr) != 0) {
+        return -1;
+    }
+    char parent[sizeof(addr.sun_path)];
+    char base[sizeof(addr.sun_path)];
+    if (split_unix_path(path, parent, sizeof(parent), base, sizeof(base)) != 0) {
+        return -1;
+    }
+    int dirfd = open(parent, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dirfd < 0) {
+        if (errno == ENOENT) {
+            g_last_errno = 0;
+            return 0;
+        }
+        return fail_errno(errno);
+    }
+    if (lock_dir_exclusive(dirfd) != 0) {
+        int e = g_last_errno;
+        release_dir_lock(dirfd);
+        return fail_errno(e);
+    }
+    int rc = 0;
+    struct stat st;
+    if (fstatat(dirfd, base, &st, AT_SYMLINK_NOFOLLOW) != 0) {
+        if (errno != ENOENT) {
+            rc = fail_errno(errno);
+        }
+    } else if (S_ISSOCK(st.st_mode) &&
+               (uint64_t)st.st_dev == dev && (uint64_t)st.st_ino == ino) {
+        if (unlinkat(dirfd, base, 0) != 0 && errno != ENOENT) {
+            rc = fail_errno(errno);
+        }
+    }
+    release_dir_lock(dirfd);
+    if (rc != 0) {
+        return rc;
+    }
+    g_last_errno = 0;
+    return 0;
+}
+
+/* Binds and listens on a numeric IPv4/IPv6 TCP address. Empty host binds INADDR_ANY. */
+int bs3_nbd_tcp_listen(const uint8_t *host_bytes, size_t host_len, uint16_t port, int backlog) {
+    if (host_bytes == NULL && host_len > 0u) {
+        return fail_errno(EINVAL);
+    }
+    if (host_len >= 64u) {
+        return fail_errno(EINVAL);
+    }
+    if (host_len > 0u && memchr(host_bytes, '\0', host_len) != NULL) {
+        return fail_errno(EINVAL);
+    }
+    char host[64];
+    memcpy(host, host_bytes, host_len);
+    host[host_len] = '\0';
+
+    int family = AF_INET;
+    struct in_addr v4;
+    struct in6_addr v6;
+    if (host_len == 0u) {
+        v4.s_addr = htonl(INADDR_ANY);
+    } else if (inet_pton(AF_INET, host, &v4) == 1) {
+        family = AF_INET;
+    } else if (inet_pton(AF_INET6, host, &v6) == 1) {
+        family = AF_INET6;
+    } else {
+        return fail_errno(EINVAL);
+    }
+
+    int fd = socket(family, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+    if (fd < 0) {
+        return fail_errno(errno);
+    }
+    int yes = 1;
+    if (setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, (socklen_t)sizeof(yes)) != 0) {
+        int e = errno;
+        (void)close(fd);
+        return fail_errno(e);
+    }
+
+    if (family == AF_INET) {
+        struct sockaddr_in addr4;
+        memset(&addr4, 0, sizeof(addr4));
+        addr4.sin_family = (sa_family_t)AF_INET;
+        addr4.sin_port = htons(port);
+        addr4.sin_addr = v4;
+        if (bind(fd, (struct sockaddr *)&addr4, (socklen_t)sizeof(addr4)) != 0) {
+            int e = errno;
+            (void)close(fd);
+            return fail_errno(e);
+        }
+    } else {
+        struct sockaddr_in6 addr6;
+        memset(&addr6, 0, sizeof(addr6));
+        addr6.sin6_family = (sa_family_t)AF_INET6;
+        addr6.sin6_port = htons(port);
+        addr6.sin6_addr = v6;
+        if (bind(fd, (struct sockaddr *)&addr6, (socklen_t)sizeof(addr6)) != 0) {
+            int e = errno;
+            (void)close(fd);
+            return fail_errno(e);
+        }
+    }
+
+    int safe_backlog = backlog;
+    if (safe_backlog <= 0) {
+        safe_backlog = 128;
+    }
+    if (listen(fd, safe_backlog) != 0) {
+        int e = errno;
+        (void)close(fd);
+        return fail_errno(e);
+    }
+    g_last_errno = 0;
+    return fd;
+}
+
+/* Returns the bound local TCP port for a listening socket. */
+int bs3_nbd_tcp_local_port(int fd) {
+    if (fd < 0) {
+        return fail_errno(EBADF);
+    }
+    struct sockaddr_storage ss;
+    memset(&ss, 0, sizeof(ss));
+    socklen_t slen = (socklen_t)sizeof(ss);
+    if (getsockname(fd, (struct sockaddr *)&ss, &slen) != 0) {
+        return fail_errno(errno);
+    }
+    int port = -1;
+    if (ss.ss_family == AF_INET) {
+        const struct sockaddr_in *a4 = (const struct sockaddr_in *)(const void *)&ss;
+        port = (int)ntohs(a4->sin_port);
+    } else if (ss.ss_family == AF_INET6) {
+        const struct sockaddr_in6 *a6 = (const struct sockaddr_in6 *)(const void *)&ss;
+        port = (int)ntohs(a6->sin6_port);
+    } else {
+        return fail_errno(EAFNOSUPPORT);
+    }
+    g_last_errno = 0;
+    return port;
+}
+
+/* Polls a listening socket for up to timeout_ms, then accepts one connection.
+ * Returns -1 with EAGAIN on timeout or another errno on failure. */
+int bs3_nbd_accept_timeout(int listen_fd, int timeout_ms) {
+    if (listen_fd < 0) {
+        return fail_errno(EBADF);
+    }
+    if (timeout_ms < 0) {
+        return fail_errno(EINVAL);
+    }
+    for (;;) {
+        struct pollfd pfd;
+        pfd.fd = listen_fd;
+        pfd.events = POLLIN;
+        pfd.revents = 0;
+        int pr = poll(&pfd, 1, timeout_ms);
+        if (pr < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return fail_errno(errno);
+        }
+        if (pr == 0) {
+            return fail_errno(EAGAIN);
+        }
+        int cfd = accept4(listen_fd, NULL, NULL, SOCK_CLOEXEC);
+        if (cfd < 0) {
+            int e = errno;
+            if (e == EINTR) {
+                continue;
+            }
+            if (e == EAGAIN || e == EWOULDBLOCK || e == ECONNABORTED) {
+                return fail_errno(EAGAIN);
+            }
+            return fail_errno(e);
+        }
+        g_last_errno = 0;
+        return cfd;
+    }
 }
