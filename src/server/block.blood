@@ -54,6 +54,15 @@ priv struct BlockOpts {
     node_id: Option<str>,
     ctrl_dir: Option<str>,
     max_volumes: Option<u64>,
+    keep_last: Option<u64>,
+    keep_hourly: Option<u64>,
+    keep_daily: Option<u64>,
+    keep_weekly: Option<u64>,
+    backup_id: Option<str>,
+    target_server: Option<str>,
+    target_bucket: Option<str>,
+    target_prefix: Option<str>,
+    target_region: Option<str>,
     json: bool,
     plain_http: bool,
     allow_shrink: bool,
@@ -70,6 +79,7 @@ priv struct BlockOpts {
     help: bool,
     words: Vec<str>,
     seen: Vec<str>,
+    dup_flag: Option<str>,
 }
 
 priv fn blank_opts() -> BlockOpts {
@@ -112,6 +122,15 @@ priv fn blank_opts() -> BlockOpts {
         node_id: .None,
         ctrl_dir: .None,
         max_volumes: .None,
+        keep_last: .None,
+        keep_hourly: .None,
+        keep_daily: .None,
+        keep_weekly: .None,
+        backup_id: .None,
+        target_server: .None,
+        target_bucket: .None,
+        target_prefix: .None,
+        target_region: .None,
         json: false,
         plain_http: false,
         allow_shrink: false,
@@ -128,6 +147,28 @@ priv fn blank_opts() -> BlockOpts {
         help: false,
         words: [],
         seen: [],
+        dup_flag: .None,
+    }
+}
+
+priv fn note_flag(mut o: BlockOpts, name: str) {
+    let normalized = if name == "readonly" {
+        "read-only"
+    } else if name == "ctrl" {
+        "ctrl-sock"
+    } else {
+        name
+    }
+    if o.dup_flag.is_none() && o.seen.contains(normalized) {
+        o.dup_flag = .Some(normalized.clone())
+    }
+    o.seen.push(normalized.clone())
+}
+
+priv fn reject_duplicate_flags(o: BlockOpts) -> () fails { BadUsage } {
+    match o.dup_flag.clone() {
+        .Some(n) => fail BadUsage { why: "duplicate option --$n" },
+        .None => (),
     }
 }
 
@@ -188,6 +229,15 @@ priv fn is_value_flag(n: str) -> bool {
         || n == "node-id"
         || n == "ctrl-dir"
         || n == "max-volumes"
+        || n == "keep-last"
+        || n == "keep-hourly"
+        || n == "keep-daily"
+        || n == "keep-weekly"
+        || n == "backup-id"
+        || n == "target-server"
+        || n == "target-bucket"
+        || n == "target-prefix"
+        || n == "target-region"
 }
 
 priv fn parse_u64_value(flag: str, v: str) -> u64 fails { BadUsage } {
@@ -295,7 +345,7 @@ priv fn parse_opts(args: [str]) -> BlockOpts fails { BadUsage } {
             } else {
                 o.confirm_prior_gc_stopped = true
             }
-            o.seen.push(if name == "readonly" { "read-only" } else { name })
+            note_flag(mut o, name.clone())
             continue
         }
         if !is_value_flag(name) {
@@ -458,10 +508,43 @@ priv fn parse_opts(args: [str]) -> BlockOpts fails { BadUsage } {
             o.ctrl_dir = .Some(v.clone())
         } else if name == "max-volumes" {
             o.max_volumes = .Some(parse_u64_value(name.clone(), v.clone())?)
+        } else if name == "keep-last" {
+            o.keep_last = .Some(parse_u64_value(name.clone(), v.clone())?)
+        } else if name == "keep-hourly" {
+            o.keep_hourly = .Some(parse_u64_value(name.clone(), v.clone())?)
+        } else if name == "keep-daily" {
+            o.keep_daily = .Some(parse_u64_value(name.clone(), v.clone())?)
+        } else if name == "keep-weekly" {
+            o.keep_weekly = .Some(parse_u64_value(name.clone(), v.clone())?)
+        } else if name == "backup-id" {
+            if v.trim().is_empty() || !bs3blk.valid_name(v.trim().clone()) {
+                fail BadUsage { why: "invalid backup id '$v' (use 1-64 characters of letters, digits, '.', '_' or '-')" }
+            }
+            o.backup_id = .Some(v.trim().clone())
+        } else if name == "target-server" {
+            if v.trim().is_empty() {
+                fail BadUsage { why: "--target-server must not be empty" }
+            }
+            o.target_server = .Some(v.trim().clone())
+        } else if name == "target-bucket" {
+            if v.trim().is_empty() || !valid_bucket_name(v.trim().clone()) {
+                fail BadUsage { why: "invalid target bucket name '$v'" }
+            }
+            o.target_bucket = .Some(v.trim().clone())
+        } else if name == "target-prefix" {
+            if v.trim().is_empty() {
+                fail BadUsage { why: "--target-prefix must not be empty" }
+            }
+            o.target_prefix = .Some(v.trim().clone())
+        } else if name == "target-region" {
+            if v.trim().is_empty() {
+                fail BadUsage { why: "--target-region must not be empty" }
+            }
+            o.target_region = .Some(v.trim().clone())
         } else {
             fail BadUsage { why: "unknown option --$name" }
         }
-        o.seen.push(if name == "ctrl" { "ctrl-sock" } else { name })
+        note_flag(mut o, name.clone())
     }
     o
 }
@@ -630,6 +713,76 @@ priv fn build_store_cfg(o: BlockOpts, bucket: str, default_timeout_ms: u64) -> (
 priv fn build_store(o: BlockOpts, bucket: str, default_timeout_ms: u64) -> (bs3blk.Store, u64) needs { std.sys.Env } fails { BadUsage } {
     let (cfg, timeout_ms) = build_store_cfg(o, bucket, default_timeout_ms)?
     (bs3blk.Store.new(cfg), timeout_ms)
+}
+
+priv fn target_store_cfg(
+    o: BlockOpts,
+    bucket: str,
+    src_cfg: bs3blk.StoreConfig,
+) -> bs3blk.StoreConfig needs { std.sys.Env } fails { BadUsage } {
+    if !valid_bucket_name(bucket.clone()) {
+        fail BadUsage { why: "invalid target bucket name '$bucket'" }
+    }
+    let server_raw = match o.target_server.clone() {
+        .Some(v) => v.clone(),
+        .None => env_or(["BS3_TARGET_URL", "S0_TARGET_URL"], src_cfg.server.clone()),
+    }
+    let server = try { bs3blk.normalize_server_url(server_raw, o.plain_http)? } catch {
+        bs3blk.BlkErr { msg, .. } => fail BadUsage { why: msg },
+    }
+    let target_pair: Option<(str, str)> = .None
+    for (a, s) in [
+        ("BS3_TARGET_ACCESS_KEY", "BS3_TARGET_SECRET_KEY"),
+        ("S0_TARGET_ACCESS_KEY", "S0_TARGET_SECRET_KEY"),
+    ] {
+        let av = std.sys.Env.var_non_empty(a)
+        let sv = std.sys.Env.var_non_empty(s)
+        if av.is_none() && sv.is_none() { continue }
+        if av is .Some(x) && sv is .Some(y) {
+            if target_pair.is_none() { target_pair = .Some((x.clone(), y.clone())) }
+        } else {
+            fail BadUsage { why: "set both $a and $s" }
+        }
+    }
+    let access = ""
+    let secret = ""
+    let session_token = ""
+    if target_pair is .Some(pair) {
+        access = pair.0.clone()
+        secret = pair.1.clone()
+        session_token = env_or(["BS3_TARGET_SESSION_TOKEN", "S0_TARGET_SESSION_TOKEN"], "")
+    } else if server == src_cfg.server {
+        access = src_cfg.access.clone()
+        secret = src_cfg.secret.clone()
+        session_token = src_cfg.session_token.clone()
+    } else {
+        fail BadUsage { why: "target server $server needs BS3_TARGET_ACCESS_KEY and BS3_TARGET_SECRET_KEY (or S0_TARGET_*)" }
+    }
+    let region_default = env_or(["BS3_TARGET_REGION", "S0_TARGET_REGION"], src_cfg.r#region.clone())
+    let region_value = match o.target_region.clone() {
+        .Some(v) => v.clone(),
+        .None => region_default,
+    }
+    if region_value.trim().is_empty() {
+        fail BadUsage { why: "--target-region must not be empty" }
+    }
+    let prefix_raw = match o.target_prefix.clone() {
+        .Some(v) => v.clone(),
+        .None => bs3blk.DEFAULT_PREFIX.clone(),
+    }
+    let prefix = try { bs3blk.normalize_prefix(prefix_raw)? } catch {
+        bs3blk.BlkErr { msg, .. } => fail BadUsage { why: msg },
+    }
+    bs3blk.StoreConfig {
+        server,
+        bucket: bucket.clone(),
+        prefix,
+        access,
+        secret,
+        session_token,
+        r#region: region_value,
+        plain_http: o.plain_http,
+    }
 }
 
 priv fn now_wall_ms() -> u64 needs { std.sys.Clock } fails { bs3blk.BlkErr } {
@@ -1017,6 +1170,160 @@ priv fn gc_output(report: bs3blk.GcReport, json: bool) -> str {
     out.push("swept_chunks: ${report.swept_chunks}\n")
     out.push("swept_bytes: ${report.swept_bytes}\n")
     out
+}
+
+priv fn json_names_array(names: [str]) -> str {
+    let out = std.bytes.Bytes.with_capacity(names.len() * 16 + 2)
+    out.push_byte('[')
+    for i in 0..names.len() {
+        if i > 0 { out.push_byte(',') }
+        std.json.push_str(mut out, names[i])
+    }
+    out.push_byte(']')
+    out.into_str_lossy()
+}
+
+priv fn prune_output(r: bs3blk.PruneResult, json: bool) -> str {
+    if json {
+        let out = std.bytes.Bytes.with_capacity(256)
+        out.push_byte('{')
+        json_key(mut out, false, "kept")
+        out.push_str(json_names_array(r.kept.view_of()).clone())
+        json_key(mut out, true, "deleted")
+        out.push_str(json_names_array(r.deleted.view_of()).clone())
+        json_key(mut out, true, "skipped_pinned")
+        out.push_str(json_names_array(r.skipped_pinned.view_of()).clone())
+        json_bool(mut out, true, "dry_run", r.dry_run)
+        out.push_byte('}')
+        out.push_byte('\n')
+        return out.into_str_lossy()
+    }
+    let out = ""
+    out.push("kept: ${std.text.join(r.kept, ", ")}\n")
+    out.push("deleted: ${std.text.join(r.deleted, ", ")}\n")
+    out.push("skipped_pinned: ${std.text.join(r.skipped_pinned, ", ")}\n")
+    out.push("dry_run: ${if r.dry_run { "true" } else { "false" }}\n")
+    out
+}
+
+priv fn backup_stats_output(s: bs3blk.BackupStats, json: bool) -> str {
+    if json {
+        let out = std.bytes.Bytes.with_capacity(256)
+        out.push_byte('{')
+        json_str(mut out, false, "backup_id", s.backup_id.clone())
+        json_u64(mut out, true, "total_chunks", s.total_chunks)
+        json_u64(mut out, true, "uploaded_chunks", s.uploaded_chunks)
+        json_u64(mut out, true, "skipped_chunks", s.skipped_chunks)
+        json_u64(mut out, true, "uploaded_bytes", s.uploaded_bytes)
+        json_u64(mut out, true, "skipped_bytes", s.skipped_bytes)
+        json_u64(mut out, true, "uploaded_meta", s.uploaded_meta)
+        out.push_byte('}')
+        out.push_byte('\n')
+        return out.into_str_lossy()
+    }
+    let out = ""
+    out.push("backup_id: ${s.backup_id}\n")
+    out.push("total_chunks: ${s.total_chunks}\n")
+    out.push("uploaded_chunks: ${s.uploaded_chunks}\n")
+    out.push("skipped_chunks: ${s.skipped_chunks}\n")
+    out.push("uploaded_bytes: ${s.uploaded_bytes}\n")
+    out.push("skipped_bytes: ${s.skipped_bytes}\n")
+    out.push("uploaded_meta: ${s.uploaded_meta}\n")
+    out
+}
+
+priv fn restore_stats_output(s: bs3blk.RestoreStats, json: bool) -> str {
+    if json {
+        let out = std.bytes.Bytes.with_capacity(224)
+        out.push_byte('{')
+        json_str(mut out, false, "vol_name", s.vol_name.clone())
+        json_str(mut out, true, "backup_id", s.backup_id.clone())
+        json_u64(mut out, true, "total_chunks", s.total_chunks)
+        json_u64(mut out, true, "copied_chunks", s.copied_chunks)
+        json_u64(mut out, true, "skipped_chunks", s.skipped_chunks)
+        json_u64(mut out, true, "copied_bytes", s.copied_bytes)
+        out.push_byte('}')
+        out.push_byte('\n')
+        return out.into_str_lossy()
+    }
+    let out = ""
+    out.push("vol_name: ${s.vol_name}\n")
+    out.push("backup_id: ${s.backup_id}\n")
+    out.push("total_chunks: ${s.total_chunks}\n")
+    out.push("copied_chunks: ${s.copied_chunks}\n")
+    out.push("skipped_chunks: ${s.skipped_chunks}\n")
+    out.push("copied_bytes: ${s.copied_bytes}\n")
+    out
+}
+
+priv fn backups_table(backups: [bs3blk.BackupManifest]) -> str {
+    let headers: Vec<str> = ["BACKUP_ID", "VOLUME", "SNAPSHOT", "SIZE", "CHUNK_KB", "CHUNKS", "CREATED_MS"]
+    let rows: Vec<Vec<str>> = []
+    for i in 0..backups.len() {
+        let b = backups[i]
+        let row: Vec<str> = [
+            b.backup_id.clone(),
+            b.vol_name.clone(),
+            b.snap_name.clone(),
+            human_size(b.size_bytes),
+            "${b.chunk_bytes.to_u64() / 1024}",
+            "${b.chunk_count}",
+            "${b.created_ms}",
+        ]
+        rows.push(move row)
+    }
+    render_table(headers, rows)
+}
+
+priv fn backups_json(backups: [bs3blk.BackupManifest]) -> str {
+    let out = std.bytes.Bytes.with_capacity(backups.len() * 384 + 4)
+    out.push_byte('[')
+    for i in 0..backups.len() {
+        if i > 0 { out.push_byte(',') }
+        let m = backups[i]
+        out.push_byte('{')
+        json_u64(mut out, false, "format", m.format.to_u64())
+        json_str(mut out, true, "backup_id", m.backup_id.clone())
+        json_str(mut out, true, "vol_name", m.vol_name.clone())
+        json_str(mut out, true, "vol_uuid", m.vol_uuid.clone())
+        json_str(mut out, true, "snap_name", m.snap_name.clone())
+        json_u64(mut out, true, "size_bytes", m.size_bytes)
+        json_u64(mut out, true, "chunk_bytes", m.chunk_bytes.to_u64())
+        json_str(mut out, true, "base_root", m.base_root.clone())
+        json_u64(mut out, true, "wal_epoch", m.wal_epoch)
+        json_key(mut out, true, "wal_tail")
+        out.push_byte('[')
+        for j in 0..m.wal_tail.len() {
+            if j > 0 { out.push_byte(',') }
+            out.push_byte('{')
+            json_u64(mut out, false, "seq", m.wal_tail[j].seq)
+            json_u64(mut out, true, "uid", m.wal_tail[j].uid)
+            out.push_byte('}')
+        }
+        out.push_byte(']')
+        json_u64(mut out, true, "created_ms", m.created_ms)
+        json_u64(mut out, true, "chunk_count", m.chunk_count)
+        json_u64(mut out, true, "total_bytes", m.total_bytes)
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+    out.push_byte('\n')
+    out.into_str_lossy()
+}
+
+priv fn backup_removed_output(bucket: str, vol: str, backup_id: str, json: bool) -> str {
+    if !json {
+        return "removed backup $backup_id of volume $vol\n"
+    }
+    let out = std.bytes.Bytes.with_capacity(160)
+    out.push_str("{\"removed\":true")
+    json_str(mut out, true, "kind", "backup")
+    json_str(mut out, true, "bucket", bucket.clone())
+    json_str(mut out, true, "volume", vol.clone())
+    json_str(mut out, true, "backup_id", backup_id.clone())
+    out.push_byte('}')
+    out.push_byte('\n')
+    out.into_str_lossy()
 }
 
 // ---------------------------------------------------------------------------
@@ -1982,6 +2289,9 @@ priv fn dispatch(o: BlockOpts) -> u8 needs { bs3blk.BlkSlots, std.sys.Host, base
     let snap = ""
     let dst = ""
     let pin = ""
+    let backup_id = ""
+    let dst_bucket = ""
+    let dst_vol = ""
     if cmd == "create" {
         if w.len() != 2 {
             fail BadUsage { why: "usage: bs3 block create <bucket>/<vol> --size <N>[K|M|G|T] [--chunk-kb 64|256|1024]" }
@@ -2070,9 +2380,88 @@ priv fn dispatch(o: BlockOpts) -> u8 needs { bs3blk.BlkSlots, std.sys.Host, base
             snap = w[3].clone()
             require_name(snap.clone(), "snapshot")?
             op = "snapshot_rm"
+        } else if sub == "prune" {
+            if w.len() != 3 {
+                fail BadUsage { why: "usage: bs3 block snapshot prune <bucket>/<vol> [--keep-last N] [--keep-hourly N] [--keep-daily N] [--keep-weekly N] [--dry-run]" }
+            }
+            reject_duplicate_flags(o)?
+            check_flags(o.seen.view_of(), ["keep-last", "keep-hourly", "keep-daily", "keep-weekly", "dry-run"])?
+            let t = parse_target(w[2].clone())?
+            bucket = t.bucket.clone()
+            vol = t.vol.clone()
+            if (o.keep_last ?? 0) == 0 && (o.keep_hourly ?? 0) == 0 && (o.keep_daily ?? 0) == 0 && (o.keep_weekly ?? 0) == 0 {
+                fail BadUsage { why: "snapshot prune needs at least one of --keep-last, --keep-hourly, --keep-daily or --keep-weekly to be positive" }
+            }
+            op = "snapshot_prune"
         } else {
             fail BadUsage { why: "unknown snapshot command '$sub'. Run: bs3 block snapshot --help" }
         }
+    } else if cmd == "backup" {
+        if w.len() < 2 {
+            fail BadUsage { why: "usage: bs3 block backup <create|list|rm> ..." }
+        }
+        let sub = w[1].clone()
+        if sub == "create" {
+            if w.len() != 3 {
+                fail BadUsage { why: "usage: bs3 block backup create <bucket>/<vol> --snapshot <snap> --backup-id <id> --target-bucket <bucket> [--target-server <url>] [--target-prefix <p>] [--target-region <r>]" }
+            }
+            reject_duplicate_flags(o)?
+            check_flags(o.seen.view_of(), ["snapshot", "backup-id", "target-server", "target-bucket", "target-prefix", "target-region"])?
+            let t = parse_target(w[2].clone())?
+            bucket = t.bucket.clone()
+            vol = t.vol.clone()
+            if o.snapshot.is_none() {
+                fail BadUsage { why: "backup create needs --snapshot <snap>" }
+            }
+            if o.backup_id.is_none() {
+                fail BadUsage { why: "backup create needs --backup-id <id>" }
+            }
+            if o.target_bucket.is_none() {
+                fail BadUsage { why: "backup create needs --target-bucket <bucket>" }
+            }
+            op = "backup_create"
+        } else if sub == "list" {
+            if w.len() != 3 && w.len() != 4 {
+                fail BadUsage { why: "usage: bs3 block backup list <bucket> [vol]" }
+            }
+            reject_duplicate_flags(o)?
+            check_flags(o.seen.view_of(), [])?
+            bucket = parse_bucket(w[2].clone())?
+            if w.len() == 4 {
+                vol = w[3].clone()
+                require_name(vol.clone(), "volume")?
+            }
+            op = "backup_list"
+        } else if sub == "rm" {
+            if w.len() != 4 {
+                fail BadUsage { why: "usage: bs3 block backup rm <bucket>/<vol> <backup-id>" }
+            }
+            reject_duplicate_flags(o)?
+            check_flags(o.seen.view_of(), [])?
+            let t = parse_target(w[2].clone())?
+            bucket = t.bucket.clone()
+            vol = t.vol.clone()
+            backup_id = w[3].clone()
+            require_name(backup_id.clone(), "backup")?
+            op = "backup_rm"
+        } else {
+            fail BadUsage { why: "unknown backup command '$sub'. Run: bs3 block backup --help" }
+        }
+    } else if cmd == "restore" {
+        if w.len() != 4 {
+            fail BadUsage { why: "usage: bs3 block restore <src-bucket>/<src-vol> <backup-id> <dst-bucket>/<dst-vol> [--target-server <url>] [--target-prefix <p>] [--target-region <r>]" }
+        }
+        reject_duplicate_flags(o)?
+        check_flags(o.seen.view_of(), ["target-server", "target-prefix", "target-region"])?
+        let src = parse_target(w[1].clone())?
+        backup_id = w[2].clone()
+        require_name(backup_id.clone(), "backup")?
+        let dst_t = parse_target(w[3].clone())?
+        bucket = src.bucket.clone()
+        vol = src.vol.clone()
+        dst_bucket = dst_t.bucket.clone()
+        dst_vol = dst_t.vol.clone()
+        op = "restore"
     } else if cmd == "clone" {
         if w.len() != 3 {
             fail BadUsage { why: "usage: bs3 block clone <bucket>/<src>@<snap> <dst>" }
@@ -2199,8 +2588,9 @@ priv fn dispatch(o: BlockOpts) -> u8 needs { bs3blk.BlkSlots, std.sys.Host, base
         fail BadUsage { why: "unknown block command '$cmd'. Run: bs3 block --help" }
     }
 
-    let timeout_default: u64 = if op == "gc" { 300_000 } else { 30_000 }
-    let (store, timeout_ms) = build_store(o, bucket.clone(), timeout_default)?
+    let timeout_default: u64 = if op == "gc" || op == "backup_create" || op == "restore" { 300_000 } else { 30_000 }
+    let (store_cfg, timeout_ms) = build_store_cfg(o, bucket.clone(), timeout_default)?
+    let store = bs3blk.Store.new(store_cfg)
     defer bs3blk.Store.close(move store)
     let json = o.json
     let ok = false
@@ -2252,6 +2642,49 @@ priv fn dispatch(o: BlockOpts) -> u8 needs { bs3blk.BlkSlots, std.sys.Host, base
     } else if op == "snapshot_rm" {
         let _ = bs3blk.snapshot_rm(store, vol.clone(), snap.clone(), now_wall_ms_cli()?, timeout_ms)?
         ok = say(removed_output("snapshot", bucket.clone(), vol.clone(), snap.clone(), json))
+    } else if op == "snapshot_prune" {
+        let policy = bs3blk.PrunePolicy {
+            keep_last: o.keep_last ?? 0,
+            keep_hourly: o.keep_hourly ?? 0,
+            keep_daily: o.keep_daily ?? 0,
+            keep_weekly: o.keep_weekly ?? 0,
+            dry_run: o.dry_run,
+        }
+        let res = bs3blk.snapshot_prune(store, vol.clone(), policy, now_wall_ms_cli()?, timeout_ms)?
+        ok = say(prune_output(res, json))
+    } else if op == "backup_create" {
+        let snap_name = match o.snapshot.clone() {
+            .Some(v) => v,
+            .None => fail BadUsage { why: "backup create needs --snapshot <snap>" },
+        }
+        let bid = match o.backup_id.clone() {
+            .Some(v) => v,
+            .None => fail BadUsage { why: "backup create needs --backup-id <id>" },
+        }
+        let tgt_bucket = match o.target_bucket.clone() {
+            .Some(v) => v,
+            .None => fail BadUsage { why: "backup create needs --target-bucket <bucket>" },
+        }
+        let target_cfg = target_store_cfg(o, tgt_bucket, store_cfg)?
+        let target_store = bs3blk.Store.new(target_cfg)
+        defer bs3blk.Store.close(move target_store)
+        let stats = bs3blk.backup_volume(store, target_store, vol.clone(), snap_name, bid, now_wall_ms_cli()?, timeout_ms)?
+        ok = say(backup_stats_output(stats, json))
+    } else if op == "backup_list" {
+        let _ = now_wall_ms_cli()?
+        let backups = bs3blk.list_backups(store, vol.clone(), timeout_ms)?
+        let text = if json { backups_json(backups.view_of()) } else { backups_table(backups.view_of()) }
+        ok = say(text)
+    } else if op == "backup_rm" {
+        let _ = now_wall_ms_cli()?
+        let _ = bs3blk.delete_backup(store, vol.clone(), backup_id.clone(), timeout_ms)?
+        ok = say(backup_removed_output(bucket.clone(), vol.clone(), backup_id.clone(), json))
+    } else if op == "restore" {
+        let target_cfg = target_store_cfg(o, dst_bucket.clone(), store_cfg)?
+        let target_store = bs3blk.Store.new(target_cfg)
+        defer bs3blk.Store.close(move target_store)
+        let stats = bs3blk.restore_volume(store, target_store, vol.clone(), backup_id.clone(), dst_vol.clone(), now_wall_ms_cli()?, timeout_ms)?
+        ok = say(restore_stats_output(stats, json))
     } else if op == "clone" {
         let hd = bs3blk.clone_volume(store, vol.clone(), snap.clone(), dst.clone(), now_wall_ms_cli()?, timeout_ms)?
         ok = say(head_out(hd, "cloned", json)?)
@@ -2338,6 +2771,11 @@ Commands:
   snapshot create <bucket>/<vol> <snap>
   snapshot list <bucket>/<vol>
   snapshot rm <bucket>/<vol> <snap>
+  snapshot prune <bucket>/<vol> [--keep-last N] [--keep-hourly N] [--keep-daily N] [--keep-weekly N] [--dry-run]
+  backup create <bucket>/<vol> --snapshot <snap> --backup-id <id> --target-bucket <bucket> [--target-server <url>] ...
+  backup list <bucket> [vol]
+  backup rm <bucket>/<vol> <backup-id>
+  restore <bucket>/<vol> <backup-id> <dst-bucket>/<dst-vol> [--target-server <url>] ...
   clone <bucket>/<src>@<snap> <dst>
   ops list <bucket>
   ops reconcile <bucket> [--vol-uuid <32hex>] [--op-id <16hex>] [--min-age-ms <N>]
@@ -2356,7 +2794,7 @@ Common options (before or after the command):
   --secret KEY         secret key (default: BS3_SECRET_KEY, S0_SECRET_KEY, AWS_SECRET_ACCESS_KEY, MINIO_ROOT_PASSWORD)
   --region REGION      signing region (default: BS3_REGION, AWS_REGION, or us-east-1)
   --prefix PREFIX      metadata key prefix (default: _bs3blk/)
-  --timeout-ms MS      deadline in milliseconds (default: 30000; gc: 300000)
+  --timeout-ms MS      deadline in milliseconds (default: 30000; gc, backup create and restore: 300000)
   --json               machine-readable JSON output
   --plain-http         allow plain http to a non-loopback server
   -h, --help           show this help
@@ -2454,13 +2892,87 @@ Tombstone an active snapshot descriptor.
   --json               print the result as JSON
 """
         }
+        if words.len() >= 2 && words[1] == "prune" {
+            return """
+usage: bs3 block snapshot prune <bucket>/<vol> [--keep-last N] [--keep-hourly N] [--keep-daily N] [--keep-weekly N] [--dry-run]
+
+Prune active snapshots under a retention policy. At least one keep count must be positive.
+
+  --keep-last N        keep the newest N snapshots
+  --keep-hourly N      keep the newest snapshot from each of the last N UTC hours
+  --keep-daily N       keep the newest snapshot from each of the last N UTC days
+  --keep-weekly N      keep the newest snapshot from each of the last N ISO weeks
+  --dry-run            report what would be deleted without deleting
+  --json               print the prune summary as JSON
+"""
+        }
         return """
-usage: bs3 block snapshot <create|list|rm> ...
+usage: bs3 block snapshot <create|list|rm|prune> ...
 
 Commands:
   snapshot create <bucket>/<vol> <snap>
   snapshot list <bucket>/<vol>
   snapshot rm <bucket>/<vol> <snap>
+  snapshot prune <bucket>/<vol> [--keep-last N] [--keep-hourly N] [--keep-daily N] [--keep-weekly N] [--dry-run]
+"""
+    }
+    if a == "backup" {
+        if words.len() >= 2 && words[1] == "create" {
+            return """
+usage: bs3 block backup create <bucket>/<vol> --snapshot <snap> --backup-id <id> --target-bucket <bucket> [options]
+
+Incrementally back up an immutable snapshot to a target bucket/prefix.
+
+  --snapshot SNAP      source snapshot name (required)
+  --backup-id ID       backup manifest id (required)
+  --target-bucket B    destination bucket for the backup (required)
+  --target-server URL  destination server URL (default: BS3_TARGET_URL, S0_TARGET_URL or --server)
+  --target-prefix P    destination key prefix (default: _bs3blk/)
+  --target-region R    destination signing region (default: BS3_TARGET_REGION or source region)
+  --json               print BackupStats as JSON
+Target credentials come from BS3_TARGET_ACCESS_KEY/BS3_TARGET_SECRET_KEY (or S0_TARGET_*),
+falling back to the source credentials when the target server equals the source server.
+"""
+        }
+        if words.len() >= 2 && words[1] == "list" {
+            return """
+usage: bs3 block backup list <bucket> [vol]
+
+List backup manifests in a bucket, optionally filtered to one volume.
+
+  --json               print the backup manifests as a JSON array
+"""
+        }
+        if words.len() >= 2 && words[1] == "rm" {
+            return """
+usage: bs3 block backup rm <bucket>/<vol> <backup-id>
+
+Delete one backup manifest. Shared immutable chunks stay in place.
+
+  --json               print the result as JSON
+"""
+        }
+        return """
+usage: bs3 block backup <create|list|rm> ...
+
+Commands:
+  backup create <bucket>/<vol> --snapshot <snap> --backup-id <id> --target-bucket <bucket> [--target-server <url>] [--target-prefix <p>] [--target-region <r>]
+  backup list <bucket> [vol]
+  backup rm <bucket>/<vol> <backup-id>
+"""
+    }
+    if a == "restore" {
+        return """
+usage: bs3 block restore <bucket>/<vol> <backup-id> <dst-bucket>/<dst-vol> [options]
+
+Restore a backup into a new active destination volume.
+
+  --target-server URL  destination server URL (default: BS3_TARGET_URL, S0_TARGET_URL or --server)
+  --target-prefix P    destination key prefix (default: _bs3blk/)
+  --target-region R    destination signing region (default: BS3_TARGET_REGION or source region)
+  --json               print RestoreStats as JSON
+Target credentials come from BS3_TARGET_ACCESS_KEY/BS3_TARGET_SECRET_KEY (or S0_TARGET_*),
+falling back to the source credentials when the target server equals the source server.
 """
     }
     if a == "clone" {
