@@ -307,7 +307,11 @@ pub fn validate_node_capability_mode(cap: VolumeCapability, allow_rwx: bool) -> 
                 flags.push(flag.clone())
             }
             let fs_type = if mount.fs_type.is_empty() {
-                "ext4"
+                if allow_rwx {
+                    "fuse"
+                } else {
+                    "ext4"
+                }
             } else {
                 mount.fs_type.clone()
             }
@@ -331,11 +335,16 @@ pub fn csi_map_get(entries: Vec<(str, str)>, key: str) -> str {
     ""
 }
 
-priv fn node_volume_allows_rwx(volume_id: str, volume_context: Vec<(str, str)>) -> bool {
-    if volume_id.starts_with("rwx--") {
-        return true
+priv fn node_volume_allows_rwx(volume_id: str, volume_context: Vec<(str, str)>) -> Result<bool, str> {
+    let allow_rwx = volume_id.starts_with("rwx--")
+    let ctx_mode = csi_map_get(volume_context, "mode")
+    if !ctx_mode.is_empty() && (ctx_mode == "rwx-fuse") != allow_rwx {
+        if allow_rwx {
+            return .Err("volume_context mode does not match rwx-fuse volume_id")
+        }
+        return .Err("rwx-fuse volume_context requires an rwx-- volume_id")
     }
-    csi_map_get(volume_context, "mode") == "rwx-fuse"
+    .Ok(allow_rwx)
 }
 
 /// Validates an empty protobuf request or one containing only well-formed unknown fields.
@@ -408,7 +417,10 @@ priv fn node_stage_volume(req: [u8]) -> GrpcReply needs { NodeBackend } {
         .Some(c) => c,
         .None => return GrpcReply.err(GRPC_INVALID_ARGUMENT, "volume_capability is required"),
     }
-    let allow_rwx = node_volume_allows_rwx(r.volume_id.clone(), r.volume_context.clone())
+    let allow_rwx = match node_volume_allows_rwx(r.volume_id.clone(), r.volume_context.clone()) {
+        .Ok(v) => v,
+        .Err(msg) => return GrpcReply.err(GRPC_INVALID_ARGUMENT, msg),
+    }
     let validated = match validate_node_capability_mode(cap, allow_rwx) {
         .Ok(v) => v,
         .Err(msg) => return GrpcReply.err(GRPC_INVALID_ARGUMENT, msg),
@@ -482,7 +494,10 @@ priv fn node_publish_volume(req: [u8]) -> GrpcReply needs { NodeBackend } {
         .Some(c) => c,
         .None => return GrpcReply.err(GRPC_INVALID_ARGUMENT, "volume_capability is required"),
     }
-    let allow_rwx = node_volume_allows_rwx(r.volume_id.clone(), r.volume_context.clone())
+    let allow_rwx = match node_volume_allows_rwx(r.volume_id.clone(), r.volume_context.clone()) {
+        .Ok(v) => v,
+        .Err(msg) => return GrpcReply.err(GRPC_INVALID_ARGUMENT, msg),
+    }
     let validated = match validate_node_capability_mode(cap, allow_rwx) {
         .Ok(v) => v,
         .Err(msg) => return GrpcReply.err(GRPC_INVALID_ARGUMENT, msg),

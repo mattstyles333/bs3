@@ -130,7 +130,7 @@ priv fn csi_rwx_prefix(name: str) -> str {
 }
 
 priv fn csi_rwx_marker_key(name: str) -> str {
-    "rwx/${name}/.bs3-rwx-volume"
+    "rwx-meta/${name}.json"
 }
 
 priv fn csi_rwx_marker_text(name: str, capacity: u64) -> str {
@@ -518,7 +518,8 @@ priv fn csi_mount_bind_tree(staging: str, target: str, is_block: bool, flags: Ve
     Result.Ok(())
 }
 
-priv fn csi_safe_fs_type(fs_type: str, is_block: bool) -> bool {
+priv fn csi_safe_fs_type(fs_type: str, is_block: bool, is_rwx: bool) -> bool {
+    if is_rwx { return fs_type.is_empty() || fs_type == "fuse" || fs_type == "bs3" || fs_type == "bs3fs" }
     if is_block { return fs_type.is_empty() || fs_type == "ext4" || fs_type == "xfs" }
     fs_type == "ext4" || fs_type == "xfs"
 }
@@ -1105,13 +1106,29 @@ priv fn csi_spawn_rwx_stage(
     std.sys.arg(mut cmd, "mount")
     std.sys.arg(mut cmd, mount_src.clone())
     std.sys.arg(mut cmd, staging.clone())
-    match cfg.server.clone() { .Some(v) => std.sys.arg(mut cmd, "--server=${v}"), .None => {} }
-    match cfg.r#region.clone() { .Some(v) => std.sys.arg(mut cmd, "--region=${v}"), .None => {} }
-    if cfg.plain_http { std.sys.arg(mut cmd, "--plain-http") }
-    match cfg.ram_mb {
-        .Some(mb) => if mb > 0 && mb <= 4096 { std.sys.arg(mut cmd, "--cache-mb=${mb}") },
+    match cfg.server.clone() {
+        .Some(v) => {
+            std.sys.arg(mut cmd, "--server")
+            std.sys.arg(mut cmd, v)
+        },
         .None => {},
     }
+    match cfg.r#region.clone() {
+        .Some(v) => {
+            std.sys.arg(mut cmd, "--region")
+            std.sys.arg(mut cmd, v)
+        },
+        .None => {},
+    }
+    if cfg.plain_http { std.sys.arg(mut cmd, "--plain-http") }
+    match cfg.ram_mb {
+        .Some(mb) => if mb > 0 && mb <= 4096 {
+            std.sys.arg(mut cmd, "--cache-mb")
+            std.sys.arg(mut cmd, "${mb}")
+        },
+        .None => {},
+    }
+    std.sys.arg(mut cmd, "--allow-other")
     if spec.readonly { std.sys.arg(mut cmd, "--read-only") }
     cmd.env = .Some(cfg.env_entries.clone())
     let spawn_opts = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .File { path: log_path.clone(), append: true }, own_group: false, reset_sigpipe: false }
@@ -1346,6 +1363,39 @@ priv fn csi_rwx_delete_prefix(store: std.sync.Shared<bs3blk.Store>, name: str, t
     Result.Err(csi.CsiErr { code: csi.GRPC_INTERNAL, msg: "could not delete all rwx volume objects due to concurrent changes" })
 }
 
+priv fn csi_rwx_delete_marker(store: std.sync.Shared<bs3blk.Store>, name: str, timeout_ms: u64) -> Result<(), csi.CsiErr> needs { base.Outbound, bs3blk.BootClock, std.sys.Clock } {
+    let key = csi_rwx_marker_key(name)
+    let pass: u64 = 0
+    while pass < 3 {
+        let head = match csi_store_head(store, key, timeout_ms) {
+            .Ok(v) => v,
+            .Err(e) => return Result.Err(map_blk_err(e)),
+        }
+        match head {
+            .NotFound => return Result.Ok(()),
+            .Found { size: _, etag } => {
+                let outcome = match csi_store_delete_match(store, key, etag, timeout_ms) {
+                    .Ok(v) => v,
+                    .Err(e) => return Result.Err(map_blk_err(e)),
+                }
+                match outcome {
+                    .Deleted => return Result.Ok(()),
+                    .NotFound => return Result.Ok(()),
+                    .PreconditionFailed => {},
+                    .Rejected { status, errno, msg: _ } => {
+                        return Result.Err(map_blk_err(bs3blk.BlkErr { errno, msg: "DELETE rejected with status ${status}" }))
+                    },
+                    .Uncertain { msg: _ } => {
+                        return Result.Err(csi.CsiErr { code: csi.GRPC_INTERNAL, msg: "rwx volume marker delete outcome uncertain" })
+                    },
+                }
+            },
+        }
+        pass += 1
+    }
+    Result.Err(csi.CsiErr { code: csi.GRPC_INTERNAL, msg: "could not delete rwx volume marker due to concurrent changes" })
+}
+
 priv layer Bs3ControllerBackend(move store: std.sync.Shared<bs3blk.Store>, bucket: str, timeout_ms: u64): csi.ControllerBackend needs { base.Outbound, bs3blk.BootClock, std.sys.Clock, std.sys.Random } {
     defer csi_release_store(move store)
     fn create_volume(name: str, capacity_bytes: i64, parameters: Vec<(str, str)>, source: Option<csi.VolumeContentSource>) -> csi.Volume fails { csi.CsiErr } {
@@ -1468,6 +1518,10 @@ priv layer Bs3ControllerBackend(move store: std.sync.Shared<bs3blk.Store>, bucke
                 .Err(e) => fail e,
             }
             match csi_rwx_delete_prefix(store, name, timeout_ms) {
+                .Ok(()) => {}
+                .Err(e) => fail e,
+            }
+            match csi_rwx_delete_marker(store, name, timeout_ms) {
                 .Ok(()) => {}
                 .Err(e) => fail e,
             }
@@ -1747,7 +1801,7 @@ priv layer Bs3NodeBackend(move cfg: NodeBackendCfg, move state: std.sync.Shared<
         if is_rwx && spec.is_block {
             fail csi.NodeErr { code: csi.GRPC_INVALID_ARGUMENT, msg: "rwx-fuse volumes require mount access type" }
         }
-        if !csi_safe_fs_type(spec.fs_type.clone(), spec.is_block) {
+        if !csi_safe_fs_type(spec.fs_type.clone(), spec.is_block, is_rwx) {
             fail csi.NodeErr { code: csi.GRPC_INVALID_ARGUMENT, msg: "fs_type must be ext4 or xfs" }
         }
         match csi_validate_mount_flags(spec.mount_flags.clone()) {
@@ -2519,7 +2573,7 @@ priv fn run_block_csi(o: BlockOpts) -> u8 needs { std.sys.Host, base.Outbound, b
     match build_volume_opts(o, timeout_ms, now) {
         .Ok(_) => {}
         .Err(why) => {
-            let cache_dir_only = o.cache_dir.is_some() && o.cache_mb.is_none() && o.cache_gb.is_none() && why == "--cache-dir requires --cache-mb or --cache-gb"
+            let cache_dir_only = o.hydrate && o.cache_dir.is_some() && o.cache_mb.is_none() && o.cache_gb.is_none() && why == "--cache-dir requires --cache-mb or --cache-gb"
             if !cache_dir_only {
                 fail BadUsage { why }
             }

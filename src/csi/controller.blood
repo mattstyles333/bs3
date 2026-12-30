@@ -329,7 +329,23 @@ priv fn handle_validate_volume_capabilities(body: [u8]) -> GrpcReply needs { Con
     if !exists {
         return GrpcReply.err(GRPC_NOT_FOUND, "volume not found")
     }
-    let is_rwx = csi_map_get(req.volume_context.clone(), "mode") == "rwx-fuse" || csi_map_get(req.parameters.clone(), "mode") == "rwx-fuse"
+    let is_rwx = req.volume_id.starts_with("rwx--")
+    let ctx_mode = csi_map_get(req.volume_context.clone(), "mode")
+    if !ctx_mode.is_empty() && (ctx_mode == "rwx-fuse") != is_rwx {
+        let encoded = encode_validate_volume_capabilities_response(ValidateVolumeCapabilitiesResponse {
+            confirmed: .None,
+            message: "volume_context mode does not match volume_id",
+        })
+        return GrpcReply.ok(move encoded)
+    }
+    let param_mode = csi_map_get(req.parameters.clone(), "mode")
+    if !param_mode.is_empty() && (param_mode == "rwx-fuse") != is_rwx {
+        let encoded = encode_validate_volume_capabilities_response(ValidateVolumeCapabilitiesResponse {
+            confirmed: .None,
+            message: "parameters mode does not match volume_id",
+        })
+        return GrpcReply.ok(move encoded)
+    }
     for i in 0..req.volume_capabilities.len() {
         match validate_capability_mode(req.volume_capabilities[i], is_rwx) {
             .Ok(_) => {}
