@@ -36,6 +36,10 @@ rules:
   - apiGroups: [""]
     resources: [events]
     verbs: [list, watch, create, update, patch]
+  # COSI sidecars create and manage BucketAccess credentials Secrets.
+  - apiGroups: [""]
+    resources: [secrets]
+    verbs: [get, list, watch, create, update, delete]
   - apiGroups: [coordination.k8s.io]
     resources: [leases]
     verbs: [get, list, watch, create, update, patch, delete]
@@ -71,6 +75,7 @@ spec:
     type: Recreate
   selector:
     matchLabels:
+      {{- include "bs3.selectorLabels" . | nindent 6 }}
       app: {{ $name }}-cosi
       app.kubernetes.io/component: cosi
   template:
@@ -98,6 +103,9 @@ spec:
           command:
             - bs3
             - cosi
+          args:
+            - --server
+            - $(BS3_SERVER)
           env:
             - name: COSI_DRIVER_NAME
               value: {{ .Values.cosi.driverName | quote }}

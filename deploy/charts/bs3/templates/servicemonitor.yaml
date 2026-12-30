@@ -17,6 +17,7 @@ metadata:
 spec:
   type: ClusterIP
   selector:
+    {{- include "bs3.selectorLabels" . | nindent 4 }}
     app: {{ $name }}-csi
     app.kubernetes.io/component: controller
   ports:
@@ -38,6 +39,7 @@ metadata:
 spec:
   type: ClusterIP
   selector:
+    {{- include "bs3.selectorLabels" . | nindent 4 }}
     app: {{ $name }}-csi
     app.kubernetes.io/component: node
   ports:
@@ -45,9 +47,17 @@ spec:
       port: {{ .Values.csi.metrics.port }}
       targetPort: metrics
       protocol: TCP
----
 {{- end }}
 {{- if .Values.s3.enabled }}
+{{- $tokenSecret := "" }}
+{{- if $mon.metricsTokenSecretName }}
+{{- $tokenSecret = $mon.metricsTokenSecretName }}
+{{- else if eq $monNs .Release.Namespace }}
+{{- $tokenSecret = include "bs3.metricsSecretName" . }}
+{{- else }}
+{{- fail "monitoring.serviceMonitor.namespace differs from the release namespace: set monitoring.serviceMonitor.metricsTokenSecretName to a Secret (key `token`) in that namespace" }}
+{{- end }}
+---
 apiVersion: monitoring.coreos.com/v1
 kind: ServiceMonitor
 metadata:
@@ -65,6 +75,7 @@ spec:
       - {{ .Release.Namespace }}
   selector:
     matchLabels:
+      {{- include "bs3.selectorLabels" . | nindent 6 }}
       app: {{ $name }}
       app.kubernetes.io/component: s3
   endpoints:
@@ -76,11 +87,11 @@ spec:
       authorization:
         type: Bearer
         credentials:
-          name: {{ include "bs3.metricsSecretName" . }}
+          name: {{ $tokenSecret }}
           key: token
----
 {{- end }}
 {{- if and .Values.csi.enabled .Values.csi.metrics.enabled }}
+---
 apiVersion: monitoring.coreos.com/v1
 kind: ServiceMonitor
 metadata:
@@ -98,6 +109,7 @@ spec:
       - {{ .Release.Namespace }}
   selector:
     matchLabels:
+      {{- include "bs3.selectorLabels" . | nindent 6 }}
       bs3.s4l.link/metrics: csi
   endpoints:
     - port: metrics

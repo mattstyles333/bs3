@@ -71,8 +71,16 @@ imagePullSecrets:
 {{- printf "http://%s.%s.svc.cluster.local:%v" (include "bs3.fullname" .) .Release.Namespace .Values.s3.port -}}
 {{- end -}}
 
-{{/* CSI / Block / maintenance environment. */}}
+{{/* "true" when maintenance CronJobs should render. */}}
+{{- define "bs3.maintenanceEnabled" -}}
+{{- if or .Values.csi.enabled .Values.csi.existingSecret .Values.maintenance.existingSecret .Values.maintenance.server -}}true{{- else -}}false{{- end -}}
+{{- end -}}
+
+{{/* CSI / Block environment. */}}
 {{- define "bs3.blockEnv" -}}
+{{- if and (empty .Values.csi.existingSecret) (not .Values.s3.enabled) -}}
+{{- fail "csi.existingSecret is required when s3.enabled=false (there is no chart S3 Service to point at)" -}}
+{{- end -}}
 {{- if .Values.csi.existingSecret -}}
 - name: BS3_SERVER
   valueFrom:
@@ -130,6 +138,9 @@ imagePullSecrets:
 
 {{/* COSI driver environment. */}}
 {{- define "bs3.cosiEnv" -}}
+{{- if and (empty .Values.cosi.existingSecret) (not .Values.s3.enabled) -}}
+{{- fail "cosi.existingSecret is required when s3.enabled=false (there is no chart S3 Service to point at)" -}}
+{{- end -}}
 {{- if .Values.cosi.existingSecret -}}
 - name: BS3_SERVER
   valueFrom:
@@ -155,6 +166,79 @@ imagePullSecrets:
 {{- else -}}
 - name: BS3_SERVER
   value: {{ include "bs3.s3Url" . | quote }}
+- name: BS3_ACCESS_KEY
+  valueFrom:
+    secretKeyRef:
+      name: {{ include "bs3.secretName" . }}
+      key: user
+- name: BS3_SECRET_KEY
+  valueFrom:
+    secretKeyRef:
+      name: {{ include "bs3.secretName" . }}
+      key: password
+- name: BS3_REGION
+  value: {{ .Values.csi.region | quote }}
+{{- end -}}
+{{- end -}}
+
+{{/* Maintenance CronJob environment. Honors maintenance.existingSecret and
+     maintenance.server overrides before falling back to csi.existingSecret and
+     the chart S3 Service + credentials Secret. */}}
+{{- define "bs3.maintenanceEnv" -}}
+{{- $secret := "" }}
+{{- if .Values.maintenance.existingSecret }}
+{{- $secret = .Values.maintenance.existingSecret }}
+{{- else if .Values.csi.existingSecret }}
+{{- $secret = .Values.csi.existingSecret }}
+{{- end }}
+{{- if and (not $secret) (not .Values.maintenance.server) (not .Values.s3.enabled) -}}
+{{- fail "maintenance.server or an existingSecret (maintenance.existingSecret / csi.existingSecret) is required when s3.enabled=false" -}}
+{{- end -}}
+{{- if $secret -}}
+{{- if .Values.maintenance.server }}
+- name: BS3_SERVER
+  value: {{ .Values.maintenance.server | quote }}
+{{- else }}
+- name: BS3_SERVER
+  valueFrom:
+    secretKeyRef:
+      name: {{ $secret }}
+      key: BS3_SERVER
+{{- end }}
+- name: BS3_BUCKET
+  valueFrom:
+    secretKeyRef:
+      name: {{ $secret }}
+      key: BS3_BUCKET
+- name: BS3_PREFIX
+  valueFrom:
+    secretKeyRef:
+      name: {{ $secret }}
+      key: BS3_PREFIX
+      optional: true
+- name: BS3_ACCESS_KEY
+  valueFrom:
+    secretKeyRef:
+      name: {{ $secret }}
+      key: BS3_ACCESS_KEY
+- name: BS3_SECRET_KEY
+  valueFrom:
+    secretKeyRef:
+      name: {{ $secret }}
+      key: BS3_SECRET_KEY
+- name: BS3_REGION
+  valueFrom:
+    secretKeyRef:
+      name: {{ $secret }}
+      key: BS3_REGION
+      optional: true
+{{- else -}}
+- name: BS3_SERVER
+  value: {{ default (include "bs3.s3Url" .) .Values.maintenance.server | quote }}
+- name: BS3_BUCKET
+  value: {{ .Values.csi.bucket | quote }}
+- name: BS3_PREFIX
+  value: {{ .Values.csi.prefix | quote }}
 - name: BS3_ACCESS_KEY
   valueFrom:
     secretKeyRef:

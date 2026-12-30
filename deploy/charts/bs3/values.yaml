@@ -1,9 +1,11 @@
 # BS3 Helm chart values, tailored for k3s (single-node or HA).
 #
 # TLS: Blood's server-side TLS is unaudited and is NEVER exposed by this chart.
-# `bs3 server` listens on plain HTTP inside the cluster (ClusterIP Service).
-# Terminate TLS at your Ingress, Caddy, or edge proxy; do not publish port 9000
-# directly to untrusted networks.
+# Inside each pod `bs3 server` listens on loopback 127.0.0.1:9000 behind the
+# bundled Caddy proxy (plain HTTP on :9080). The ClusterIP Service maps port
+# 9000 -> http (:9080), so clients still use http://<svc>:9000. Terminate TLS at
+# your Ingress, Caddy, or edge proxy; do not publish port 9000 directly to
+# untrusted networks.
 
 image:
   repository: ghcr.io/mattstyles333/bs3
@@ -57,6 +59,9 @@ s3:
   nodeSelector: {}
   tolerations: []
   affinity: {}
+  # Custom spread constraints; empty uses a default hostname spread when
+  # replicas > 1 (maxSkew 1, ScheduleAnyway).
+  topologySpreadConstraints: []
   resources:
     requests:
       cpu: 500m
@@ -88,10 +93,15 @@ csi:
     # Point at an NVMe mount path on each k3s node for best performance.
     hostPath: /var/lib/bs3-cache
     sizeMb: 4096
-    hydrate: true
+    # Opt-in: warm the shared NVMe cache in the background (off by default).
+    hydrate: false
 
   metrics:
-    enabled: true
+    # Opt-in. The CSI/Block exporter binds loopback only (see src/bs3blk/
+    # metrics.blood), so enabling it exposes `--metrics-addr=127.0.0.1:<port>`
+    # plus the metrics port/annotations and ServiceMonitor metrics Service.
+    # Off by default; new behaviour stays opt-in.
+    enabled: false
     port: 9108
 
   storageClasses:
@@ -105,8 +115,9 @@ csi:
       allowVolumeExpansion: true
       volumeBindingMode: WaitForFirstConsumer
     # RWX FUSE-backed filesystem volumes (object-store namespace mounted via FUSE).
+    # Opt-in: enable once RWX-FUSE CSI lands (off by default).
     fs:
-      enabled: true
+      enabled: false
       name: bs3-fs
       mode: rwx-fuse
       reclaimPolicy: Delete
@@ -175,6 +186,13 @@ cosi:
       memory: 256Mi
 
 maintenance:
+  # Maintenance CronJobs render when csi.enabled is true, or when one of these
+  # explicit settings points them at an S3 endpoint / block config Secret:
+  #   server: S3 URL override (e.g. external cluster when csi.enabled=false)
+  #   existingSecret: Secret with BS3_SERVER/BS3_BUCKET/BS3_ACCESS_KEY/... keys
+  # Empty falls back to csi.existingSecret, then the chart S3 Service + Secret.
+  server: ""
+  existingSecret: ""
   gc:
     # Daily coordinated offline mark-and-sweep GC with stale op reconciliation.
     enabled: true
@@ -215,4 +233,8 @@ monitoring:
     scrapeTimeout: "10s"
     # Namespace for ServiceMonitor objects; empty uses the release namespace.
     namespace: ""
+    # Name of the bearer-token Secret (key: `token`) in the ServiceMonitor
+    # namespace when that differs from the release namespace. Required there;
+    # empty uses the chart-managed credentials/metrics Secret in the release namespace.
+    metricsTokenSecretName: ""
     additionalLabels: {}

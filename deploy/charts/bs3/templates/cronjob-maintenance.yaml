@@ -1,9 +1,9 @@
 {{- $name := include "bs3.name" . }}
 {{- $fullname := include "bs3.fullname" . }}
-{{- $bucket := .Values.csi.bucket }}
 {{- $prefix := .Values.csi.prefix }}
-{{- $existing := .Values.csi.existingSecret }}
-{{- if .Values.maintenance.gc.enabled }}
+{{- $hasSecret := or .Values.maintenance.existingSecret .Values.csi.existingSecret }}
+{{- $maint := eq (include "bs3.maintenanceEnabled" .) "true" }}
+{{- if and $maint .Values.maintenance.gc.enabled }}
 apiVersion: batch/v1
 kind: CronJob
 metadata:
@@ -55,15 +55,16 @@ spec:
                 - bs3
                 - block
                 - gc
-                - {{ $bucket | quote }}
+                # Use the BS3_BUCKET env var so csi.existingSecret bucket overrides work.
+                - "$(BS3_BUCKET)"
                 - --reconcile-stale
                 - --plain-http
-                {{- if not $existing }}
+                {{- if not $hasSecret }}
                 - --prefix
                 - {{ $prefix | quote }}
                 {{- end }}
               env:
-                {{- include "bs3.blockEnv" . | nindent 16 }}
+                {{- include "bs3.maintenanceEnv" . | nindent 16 }}
               securityContext:
                 allowPrivilegeEscalation: false
                 readOnlyRootFilesystem: true
@@ -72,7 +73,7 @@ spec:
               resources:
                 {{- toYaml .Values.maintenance.gc.resources | nindent 16 }}
 {{- end }}
-{{- if .Values.maintenance.snapshotPrune.enabled }}
+{{- if and $maint .Values.maintenance.snapshotPrune.enabled }}
 {{- $sp := .Values.maintenance.snapshotPrune }}
 {{- if $sp.volumes }}
 {{- range $vol := $sp.volumes }}
@@ -128,7 +129,7 @@ spec:
                 - block
                 - snapshot
                 - prune
-                - {{ printf "%s/%s" $bucket $vol | quote }}
+                - "$(BS3_BUCKET)/{{ $vol }}"
                 - --keep-last
                 - {{ $sp.keepLast | quote }}
                 - --keep-hourly
@@ -138,12 +139,12 @@ spec:
                 - --keep-weekly
                 - {{ $sp.keepWeekly | quote }}
                 - --plain-http
-                {{- if not $existing }}
+                {{- if not $hasSecret }}
                 - --prefix
                 - {{ $prefix | quote }}
                 {{- end }}
               env:
-                {{- include "bs3.blockEnv" $ | nindent 16 }}
+                {{- include "bs3.maintenanceEnv" $ | nindent 16 }}
               securityContext:
                 allowPrivilegeEscalation: false
                 readOnlyRootFilesystem: true
@@ -205,7 +206,7 @@ spec:
                 - block
                 - snapshot
                 - prune
-                - {{ $bucket | quote }}
+                - "$(BS3_BUCKET)"
                 - --keep-last
                 - {{ $sp.keepLast | quote }}
                 - --keep-hourly
@@ -215,12 +216,12 @@ spec:
                 - --keep-weekly
                 - {{ $sp.keepWeekly | quote }}
                 - --plain-http
-                {{- if not $existing }}
+                {{- if not $hasSecret }}
                 - --prefix
                 - {{ $prefix | quote }}
                 {{- end }}
               env:
-                {{- include "bs3.blockEnv" . | nindent 16 }}
+                {{- include "bs3.maintenanceEnv" . | nindent 16 }}
               securityContext:
                 allowPrivilegeEscalation: false
                 readOnlyRootFilesystem: true

@@ -20,11 +20,14 @@ metadata:
 spec:
   type: {{ .Values.s3.serviceType }}
   selector:
+    {{- include "bs3.selectorLabels" . | nindent 4 }}
     app: {{ include "bs3.name" . }}
     app.kubernetes.io/component: s3
   ports:
     - name: http
       port: {{ .Values.s3.port }}
+      # Bundled Caddy listens on :9080 inside the pod and proxies to
+      # 127.0.0.1:{{ .Values.s3.port }}; clients still use port {{ .Values.s3.port }}.
       targetPort: http
       protocol: TCP
 {{- if gt (int .Values.s3.replicas) 1 }}
@@ -42,6 +45,7 @@ spec:
   clusterIP: None
   publishNotReadyAddresses: true
   selector:
+    {{- include "bs3.selectorLabels" . | nindent 4 }}
     app: {{ include "bs3.name" . }}
     app.kubernetes.io/component: s3
   ports:

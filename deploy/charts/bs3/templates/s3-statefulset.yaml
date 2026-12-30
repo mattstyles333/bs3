@@ -26,6 +26,7 @@ spec:
   {{- end }}
   selector:
     matchLabels:
+      {{- include "bs3.selectorLabels" . | nindent 6 }}
       app: {{ $name }}
       app.kubernetes.io/component: s3
   template:
@@ -44,6 +45,32 @@ spec:
         bs3.s4l.link/role: s3
     spec:
       {{- include "bs3.imagePullSecrets" . | nindent 6 }}
+      {{- with .Values.s3.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.s3.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.s3.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- if .Values.s3.topologySpreadConstraints }}
+      topologySpreadConstraints:
+        {{- toYaml .Values.s3.topologySpreadConstraints | nindent 8 }}
+      {{- else if gt $replicas 1 }}
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              {{- include "bs3.selectorLabels" . | nindent 14 }}
+              app: {{ $name }}
+              app.kubernetes.io/component: s3
+      {{- end }}
       terminationGracePeriodSeconds: 60
       automountServiceAccountToken: false
       enableServiceLinks: false
@@ -55,44 +82,21 @@ spec:
         fsGroupChangePolicy: OnRootMismatch
         seccompProfile:
           type: RuntimeDefault
-      initContainers:
-        # Copy the key file to writable emptyDir with mode 0600. `bs3 server`
-        # refuses key files that a group can read, as mounted secrets are.
-        - name: keys-init
-          image: {{ include "bs3.image" . }}
-          imagePullPolicy: {{ .Values.image.pullPolicy }}
-          command:
-            - /bin/sh
-            - -ec
-          args:
-            - |
-              cp /run/secrets/bs3/keys /run/bs3/keys
-              chmod 600 /run/bs3/keys
-          securityContext:
-            allowPrivilegeEscalation: false
-            readOnlyRootFilesystem: true
-            capabilities:
-              drop: [ALL]
-          volumeMounts:
-            - name: credentials
-              mountPath: /run/secrets/bs3
-              readOnly: true
-            - name: run-bs3
-              mountPath: /run/bs3
       containers:
         - name: bs3
           image: {{ include "bs3.image" . }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
+          # Image entrypoint s0-entrypoint starts the bundled Caddy proxy on
+          # :9080 and `bs3 server --proxy 127.0.0.1`, keeping bs3 strictly on
+          # loopback 127.0.0.1:{{ .Values.s3.port }}. Blood's TLS is never exposed.
           command:
-            - bs3
+            - s0-entrypoint
           args:
             - server
             - --data
             - {{ .Values.s3.dataMountPath | quote }}
             - --listen
-            - {{ printf "0.0.0.0:%v" .Values.s3.port | quote }}
-            - --keys
-            - /run/bs3/keys
+            - {{ printf "127.0.0.1:%v" .Values.s3.port | quote }}
             {{- if gt $replicas 1 }}
             - --name
             - $(POD_NAME)
@@ -105,12 +109,14 @@ spec:
             {{- toYaml . | nindent 12 }}
             {{- end }}
           env:
-            - name: POD_NAME
-              valueFrom:
-                fieldRef:
-                  fieldPath: metadata.name
             - name: S0_NAME
               value: {{ printf "%s.%s.svc.cluster.local" $fullname .Release.Namespace | quote }}
+            - name: BS3_CADDYFILE
+              value: /etc/bs3-caddy/Caddyfile
+            # s0-entrypoint copies this key file to /dev/shm with mode 0600
+            # (mounted secrets are group-readable and bs3 refuses those).
+            - name: S0_KEYS_FILE
+              value: /run/secrets/bs3/keys
             - name: MINIO_ROOT_USER
               valueFrom:
                 secretKeyRef:
@@ -121,14 +127,7 @@ spec:
                 secretKeyRef:
                   name: {{ include "bs3.secretName" . }}
                   key: password
-            # The chart starts bs3 directly (no bundled Caddy), so map the
-            # token to both names; `bs3 server` reads S0_METRICS_TOKEN.
-            - name: S0_METRICS_TOKEN
-              valueFrom:
-                secretKeyRef:
-                  name: {{ include "bs3.metricsSecretName" . }}
-                  key: token
-                  optional: true
+            # s0-entrypoint maps BS3_METRICS_TOKEN onto S0_METRICS_TOKEN for bs3 server.
             - name: BS3_METRICS_TOKEN
               valueFrom:
                 secretKeyRef:
@@ -136,6 +135,10 @@ spec:
                   key: token
                   optional: true
             {{- if gt $replicas 1 }}
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
             - name: S0_BOOTSTRAP_SECRET
               valueFrom:
                 secretKeyRef:
@@ -147,7 +150,7 @@ spec:
             {{- end }}
           ports:
             - name: http
-              containerPort: {{ .Values.s3.port }}
+              containerPort: 9080
               protocol: TCP
             {{- if gt $replicas 1 }}
             - name: internal
@@ -168,7 +171,7 @@ spec:
             failureThreshold: 120
           readinessProbe:
             httpGet:
-              path: /minio/health/ready
+              path: /bs3/health/ready
               port: http
             periodSeconds: 5
             timeoutSeconds: 3
@@ -186,16 +189,20 @@ spec:
               mountPath: {{ .Values.s3.dataMountPath }}
             - name: proxy
               mountPath: /var/lib/s0
-            - name: run-bs3
-              mountPath: /run/bs3
+            - name: caddy-config
+              mountPath: /etc/bs3-caddy
+              readOnly: true
+            - name: credentials
+              mountPath: /run/secrets/bs3
               readOnly: true
       volumes:
         - name: credentials
           secret:
             secretName: {{ include "bs3.secretName" . }}
             defaultMode: 0440
-        - name: run-bs3
-          emptyDir: {}
+        - name: caddy-config
+          configMap:
+            name: {{ $fullname }}-caddy
         - name: proxy
           emptyDir: {}
   volumeClaimTemplates:
@@ -224,6 +231,7 @@ spec:
   maxUnavailable: 1
   selector:
     matchLabels:
+      {{- include "bs3.selectorLabels" . | nindent 6 }}
       app: {{ $name }}
       app.kubernetes.io/component: s3
 {{- end }}

@@ -16,6 +16,7 @@ spec:
     type: Recreate
   selector:
     matchLabels:
+      {{- include "bs3.selectorLabels" . | nindent 6 }}
       app: {{ $name }}-csi
       app.kubernetes.io/component: controller
   template:
@@ -60,6 +61,10 @@ spec:
             - unix:///csi/csi.sock
             # Plain HTTP inside the cluster; TLS ends at Caddy / Ingress.
             - --plain-http
+            {{- if .Values.csi.metrics.enabled }}
+            # Loopback-only exporter (src/bs3blk/metrics.blood); opt-in.
+            - {{ printf "--metrics-addr=127.0.0.1:%v" .Values.csi.metrics.port | quote }}
+            {{- end }}
             {{- if not .Values.csi.existingSecret }}
             - --prefix
             - {{ .Values.csi.prefix | quote }}

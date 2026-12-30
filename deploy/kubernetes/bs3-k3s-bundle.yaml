@@ -9,15 +9,21 @@
 # document). Back up `keys` away from the cluster: losing it loses users'
 # sealed secrets.
 #
-# The BS3 S3 server listens on plain HTTP port 9000 inside the cluster (Service
-# `bs3.bs3.svc.cluster.local:9000`). Blood's server-side TLS is unaudited and
-# is NEVER exposed. Terminate TLS at your Ingress / Caddy / edge proxy; do not
-# publish port 9000 directly to untrusted networks.
+# Create the `bs3-block` bucket before CSI provisioning or GC runs (for example
+# `aws s3 mb s3://bs3-block --endpoint-url http://<host>:9000`).
+#
+# Inside the pod `bs3 server` listens on loopback 127.0.0.1:9000 behind the
+# bundled Caddy proxy (plain HTTP on :9080). The Service maps port 9000 ->
+# targetPort http (:9080), so clients still use `bs3.bs3.svc.cluster.local:9000`.
+# Blood's server-side TLS is unaudited and is NEVER exposed. Terminate TLS at
+# your Ingress / Caddy / edge proxy; do not publish port 9000 directly to
+# untrusted networks.
 #
 # CSI node prerequisite: each k3s node needs the `nbd` or `ublk` kernel support
-# (`--driver auto` prefers ublk when /dev/ublk-control exists) and `/dev/fuse`
-# for RWX FUSE mounts. The shared node-local NVMe cache is hostPath
-# `/var/lib/bs3-cache`; point it at an NVMe mount for best performance.
+# (`--driver auto` prefers ublk when /dev/ublk-control exists). The shared
+# node-local NVMe cache is hostPath `/var/lib/bs3-cache`; point it at an NVMe
+# mount for best performance. RWX-FUSE volumes are deferred until RWX-FUSE CSI
+# lands (the `bs3-fs` StorageClass below is commented out).
 #
 # The VolumeSnapshotClass needs the snapshot.storage.k8s.io CRDs; drop that
 # document if your cluster does not have them.
@@ -69,6 +75,30 @@ spec:
       targetPort: http
       protocol: TCP
 ---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: bs3-caddy
+  namespace: bs3
+  labels:
+    app: bs3
+    app.kubernetes.io/component: s3
+data:
+  Caddyfile: |
+    {
+      auto_https off
+      admin off
+    }
+    :9080 {
+      reverse_proxy 127.0.0.1:9000 {
+        # The signature covers the request, so the proxy must not change it.
+        flush_interval -1
+        transport http {
+          compression off
+        }
+      }
+    }
+---
 apiVersion: apps/v1
 kind: StatefulSet
 metadata:
@@ -101,47 +131,29 @@ spec:
         fsGroupChangePolicy: OnRootMismatch
         seccompProfile:
           type: RuntimeDefault
-      initContainers:
-        # Copy the key file to writable emptyDir with mode 0600. `bs3 server`
-        # refuses key files that a group can read, as mounted secrets are.
-        - name: keys-init
-          image: ghcr.io/mattstyles333/bs3:v0.5.0
-          imagePullPolicy: IfNotPresent
-          command:
-            - /bin/sh
-            - -ec
-          args:
-            - |
-              cp /run/secrets/bs3/keys /run/bs3/keys
-              chmod 600 /run/bs3/keys
-          securityContext:
-            allowPrivilegeEscalation: false
-            readOnlyRootFilesystem: true
-            capabilities:
-              drop: [ALL]
-          volumeMounts:
-            - name: credentials
-              mountPath: /run/secrets/bs3
-              readOnly: true
-            - name: run-bs3
-              mountPath: /run/bs3
       containers:
         - name: bs3
           image: ghcr.io/mattstyles333/bs3:v0.5.0
           imagePullPolicy: IfNotPresent
+          # Image entrypoint s0-entrypoint starts the bundled Caddy proxy on
+          # :9080 and `bs3 server --proxy 127.0.0.1`, keeping bs3 on loopback.
           command:
-            - bs3
+            - s0-entrypoint
           args:
             - server
             - --data
             - /data
             - --listen
-            - 0.0.0.0:9000
-            - --keys
-            - /run/bs3/keys
+            - 127.0.0.1:9000
           env:
             - name: S0_NAME
               value: bs3.bs3.svc.cluster.local
+            - name: BS3_CADDYFILE
+              value: /etc/bs3-caddy/Caddyfile
+            # s0-entrypoint copies this key file to /dev/shm with mode 0600
+            # (mounted secrets are group-readable and bs3 refuses those).
+            - name: S0_KEYS_FILE
+              value: /run/secrets/bs3/keys
             - name: MINIO_ROOT_USER
               valueFrom:
                 secretKeyRef:
@@ -152,14 +164,7 @@ spec:
                 secretKeyRef:
                   name: bs3-credentials
                   key: password
-            # This bundle starts bs3 directly (no bundled Caddy), so map the
-            # token to both names; `bs3 server` reads S0_METRICS_TOKEN.
-            - name: S0_METRICS_TOKEN
-              valueFrom:
-                secretKeyRef:
-                  name: bs3-credentials
-                  key: token
-                  optional: true
+            # s0-entrypoint maps BS3_METRICS_TOKEN onto S0_METRICS_TOKEN for bs3 server.
             - name: BS3_METRICS_TOKEN
               valueFrom:
                 secretKeyRef:
@@ -168,7 +173,7 @@ spec:
                   optional: true
           ports:
             - name: http
-              containerPort: 9000
+              containerPort: 9080
               protocol: TCP
           securityContext:
             allowPrivilegeEscalation: false
@@ -184,7 +189,7 @@ spec:
             failureThreshold: 120
           readinessProbe:
             httpGet:
-              path: /minio/health/ready
+              path: /bs3/health/ready
               port: http
             periodSeconds: 5
             timeoutSeconds: 3
@@ -206,16 +211,20 @@ spec:
               mountPath: /data
             - name: proxy
               mountPath: /var/lib/s0
-            - name: run-bs3
-              mountPath: /run/bs3
+            - name: caddy-config
+              mountPath: /etc/bs3-caddy
+              readOnly: true
+            - name: credentials
+              mountPath: /run/secrets/bs3
               readOnly: true
       volumes:
         - name: credentials
           secret:
             secretName: bs3-credentials
             defaultMode: 0440
-        - name: run-bs3
-          emptyDir: {}
+        - name: caddy-config
+          configMap:
+            name: bs3-caddy
         - name: proxy
           emptyDir: {}
   volumeClaimTemplates:
@@ -360,10 +369,6 @@ spec:
       labels:
         app: bs3-csi
         app.kubernetes.io/component: controller
-      annotations:
-        prometheus.io/scrape: "true"
-        prometheus.io/port: "9108"
-        prometheus.io/path: /metrics
     spec:
       serviceAccountName: bs3-csi-controller-sa
       automountServiceAccountToken: true
@@ -416,10 +421,6 @@ spec:
             readOnlyRootFilesystem: true
             capabilities:
               drop: [ALL]
-          ports:
-            - name: metrics
-              containerPort: 9108
-              protocol: TCP
           livenessProbe:
             httpGet:
               path: /healthz
@@ -561,10 +562,6 @@ spec:
       labels:
         app: bs3-csi
         app.kubernetes.io/component: node
-      annotations:
-        prometheus.io/scrape: "true"
-        prometheus.io/port: "9108"
-        prometheus.io/path: /metrics
     spec:
       serviceAccountName: bs3-csi-node-sa
       automountServiceAccountToken: false
@@ -606,7 +603,6 @@ spec:
             - /var/lib/bs3-cache
             - --cache-mb
             - "4096"
-            - --hydrate
           env:
             - name: KUBE_NODE_NAME
               valueFrom:
@@ -634,10 +630,6 @@ spec:
             privileged: true
             runAsUser: 0
             runAsGroup: 0
-          ports:
-            - name: metrics
-              containerPort: 9108
-              protocol: TCP
           livenessProbe:
             httpGet:
               path: /healthz
@@ -764,18 +756,19 @@ parameters:
   chunkKb: "256"
   csi.storage.k8s.io/fstype: "ext4"
 ---
-apiVersion: storage.k8s.io/v1
-kind: StorageClass
-metadata:
-  name: bs3-fs
-  labels:
-    app: bs3-csi
-provisioner: block.bs3.io
-allowVolumeExpansion: true
-reclaimPolicy: Delete
-volumeBindingMode: WaitForFirstConsumer
-parameters:
-  mode: "rwx-fuse"
+# RWX-FUSE volumes are deferred until RWX-FUSE CSI lands; uncomment once available.
+# apiVersion: storage.k8s.io/v1
+# kind: StorageClass
+# metadata:
+#   name: bs3-fs
+#   labels:
+#     app: bs3-csi
+# provisioner: block.bs3.io
+# allowVolumeExpansion: true
+# reclaimPolicy: Delete
+# volumeBindingMode: WaitForFirstConsumer
+# parameters:
+#   mode: "rwx-fuse"
 ---
 apiVersion: snapshot.storage.k8s.io/v1
 kind: VolumeSnapshotClass
@@ -834,7 +827,7 @@ spec:
                 - bs3
                 - block
                 - gc
-                - bs3-block
+                - "$(BS3_BUCKET)"
                 - --reconcile-stale
                 - --plain-http
                 - --prefix
