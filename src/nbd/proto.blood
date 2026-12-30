@@ -7,9 +7,11 @@ pub const REP_MAGIC: u64 = 0x0003e889045565a9
 pub const REQUEST_MAGIC: u32 = 0x25609513
 pub const SIMPLE_REPLY_MAGIC: u32 = 0x67446698
 
-/// Handshake flags.
+/// Handshake flags (server greeting flags and matching client reply flags).
 pub const NBD_FLAG_FIXED_NEWSTYLE: u16 = 1
 pub const NBD_FLAG_NO_ZEROES: u16 = 2
+pub const NBD_FLAG_C_FIXED_NEWSTYLE: u32 = 1
+pub const NBD_FLAG_C_NO_ZEROES: u32 = 2
 
 /// Transmission flags (only implemented flags are exported).
 pub const TRANSMISSION_HAS_FLAGS: u16 = 1
@@ -124,10 +126,10 @@ pub fn decode_client_flags(buf: [u8]) -> u32 fails { NbdErr } {
         fail NbdErr { errno: 22, why: "nbd client flags must be 4 bytes" }
     }
     let flags = std.bytes.load_u32_be(buf, 0)
-    if (flags & NBD_FLAG_FIXED_NEWSTYLE.to_u32()) == 0 {
+    if (flags & NBD_FLAG_C_FIXED_NEWSTYLE) == 0 {
         fail NbdErr { errno: 22, why: "nbd client missing FIXED_NEWSTYLE flag" }
     }
-    let allowed: u32 = (NBD_FLAG_FIXED_NEWSTYLE | NBD_FLAG_NO_ZEROES).to_u32()
+    let allowed: u32 = NBD_FLAG_C_FIXED_NEWSTYLE | NBD_FLAG_C_NO_ZEROES
     if (flags & ~allowed) != 0 {
         fail NbdErr { errno: 22, why: "nbd client sent unknown handshake flags" }
     }
@@ -257,7 +259,9 @@ pub fn encode_rep_err(mut out: Vec<u8>, opt: u32, err_code: u32, msg: str) {
     push_bytes_to_vec(mut out, b)
 }
 
-/// Decodes and validates a 28-byte NBD transmission request header.
+/// Decodes and validates wire framing of a 28-byte NBD transmission request header.
+/// Request geometry and bounds (offset+length overflow, alignment, read length cap,
+/// flush/trim field rules) are recoverable and validated after any write payload is drained.
 pub fn decode_request_header(buf: [u8]) -> NbdRequest fails { NbdErr } {
     if buf.len() != REQUEST_HEADER_LEN {
         fail NbdErr { errno: 22, why: "nbd request header must be 28 bytes" }
@@ -284,22 +288,25 @@ pub fn decode_request_header(buf: [u8]) -> NbdRequest fails { NbdErr } {
     if (flags & ~allowed_flags) != 0 {
         fail NbdErr { errno: 22, why: "nbd request invalid command flags" }
     }
-    if cmd == CMD_READ || cmd == CMD_WRITE {
-        if length > MAX_IO_BYTES {
-            fail NbdErr { errno: 22, why: "nbd request length exceeds 16 MiB" }
-        }
-    }
-    if cmd == CMD_FLUSH && (offset != 0 || length != 0) {
-        fail NbdErr { errno: 22, why: "nbd flush requires zero offset and length" }
-    }
-    if cmd == CMD_TRIM && length == 0 {
-        fail NbdErr { errno: 22, why: "nbd trim requires non-zero length" }
-    }
-    if length.to_u64() > std.u64.MAX - offset {
-        fail NbdErr { errno: 75, why: "nbd request offset plus length overflows u64" }
+    if cmd == CMD_WRITE && length > MAX_IO_BYTES {
+        fail NbdErr { errno: 22, why: "nbd write payload exceeds 16 MiB" }
     }
 
     NbdRequest { flags, cmd, handle, offset, length }
+}
+
+/// Encodes the legacy `OPT_EXPORT_NAME` success response: 8-byte export size,
+/// 2-byte transmission flags, and (unless the client sent `NO_ZEROES`) 124 zero bytes.
+pub fn encode_export_name_reply(mut out: Vec<u8>, size_bytes: u64, transmission_flags: u16, no_zeroes: bool) {
+    let b = std.bytes.Bytes.with_capacity(if no_zeroes { 10 } else { 134 })
+    b.push_u64_be(size_bytes)
+    b.push_u16_be(transmission_flags)
+    if !no_zeroes {
+        for _ in 0..124 {
+            b.push_byte(0)
+        }
+    }
+    push_bytes_to_vec(mut out, b)
 }
 
 /// Encodes a 16-byte NBD simple reply header (`SIMPLE_REPLY_MAGIC`, `error`, `handle`).

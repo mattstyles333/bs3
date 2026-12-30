@@ -18,7 +18,7 @@ Package {
             "bs3_nbd_sock_recv_some",
             "bs3_nbd_sock_set_timeout",
             "bs3_nbd_unix_listen",
-            "bs3_nbd_unix_unlink",
+            "bs3_nbd_unix_unlink_owned",
             "bs3_nbd_tcp_listen",
             "bs3_nbd_tcp_local_port",
             "bs3_nbd_accept_timeout",
