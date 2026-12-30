@@ -970,7 +970,7 @@ priv fn all_headers(o: Op, move h: Vec<(str, str)>) -> Vec<(str, str)> {
             if bucket.cors(b, origin, o.r.head.method, []) is .Some(more) { h.append_cloned(more); added = true }
         }
         // A cache must not hand an answer made without CORS headers to a page of another origin.
-        if !added && !(o.r.op is .Options) && bucket.setting(b, "cors").is_some() && !h.any({ x => x.0 == "vary" }) {
+        if !added && !(o.r.op is .Options) && bucket.has_setting(b, "cors") && !h.any({ x => x.0 == "vary" }) {
             h.push(("vary", "Origin"))
         }
     }

@@ -20,9 +20,10 @@ const BLOCK_HEAD: u64 = 8
 const INDEX_HEAD: u64 = 20
 
 pub struct Builder {
-    /// What `take` hasn't given away. All other places count from the beginning of the table.
+    /// The bytes still held; `gone` counts those dropped before them, and `read` those taken from the front.
     out: std.bytes.Bytes
     gone: u64
+    read: u64
     start: u64
     count: u64
     last: Vec<u8>
@@ -36,7 +37,7 @@ pub struct Builder {
 pub fn Builder.new() -> Builder {
     let out = std.bytes.Bytes.new()
     out.push_u64_le(MAGIC)
-    Builder { out: move out, gone: 0, start: HEAD, count: 0, last: [], last_pos: 0, lo: [], rows: 0, blocks: 0, ends: std.bytes.Bytes.new(), hashes: [] }
+    Builder { out: move out, gone: 0, read: 0, start: HEAD, count: 0, last: [], last_pos: 0, lo: [], rows: 0, blocks: 0, ends: std.bytes.Bytes.new(), hashes: [] }
 }
 
 pub fn Builder.add(mut b: Builder, key: [u8], pos: u64, dead: bool, val: [u8])
@@ -103,20 +104,17 @@ pub fn Builder.take(mut b: Builder, n: u64) -> Option<Vec<u8>>
     ensures { r => match r { .Some(d) => d.len() == n, .None => true } }
 {
     let ready = if b.count > 0 { b.start - b.gone } else { b.out.len() }
-    if ready < n { return .None }
-    b.gone += n
-    .Some(cut_front(mut b.out, n))
-}
-priv fn cut_front(mut out: std.bytes.Bytes, n: u64) -> Vec<u8>
-    requires n <= out.len()
-    ensures { r => r.len() == n }
-{
-    let rest = std.bytes.Bytes.new()
-    rest.reserve(n + CELL)
-    rest.push_bytes(out.view_range(n, out.len()))
-    let front = std.bytes.Bytes.into_vec(std.mem.replace(mut out, move rest))
-    front.truncate(n)
-    front
+    let avail = ready - b.read
+    if n > avail { return .None }
+    let d = b.out.view_range(b.read, b.read + n).to_vec()
+    b.read += n
+    if b.read == ready {
+        let k = b.read
+        b.read = 0
+        b.gone += k
+        if k == b.out.len() { b.out.clear() } else { b.out.consume(k) }
+    }
+    .Some(d)
 }
 
 pub fn Builder.size(b: Builder) -> u64 {
@@ -130,6 +128,12 @@ pub fn Builder.finish(move b: Builder) -> Vec<u8>
     ensures { t => t.len() >= INDEX_HEAD + FOOTER && t.len() <= TABLE_MAX }
 {
     if b.count > 0 { close(mut b) }
+    if b.read > 0 {
+        let k = b.read
+        b.read = 0
+        b.out.consume(k)
+        b.gone += k
+    }
     let at = b.out.len()
     let filter = filter_of(b.hashes)
     b.out.push_u32_le(0)
