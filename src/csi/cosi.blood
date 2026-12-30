@@ -385,7 +385,16 @@ pub fn decode_cosi_grant_bucket_access_request(b: [u8]) -> CosiGrantBucketAccess
             name = r.read_str()?
         } else if field == 3 {
             cosi_expect_wire(wire, WIRE_VARINT)?
-            authentication_type = r.read_i32()?
+            let raw_auth = r.read_varint()?
+            if raw_auth == 0 {
+                authentication_type = COSI_AUTH_UNKNOWN
+            } else if raw_auth == 1 {
+                authentication_type = COSI_AUTH_KEY
+            } else if raw_auth == 2 {
+                authentication_type = COSI_AUTH_IAM
+            } else {
+                authentication_type = -1
+            }
         } else if field == 4 {
             cosi_expect_wire(wire, WIRE_LEN)?
             param_entries += 1
@@ -502,56 +511,38 @@ priv fn cosi_has_control_byte(s: str) -> bool {
     false
 }
 
-priv fn cosi_is_lower_alnum(b: u8) -> bool {
-    (b >= 97 && b <= 122) || (b >= 48 && b <= 57)
-}
-
-priv fn cosi_is_ip_like(name: str) -> bool {
-    let parts = name.split(".")
-    if parts.len() != 4 {
-        return false
-    }
-    for i in 0..parts.len() {
-        let p = parts[i]
-        if p.is_empty() || p.len() > 3 {
-            return false
-        }
-        for j in 0..p.len() {
-            let b = p.byte(j)
-            if b < 48 || b > 57 {
-                return false
-            }
-        }
-    }
-    true
-}
-
-/// Validates an S3-compatible bucket name per COSI driver rules.
+/// Validates a bucket name with the same rules as `bucket.valid_name`.
 priv fn cosi_validate_bucket_name(name: str) -> Result<(), str> {
     let n = name.len()
     if n < 3 || n > 63 {
         return .Err("bucket name must be between 3 and 63 characters")
     }
-    if cosi_has_control_byte(name) {
-        return .Err("bucket name contains a control character")
-    }
+    let digits_only = true
+    let dots: u64 = 0
     for i in 0..n {
-        let b = name.byte(i)
-        let is_dot_or_dash = b == 46 || b == 45
-        if !cosi_is_lower_alnum(b) && !is_dot_or_dash {
+        let c = name.byte(i)
+        let plain = (c >= 97 && c <= 122) || (c >= 48 && c <= 57)
+        if !plain && c != 46 && c != 45 {
             return .Err("bucket name must contain only lowercase letters, numbers, dots, and hyphens")
         }
-    }
-    if !cosi_is_lower_alnum(name.byte(0)) || !cosi_is_lower_alnum(name.byte(n - 1)) {
-        return .Err("bucket name must begin and end with a lowercase letter or number")
-    }
-    for i in 0..(n - 1) {
-        if name.byte(i) == 46 && name.byte(i + 1) == 46 {
-            return .Err("bucket name must not contain consecutive dots")
+        if !plain && (i == 0 || i + 1 == n) {
+            return .Err("bucket name must begin and end with a lowercase letter or number")
+        }
+        if c == 46 {
+            dots += 1
+            if name.byte(i - 1) == 46 {
+                return .Err("bucket name must not contain consecutive dots")
+            }
+        }
+        if c != 46 && (c < 48 || c > 57) {
+            digits_only = false
         }
     }
-    if cosi_is_ip_like(name) {
+    if digits_only && dots == 3 {
         return .Err("bucket name must not be formatted as an IP address")
+    }
+    if name.starts_with("xn--") || name.starts_with("sthree-") || name.starts_with("amzn-s3-demo-") || name.ends_with("-s3alias") || name.ends_with("--ol-s3") || name.ends_with(".mrap") || name.ends_with("--x-s3") {
+        return .Err("bucket name uses a reserved prefix or suffix")
     }
     .Ok(())
 }
@@ -572,11 +563,18 @@ priv fn cosi_validate_map(entries: [(str, str)], label: str) -> Result<(), str> 
 // RPC handlers
 // ============================================================================
 
+priv fn cosi_err_code(code: u32) -> u32 {
+    if code == 0 || code > 16 { GRPC_INTERNAL } else { code }
+}
+
 priv fn cosi_driver_get_info(req: [u8]) -> GrpcReply needs { CosiBackend } {
     if !cosi_validate_empty_request(req) {
         return GrpcReply.err(GRPC_INVALID_ARGUMENT, "invalid DriverGetInfoRequest protobuf")
     }
     let raw = CosiBackend.driver_name()
+    if cosi_has_control_byte(raw) {
+        return GrpcReply.err(GRPC_INTERNAL, "backend returned driver_name with a control character")
+    }
     let name = if raw.is_empty() { COSI_DRIVER_NAME } else { raw }
     let body = encode_cosi_driver_get_info_response(CosiDriverGetInfoResponse { name })
     GrpcReply.ok(move body)
@@ -597,9 +595,15 @@ priv fn cosi_handle_create_bucket(req: [u8]) -> GrpcReply needs { CosiBackend } 
     }
     let info = try {
         CosiBackend.create_bucket(r.name, r.parameters)?
-    } catch { CosiErr { code, msg } => return GrpcReply.err(code, msg) }
+    } catch { CosiErr { code, msg } => return GrpcReply.err(cosi_err_code(code), msg) }
     if info.bucket_id.is_empty() {
         return GrpcReply.err(GRPC_INTERNAL, "backend returned empty bucket_id")
+    }
+    if cosi_has_control_byte(info.bucket_id) {
+        return GrpcReply.err(GRPC_INTERNAL, "backend returned bucket_id with a control character")
+    }
+    if cosi_has_control_byte(info.r#region) {
+        return GrpcReply.err(GRPC_INTERNAL, "backend returned region with a control character")
     }
     let body = encode_cosi_create_bucket_response(CosiCreateBucketResponse {
         bucket_id: info.bucket_id,
@@ -626,7 +630,7 @@ priv fn cosi_handle_delete_bucket(req: [u8]) -> GrpcReply needs { CosiBackend } 
     try {
         CosiBackend.delete_bucket(r.bucket_id, r.delete_context)?
         GrpcReply.ok([])
-    } catch { CosiErr { code, msg } => GrpcReply.err(code, msg) }
+    } catch { CosiErr { code, msg } => GrpcReply.err(cosi_err_code(code), msg) }
 }
 
 priv fn cosi_handle_grant_bucket_access(req: [u8]) -> GrpcReply needs { CosiBackend } {
@@ -655,7 +659,7 @@ priv fn cosi_handle_grant_bucket_access(req: [u8]) -> GrpcReply needs { CosiBack
     }
     let grant = try {
         CosiBackend.grant_bucket_access(r.bucket_id, r.name, r.parameters)?
-    } catch { CosiErr { code, msg } => return GrpcReply.err(code, msg) }
+    } catch { CosiErr { code, msg } => return GrpcReply.err(cosi_err_code(code), msg) }
     if grant.account_id.is_empty() {
         return GrpcReply.err(GRPC_INTERNAL, "backend returned empty account_id")
     }
@@ -667,6 +671,24 @@ priv fn cosi_handle_grant_bucket_access(req: [u8]) -> GrpcReply needs { CosiBack
     }
     if grant.access_secret_key.is_empty() {
         return GrpcReply.err(GRPC_INTERNAL, "backend returned empty access_secret_key")
+    }
+    if cosi_has_control_byte(grant.account_id) {
+        return GrpcReply.err(GRPC_INTERNAL, "backend returned account_id with a control character")
+    }
+    if cosi_has_control_byte(grant.endpoint) {
+        return GrpcReply.err(GRPC_INTERNAL, "backend returned endpoint with a control character")
+    }
+    if cosi_has_control_byte(grant.access_key_id) {
+        return GrpcReply.err(GRPC_INTERNAL, "backend returned access_key_id with a control character")
+    }
+    if cosi_has_control_byte(grant.access_secret_key) {
+        return GrpcReply.err(GRPC_INTERNAL, "backend returned access_secret_key with a control character")
+    }
+    if cosi_has_control_byte(grant.r#region) {
+        return GrpcReply.err(GRPC_INTERNAL, "backend returned region with a control character")
+    }
+    if cosi_has_control_byte(grant.bucket_name) {
+        return GrpcReply.err(GRPC_INTERNAL, "backend returned bucket_name with a control character")
     }
     let secrets: Vec<(str, str)> = []
     secrets.push(("endpoint", grant.endpoint))
@@ -709,7 +731,7 @@ priv fn cosi_handle_revoke_bucket_access(req: [u8]) -> GrpcReply needs { CosiBac
     try {
         CosiBackend.revoke_bucket_access(r.bucket_id, r.account_id, r.revoke_access_context)?
         GrpcReply.ok([])
-    } catch { CosiErr { code, msg } => GrpcReply.err(code, msg) }
+    } catch { CosiErr { code, msg } => GrpcReply.err(cosi_err_code(code), msg) }
 }
 
 priv fn cosi_route(path: str, req: [u8]) -> GrpcReply needs { CosiBackend } {
