@@ -104,8 +104,10 @@ priv fn snap_best_effort_unregister(
     deadline_ms: u64,
 ) -> () needs { base.Outbound, bs3blk.BootClock, std.sys.Clock, std.sys.Random } {
     let _ = try {
-        let rem = manifest_remaining(deadline_ms)?
-        fence_unregister(store, ticket, rem)?
+        let now = boottime_ms()?
+        let rem = if deadline_ms > now { deadline_ms - now } else { HEAD_HTTP_TIMEOUT_MS }
+        let cleanup_ms = std.num.min(rem, HEAD_HTTP_TIMEOUT_MS)
+        fence_unregister(store, ticket, cleanup_ms)?
     } catch {
         // bandage-ignore-next-line empty-catch-swallow -- best-effort cleanup intentionally ignores fence errors
         BlkErr { .. } => (),
@@ -752,6 +754,7 @@ priv fn snap_tombstone_staging_fail(
     let cur_head = staging.clone()
     let cur_etag = staging_etag.clone()
     let dst_hex = cur_head.uuid.clone()
+    let dst_vol_name = cur_head.name.clone()
     loop {
         let _rem = manifest_remaining(deadline_ms)?
         let tomb_cid = rand_commit_id()
@@ -824,10 +827,17 @@ priv fn snap_tombstone_staging_fail(
                         (h, etag)
                     },
                 }
+                if fresh_head.state == "aborted" {
+                    snap_unreg(store, cur_ticket, deadline_ms)?
+                    fail BlkErr { errno: loss_errno, msg: loss_msg.clone() }
+                }
                 if fresh_head.uuid != dst_hex {
                     fail BlkErr { errno: EIO, msg: "orphan staging head identity mismatch after conflict" }
                 }
-                if fresh_head.state == "deleted" || fresh_head.state == "aborted" {
+                if fresh_head.name != dst_vol_name {
+                    fail BlkErr { errno: EIO, msg: "orphan staging head name mismatch after conflict" }
+                }
+                if fresh_head.state == "deleted" {
                     snap_unreg(store, cur_ticket, deadline_ms)?
                     fail BlkErr { errno: loss_errno, msg: loss_msg.clone() }
                 }
@@ -1127,6 +1137,10 @@ pub fn clone_volume(
             }
             if verify_name_commit(cur_body.view_of(), active_name.clone()) {
                 // Exact self-win: our name PUT committed; proceed to activation.
+            } else if cur.state == "active" && cur.vol_uuid == dst_hex {
+                // Same-UUID active mapping with a different commit id: fail
+                // closed without deleting the head or releasing the fence.
+                fail BlkErr { errno: EIO, msg: "destination name maps to destination uuid with unexpected commit" }
             } else if cur.state == "active" {
                 snap_tombstone_staging_fail(
                     store,
@@ -1152,7 +1166,6 @@ pub fn clone_volume(
                 )?
                 fail BlkErr { errno: EBUSY, msg: "destination name changed concurrently" }
             } else {
-                snap_unreg(store, ticket2, deadline_ms)?
                 fail BlkErr { errno: EIO, msg: "invalid name state after conflict" }
             }
         },
