@@ -11,6 +11,7 @@
 #include <linux/fs.h>
 #include <linux/nbd.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <poll.h>
 #include <stdatomic.h>
 #include <stddef.h>
@@ -51,6 +52,8 @@ _Static_assert(NBD_FLAG_CAN_MULTI_CONN == (1 << 8), "NBD_FLAG_CAN_MULTI_CONN mis
 
 #define BS3_NBD_SOCK_BUF_BYTES (4 * 1024 * 1024)
 
+#define BS3_NBD_SIMPLE_REPLY_MAGIC 0x67446698u
+
 static const uint32_t BS3_NBD_ALLOWED_FLAGS =
     (uint32_t)NBD_FLAG_HAS_FLAGS |
     (uint32_t)NBD_FLAG_READ_ONLY |
@@ -66,6 +69,19 @@ static int fail_errno(int e) {
     g_last_errno = e > 0 ? e : EIO;
     errno = g_last_errno;
     return -1;
+}
+
+/* Enables TCP_NODELAY on TCP sockets. Non-TCP sockets (e.g. AF_UNIX) fail with
+ * ENOPROTOOPT/EOPNOTSUPP and are treated as a successful no-op. */
+static int enable_tcp_nodelay(int fd) {
+    int yes = 1;
+    if (setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &yes, (socklen_t)sizeof(yes)) != 0) {
+        if (errno == ENOPROTOOPT || errno == EOPNOTSUPP || errno == ENOTSUP) {
+            return 0;
+        }
+        return fail_errno(errno);
+    }
+    return 0;
 }
 
 static int valid_geometry(uint32_t blksize, uint64_t size_bytes) {
@@ -269,6 +285,85 @@ int bs3_nbd_close_fd(int fd) {
     }
     if (close(fd) != 0) {
         return fail_errno(errno);
+    }
+    g_last_errno = 0;
+    return 0;
+}
+
+/* Sends the 16-byte NBD simple reply header plus optional payload in one sendmsg()
+ * syscall, retrying on EINTR and partial writes until all bytes are transmitted. */
+int bs3_nbd_sock_send_reply(int fd, uint32_t error_code, uint64_t handle,
+                            const uint8_t *payload, size_t payload_len) {
+    if (fd < 0) {
+        return fail_errno(EBADF);
+    }
+    if (payload == NULL && payload_len > 0u) {
+        return fail_errno(EINVAL);
+    }
+    uint8_t hdr[16];
+    hdr[0] = (uint8_t)((BS3_NBD_SIMPLE_REPLY_MAGIC >> 24) & 0xffu);
+    hdr[1] = (uint8_t)((BS3_NBD_SIMPLE_REPLY_MAGIC >> 16) & 0xffu);
+    hdr[2] = (uint8_t)((BS3_NBD_SIMPLE_REPLY_MAGIC >> 8) & 0xffu);
+    hdr[3] = (uint8_t)(BS3_NBD_SIMPLE_REPLY_MAGIC & 0xffu);
+    hdr[4] = (uint8_t)((error_code >> 24) & 0xffu);
+    hdr[5] = (uint8_t)((error_code >> 16) & 0xffu);
+    hdr[6] = (uint8_t)((error_code >> 8) & 0xffu);
+    hdr[7] = (uint8_t)(error_code & 0xffu);
+    hdr[8] = (uint8_t)((handle >> 56) & 0xffu);
+    hdr[9] = (uint8_t)((handle >> 48) & 0xffu);
+    hdr[10] = (uint8_t)((handle >> 40) & 0xffu);
+    hdr[11] = (uint8_t)((handle >> 32) & 0xffu);
+    hdr[12] = (uint8_t)((handle >> 24) & 0xffu);
+    hdr[13] = (uint8_t)((handle >> 16) & 0xffu);
+    hdr[14] = (uint8_t)((handle >> 8) & 0xffu);
+    hdr[15] = (uint8_t)(handle & 0xffu);
+
+    size_t hdr_off = 0u;
+    size_t pay_off = 0u;
+    size_t remaining = 16u + payload_len;
+    while (remaining > 0u) {
+        struct iovec iov[2];
+        struct msghdr msg;
+        memset(&msg, 0, sizeof(msg));
+        if (hdr_off < 16u) {
+            iov[0].iov_base = hdr + hdr_off;
+            iov[0].iov_len = 16u - hdr_off;
+            if (payload_len > pay_off) {
+                iov[1].iov_base = (void *)(payload + pay_off);
+                iov[1].iov_len = payload_len - pay_off;
+                msg.msg_iovlen = 2u;
+            } else {
+                msg.msg_iovlen = 1u;
+            }
+        } else {
+            iov[0].iov_base = (void *)(payload + pay_off);
+            iov[0].iov_len = payload_len - pay_off;
+            msg.msg_iovlen = 1u;
+        }
+        msg.msg_iov = iov;
+        ssize_t n = sendmsg(fd, &msg, MSG_NOSIGNAL);
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return fail_errno(errno);
+        }
+        if (n == 0) {
+            return fail_errno(EPIPE);
+        }
+        size_t sent = (size_t)n;
+        if (hdr_off < 16u) {
+            size_t hleft = 16u - hdr_off;
+            if (sent < hleft) {
+                hdr_off += sent;
+            } else {
+                hdr_off = 16u;
+                pay_off = sent - hleft;
+            }
+        } else {
+            pay_off += sent;
+        }
+        remaining -= sent;
     }
     g_last_errno = 0;
     return 0;
@@ -883,6 +978,11 @@ int bs3_nbd_tcp_listen(const uint8_t *host_bytes, size_t host_len, uint16_t port
         (void)close(fd);
         return fail_errno(e);
     }
+    if (enable_tcp_nodelay(fd) != 0) {
+        int e = g_last_errno;
+        (void)close(fd);
+        return fail_errno(e);
+    }
 
     if (family == AF_INET) {
         struct sockaddr_in addr4;
@@ -979,6 +1079,11 @@ int bs3_nbd_accept_timeout(int listen_fd, int timeout_ms) {
             if (e == EAGAIN || e == EWOULDBLOCK || e == ECONNABORTED) {
                 return fail_errno(EAGAIN);
             }
+            return fail_errno(e);
+        }
+        if (enable_tcp_nodelay(cfd) != 0) {
+            int e = g_last_errno;
+            (void)close(cfd);
             return fail_errno(e);
         }
         g_last_errno = 0;
