@@ -1,0 +1,440 @@
+namespace csi
+
+// Kubernetes CSI v1.9 `csi.v1.Controller` gRPC service handlers.
+
+/// CSI v1.9 Controller RPC paths.
+pub const PATH_CONTROLLER_GET_CAPABILITIES: str = "/csi.v1.Controller/ControllerGetCapabilities"
+pub const PATH_CREATE_VOLUME: str = "/csi.v1.Controller/CreateVolume"
+pub const PATH_DELETE_VOLUME: str = "/csi.v1.Controller/DeleteVolume"
+pub const PATH_CONTROLLER_PUBLISH_VOLUME: str = "/csi.v1.Controller/ControllerPublishVolume"
+pub const PATH_CONTROLLER_UNPUBLISH_VOLUME: str = "/csi.v1.Controller/ControllerUnpublishVolume"
+pub const PATH_VALIDATE_VOLUME_CAPABILITIES: str = "/csi.v1.Controller/ValidateVolumeCapabilities"
+pub const PATH_CREATE_SNAPSHOT: str = "/csi.v1.Controller/CreateSnapshot"
+pub const PATH_DELETE_SNAPSHOT: str = "/csi.v1.Controller/DeleteSnapshot"
+pub const PATH_CONTROLLER_EXPAND_VOLUME: str = "/csi.v1.Controller/ControllerExpandVolume"
+
+/// gRPC status code 11 (`OUT_OF_RANGE`), not yet declared in `h2.blood`.
+pub const GRPC_OUT_OF_RANGE: u32 = 11
+
+/// Default capacity when `capacity_range` is omitted or requests zero bytes (1 GiB).
+pub const DEFAULT_VOLUME_BYTES: i64 = 1_073_741_824
+/// Smallest BS3 block `chunk_bytes` (64 KiB) and minimum supported volume capacity.
+pub const MIN_VOLUME_BYTES: i64 = 65_536
+/// Largest supported BS3 block volume capacity (64 TiB at 1 MiB chunks).
+pub const MAX_VOLUME_BYTES: i64 = 70_368_744_177_664
+/// Volume capacity alignment (4 KiB).
+const CAPACITY_ALIGN_BYTES: i64 = 4_096
+
+/// gRPC status code and message returned by a `ControllerBackend` implementation.
+@derive(std.Show)
+pub struct CsiErr {
+    pub code: u32
+    pub msg: str
+}
+
+/// Storage operations behind the CSI Controller service.
+///
+/// Implementations own persistence, idempotency, and fencing. The handler layer performs
+/// CSI request validation and maps backend `CsiErr` codes to gRPC replies.
+pub shareable service ControllerBackend {
+    fn create_volume(name: str, capacity_bytes: i64, parameters: Vec<(str, str)>, source: Option<VolumeContentSource>) -> Volume fails { CsiErr }
+    fn delete_volume(volume_id: str) fails { CsiErr }
+    fn publish_volume(volume_id: str, node_id: str, readonly: bool, volume_context: Vec<(str, str)>) -> Vec<(str, str)> fails { CsiErr }
+    fn unpublish_volume(volume_id: str, node_id: str) fails { CsiErr }
+    fn volume_exists(volume_id: str) -> bool fails { CsiErr }
+    fn create_snapshot(source_volume_id: str, name: str, parameters: Vec<(str, str)>) -> Snapshot fails { CsiErr }
+    fn delete_snapshot(snapshot_id: str) fails { CsiErr }
+    fn expand_volume(volume_id: str, required_bytes: i64, limit_bytes: i64, is_block: bool) -> (i64, bool) fails { CsiErr }
+}
+
+/// Advertised ControllerServiceCapability RPC types; only capabilities implemented by this service.
+pub fn controller_capabilities() -> Vec<i32> {
+    let caps: Vec<i32> = []
+    caps.push(CTRL_CAP_CREATE_DELETE_VOLUME)
+    caps.push(CTRL_CAP_PUBLISH_UNPUBLISH_VOLUME)
+    caps.push(CTRL_CAP_CREATE_DELETE_SNAPSHOT)
+    caps.push(CTRL_CAP_CLONE_VOLUME)
+    caps.push(CTRL_CAP_PUBLISH_READONLY)
+    caps.push(CTRL_CAP_EXPAND_VOLUME)
+    caps
+}
+
+priv fn valid_fs_type(fs_type: str) -> bool {
+    for c in fs_type.chars() {
+        let ok = (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c == 95 || c == 45 || c == 46
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+/// Validates one CSI volume capability against BS3's single-writer access rules.
+///
+/// Returns `Ok(is_readonly)` for supported capabilities and `Err(reason)` otherwise.
+/// Reader-only modes (`SINGLE_NODE_READER_ONLY`, `MULTI_NODE_READER_ONLY`) return `true`.
+pub fn validate_capability(cap: VolumeCapability) -> Result<bool, str> {
+    let access_ok = match cap.access_type {
+        .None => false,
+        .Block => true,
+        .Mount { mount } => mount.fs_type.is_empty() || valid_fs_type(mount.fs_type),
+    }
+    if !access_ok {
+        return .Err("invalid or missing volume capability access_type")
+    }
+    let mode = cap.access_mode
+    if mode == ACCESS_MODE_SINGLE_NODE_WRITER || mode == ACCESS_MODE_SINGLE_NODE_SINGLE_WRITER {
+        .Ok(false)
+    } else if mode == ACCESS_MODE_SINGLE_NODE_READER_ONLY || mode == ACCESS_MODE_MULTI_NODE_READER_ONLY {
+        .Ok(true)
+    } else {
+        .Err("unsupported volume access mode")
+    }
+}
+
+/// Resolves a CreateVolume `capacity_range` into a 4 KiB-aligned capacity.
+///
+/// Invalid ranges fail with `GRPC_INVALID_ARGUMENT`; ranges outside driver limits fail
+/// with `GRPC_OUT_OF_RANGE`. Arithmetic is overflow-safe.
+pub fn resolve_volume_capacity(cr: CapacityRange) -> Result<i64, CsiErr> {
+    let required = cr.required_bytes
+    let limit = cr.limit_bytes
+    if required < 0 || limit < 0 {
+        return .Err(CsiErr { code: GRPC_INVALID_ARGUMENT, msg: "capacity_range bytes must be non-negative" })
+    }
+    if required > 0 && limit > 0 && required > limit {
+        return .Err(CsiErr { code: GRPC_INVALID_ARGUMENT, msg: "required_bytes exceeds limit_bytes" })
+    }
+    let target: i64 = if required == 0 && limit > 0 && limit < DEFAULT_VOLUME_BYTES {
+        limit
+    } else {
+        std.num.max(required, DEFAULT_VOLUME_BYTES)
+    }
+    if target > MAX_VOLUME_BYTES {
+        return .Err(CsiErr { code: GRPC_OUT_OF_RANGE, msg: "requested capacity exceeds maximum volume size" })
+    }
+    let rem = target % CAPACITY_ALIGN_BYTES
+    let aligned = if rem == 0 { target } else { target + (CAPACITY_ALIGN_BYTES - rem) }
+    if aligned > MAX_VOLUME_BYTES {
+        return .Err(CsiErr { code: GRPC_OUT_OF_RANGE, msg: "aligned capacity exceeds maximum volume size" })
+    }
+    if limit > 0 && aligned > limit {
+        return .Err(CsiErr { code: GRPC_OUT_OF_RANGE, msg: "aligned capacity exceeds limit_bytes" })
+    }
+    if aligned < MIN_VOLUME_BYTES {
+        return .Err(CsiErr { code: GRPC_OUT_OF_RANGE, msg: "requested capacity is below minimum volume size" })
+    }
+    .Ok(aligned)
+}
+
+/// Resolves a ControllerExpandVolume `capacity_range` into a 4 KiB-aligned target.
+pub fn resolve_expand_capacity(cr: CapacityRange) -> Result<i64, CsiErr> {
+    let required = cr.required_bytes
+    let limit = cr.limit_bytes
+    if required <= 0 || limit < 0 {
+        return .Err(CsiErr { code: GRPC_INVALID_ARGUMENT, msg: "required_bytes must be positive and limit_bytes non-negative" })
+    }
+    if limit > 0 && required > limit {
+        return .Err(CsiErr { code: GRPC_INVALID_ARGUMENT, msg: "required_bytes exceeds limit_bytes" })
+    }
+    if required > MAX_VOLUME_BYTES {
+        return .Err(CsiErr { code: GRPC_OUT_OF_RANGE, msg: "requested capacity exceeds maximum volume size" })
+    }
+    let rem = required % CAPACITY_ALIGN_BYTES
+    let aligned = if rem == 0 { required } else { required + (CAPACITY_ALIGN_BYTES - rem) }
+    if aligned > MAX_VOLUME_BYTES {
+        return .Err(CsiErr { code: GRPC_OUT_OF_RANGE, msg: "aligned capacity exceeds maximum volume size" })
+    }
+    if limit > 0 && aligned > limit {
+        return .Err(CsiErr { code: GRPC_OUT_OF_RANGE, msg: "aligned capacity exceeds limit_bytes" })
+    }
+    .Ok(aligned)
+}
+
+priv fn validate_content_source(source: Option<VolumeContentSource>) -> Result<(), str> {
+    match source {
+        .None => .Ok(()),
+        .Some(s) => match s {
+            .Snapshot { snapshot_id } => if snapshot_id.is_empty() {
+                .Err("snapshot_id in volume_content_source must not be empty")
+            } else {
+                .Ok(())
+            },
+            .Volume { volume_id } => if volume_id.is_empty() {
+                .Err("volume_id in volume_content_source must not be empty")
+            } else {
+                .Ok(())
+            },
+        },
+    }
+}
+
+priv fn capability_is_block(cap: VolumeCapability) -> bool {
+    match cap.access_type {
+        .None => false,
+        .Block => true,
+        .Mount { .. } => false,
+    }
+}
+
+priv fn map_backend_err(e: CsiErr) -> GrpcReply {
+    GrpcReply.err(e.code, e.msg)
+}
+
+priv fn handle_controller_get_capabilities(body: [u8]) -> GrpcReply {
+    if !validate_empty_request(body) {
+        return GrpcReply.err(GRPC_INVALID_ARGUMENT, "invalid ControllerGetCapabilitiesRequest protobuf")
+    }
+    let encoded = encode_controller_get_capabilities_response(ControllerGetCapabilitiesResponse {
+        capabilities: controller_capabilities(),
+    })
+    GrpcReply.ok(move encoded)
+}
+
+priv fn handle_create_volume(body: [u8]) -> GrpcReply needs { ControllerBackend } {
+    let req = match try decode_create_volume_request(body) {
+        .Ok(r) => r,
+        .Err(_) => return GrpcReply.err(GRPC_INVALID_ARGUMENT, "invalid CreateVolumeRequest protobuf"),
+    }
+    if req.name.is_empty() {
+        return GrpcReply.err(GRPC_INVALID_ARGUMENT, "volume name must not be empty")
+    }
+    if req.volume_capabilities.is_empty() {
+        return GrpcReply.err(GRPC_INVALID_ARGUMENT, "volume_capabilities must not be empty")
+    }
+    for i in 0..req.volume_capabilities.len() {
+        match validate_capability(req.volume_capabilities[i]) {
+            .Ok(_) => {}
+            .Err(reason) => return GrpcReply.err(GRPC_INVALID_ARGUMENT, reason),
+        }
+    }
+    let capacity_bytes: i64 = match req.capacity_range {
+        .Some(cr) => match resolve_volume_capacity(cr) {
+            .Ok(v) => v,
+            .Err(e) => return map_backend_err(e),
+        },
+        .None => DEFAULT_VOLUME_BYTES,
+    }
+    match validate_content_source(req.volume_content_source) {
+        .Ok(_) => {}
+        .Err(reason) => return GrpcReply.err(GRPC_INVALID_ARGUMENT, reason),
+    }
+    let volume = try {
+        ControllerBackend.create_volume(req.name, capacity_bytes, req.parameters, req.volume_content_source)?
+    } catch { CsiErr { code, msg } => return GrpcReply.err(code, msg) }
+    let encoded = encode_create_volume_response(CreateVolumeResponse { volume: .Some(move volume) })
+    GrpcReply.ok(move encoded)
+}
+
+priv fn handle_delete_volume(body: [u8]) -> GrpcReply needs { ControllerBackend } {
+    let req = match try decode_delete_volume_request(body) {
+        .Ok(r) => r,
+        .Err(_) => return GrpcReply.err(GRPC_INVALID_ARGUMENT, "invalid DeleteVolumeRequest protobuf"),
+    }
+    if req.volume_id.is_empty() {
+        return GrpcReply.err(GRPC_INVALID_ARGUMENT, "volume_id must not be empty")
+    }
+    let res = try { ControllerBackend.delete_volume(req.volume_id)? }
+    match res {
+        .Ok(_) => GrpcReply.ok([]),
+        .Err(e) => if e.code == GRPC_NOT_FOUND {
+            GrpcReply.ok([])
+        } else {
+            map_backend_err(e)
+        },
+    }
+}
+
+priv fn handle_controller_publish_volume(body: [u8]) -> GrpcReply needs { ControllerBackend } {
+    let req = match try decode_controller_publish_volume_request(body) {
+        .Ok(r) => r,
+        .Err(_) => return GrpcReply.err(GRPC_INVALID_ARGUMENT, "invalid ControllerPublishVolumeRequest protobuf"),
+    }
+    if req.volume_id.is_empty() || req.node_id.is_empty() {
+        return GrpcReply.err(GRPC_INVALID_ARGUMENT, "volume_id and node_id must not be empty")
+    }
+    let mode_readonly: bool = match req.volume_capability {
+        .Some(cap) => match validate_capability(cap) {
+            .Ok(is_ro) => is_ro,
+            .Err(reason) => return GrpcReply.err(GRPC_INVALID_ARGUMENT, reason),
+        },
+        .None => return GrpcReply.err(GRPC_INVALID_ARGUMENT, "volume_capability is required"),
+    }
+    if mode_readonly && !req.readonly {
+        return GrpcReply.err(GRPC_INVALID_ARGUMENT, "reader-only volume capability requires readonly=true")
+    }
+    let effective_readonly = req.readonly || mode_readonly
+    let publish_context = try {
+        ControllerBackend.publish_volume(req.volume_id, req.node_id, effective_readonly, req.volume_context)?
+    } catch { CsiErr { code, msg } => return GrpcReply.err(code, msg) }
+    let encoded = encode_controller_publish_volume_response(ControllerPublishVolumeResponse {
+        publish_context: move publish_context,
+    })
+    GrpcReply.ok(move encoded)
+}
+
+priv fn handle_controller_unpublish_volume(body: [u8]) -> GrpcReply needs { ControllerBackend } {
+    let req = match try decode_controller_unpublish_volume_request(body) {
+        .Ok(r) => r,
+        .Err(_) => return GrpcReply.err(GRPC_INVALID_ARGUMENT, "invalid ControllerUnpublishVolumeRequest protobuf"),
+    }
+    if req.volume_id.is_empty() {
+        return GrpcReply.err(GRPC_INVALID_ARGUMENT, "volume_id must not be empty")
+    }
+    let res = try { ControllerBackend.unpublish_volume(req.volume_id, req.node_id)? }
+    match res {
+        .Ok(_) => GrpcReply.ok([]),
+        .Err(e) => if e.code == GRPC_NOT_FOUND {
+            GrpcReply.ok([])
+        } else {
+            map_backend_err(e)
+        },
+    }
+}
+
+priv fn handle_validate_volume_capabilities(body: [u8]) -> GrpcReply needs { ControllerBackend } {
+    let req = match try decode_validate_volume_capabilities_request(body) {
+        .Ok(r) => r,
+        .Err(_) => return GrpcReply.err(GRPC_INVALID_ARGUMENT, "invalid ValidateVolumeCapabilitiesRequest protobuf"),
+    }
+    if req.volume_id.is_empty() || req.volume_capabilities.is_empty() {
+        return GrpcReply.err(GRPC_INVALID_ARGUMENT, "volume_id and volume_capabilities must not be empty")
+    }
+    let exists = try { ControllerBackend.volume_exists(req.volume_id)? } catch { CsiErr { code, msg } => return GrpcReply.err(code, msg) }
+    if !exists {
+        return GrpcReply.err(GRPC_NOT_FOUND, "volume not found")
+    }
+    for i in 0..req.volume_capabilities.len() {
+        match validate_capability(req.volume_capabilities[i]) {
+            .Ok(_) => {}
+            .Err(reason) => {
+                let encoded = encode_validate_volume_capabilities_response(ValidateVolumeCapabilitiesResponse {
+                    confirmed: .None,
+                    message: reason,
+                })
+                return GrpcReply.ok(move encoded)
+            },
+        }
+    }
+    let confirmed = ValidateVolumeCapabilitiesConfirmed {
+        volume_context: req.volume_context,
+        volume_capabilities: req.volume_capabilities,
+        parameters: req.parameters,
+    }
+    let encoded = encode_validate_volume_capabilities_response(ValidateVolumeCapabilitiesResponse {
+        confirmed: .Some(confirmed),
+        message: "",
+    })
+    GrpcReply.ok(move encoded)
+}
+
+priv fn handle_create_snapshot(body: [u8]) -> GrpcReply needs { ControllerBackend } {
+    let req = match try decode_create_snapshot_request(body) {
+        .Ok(r) => r,
+        .Err(_) => return GrpcReply.err(GRPC_INVALID_ARGUMENT, "invalid CreateSnapshotRequest protobuf"),
+    }
+    if req.source_volume_id.is_empty() || req.name.is_empty() {
+        return GrpcReply.err(GRPC_INVALID_ARGUMENT, "source_volume_id and name must not be empty")
+    }
+    let snapshot = try {
+        ControllerBackend.create_snapshot(req.source_volume_id, req.name, req.parameters)?
+    } catch { CsiErr { code, msg } => return GrpcReply.err(code, msg) }
+    let encoded = encode_create_snapshot_response(CreateSnapshotResponse { snapshot: .Some(move snapshot) })
+    GrpcReply.ok(move encoded)
+}
+
+priv fn handle_delete_snapshot(body: [u8]) -> GrpcReply needs { ControllerBackend } {
+    let req = match try decode_delete_snapshot_request(body) {
+        .Ok(r) => r,
+        .Err(_) => return GrpcReply.err(GRPC_INVALID_ARGUMENT, "invalid DeleteSnapshotRequest protobuf"),
+    }
+    if req.snapshot_id.is_empty() {
+        return GrpcReply.err(GRPC_INVALID_ARGUMENT, "snapshot_id must not be empty")
+    }
+    let res = try { ControllerBackend.delete_snapshot(req.snapshot_id)? }
+    match res {
+        .Ok(_) => GrpcReply.ok([]),
+        .Err(e) => if e.code == GRPC_NOT_FOUND {
+            GrpcReply.ok([])
+        } else {
+            map_backend_err(e)
+        },
+    }
+}
+
+priv fn handle_controller_expand_volume(body: [u8]) -> GrpcReply needs { ControllerBackend } {
+    let req = match try decode_controller_expand_volume_request(body) {
+        .Ok(r) => r,
+        .Err(_) => return GrpcReply.err(GRPC_INVALID_ARGUMENT, "invalid ControllerExpandVolumeRequest protobuf"),
+    }
+    if req.volume_id.is_empty() {
+        return GrpcReply.err(GRPC_INVALID_ARGUMENT, "volume_id must not be empty")
+    }
+    let cr = match req.capacity_range {
+        .Some(cr) => cr,
+        .None => return GrpcReply.err(GRPC_INVALID_ARGUMENT, "capacity_range is required"),
+    }
+    let aligned_required = match resolve_expand_capacity(cr) {
+        .Ok(v) => v,
+        .Err(e) => return map_backend_err(e),
+    }
+    let is_block: bool = match req.volume_capability {
+        .Some(cap) => {
+            match validate_capability(cap) {
+                .Ok(_) => {}
+                .Err(reason) => return GrpcReply.err(GRPC_INVALID_ARGUMENT, reason),
+            }
+            capability_is_block(cap)
+        },
+        .None => false,
+    }
+    let expanded = try {
+        ControllerBackend.expand_volume(req.volume_id, aligned_required, cr.limit_bytes, is_block)?
+    } catch { CsiErr { code, msg } => return GrpcReply.err(code, msg) }
+    let capacity_bytes: i64 = expanded.0
+    let node_expansion_required: bool = expanded.1
+    let encoded = encode_controller_expand_volume_response(ControllerExpandVolumeResponse {
+        capacity_bytes,
+        node_expansion_required,
+    })
+    GrpcReply.ok(move encoded)
+}
+
+/// Routes `/csi.v1.Controller/*` RPCs through the wired `ControllerBackend`.
+/// Returns `.None` for non-Controller paths so Identity and Node routers compose cleanly.
+pub fn handle_controller(path: str, req: [u8]) -> Option<GrpcReply> needs { ControllerBackend } {
+    if path == PATH_CONTROLLER_GET_CAPABILITIES {
+        .Some(handle_controller_get_capabilities(req))
+    } else if path == PATH_CREATE_VOLUME {
+        .Some(handle_create_volume(req))
+    } else if path == PATH_DELETE_VOLUME {
+        .Some(handle_delete_volume(req))
+    } else if path == PATH_CONTROLLER_PUBLISH_VOLUME {
+        .Some(handle_controller_publish_volume(req))
+    } else if path == PATH_CONTROLLER_UNPUBLISH_VOLUME {
+        .Some(handle_controller_unpublish_volume(req))
+    } else if path == PATH_VALIDATE_VOLUME_CAPABILITIES {
+        .Some(handle_validate_volume_capabilities(req))
+    } else if path == PATH_CREATE_SNAPSHOT {
+        .Some(handle_create_snapshot(req))
+    } else if path == PATH_DELETE_SNAPSHOT {
+        .Some(handle_delete_snapshot(req))
+    } else if path == PATH_CONTROLLER_EXPAND_VOLUME {
+        .Some(handle_controller_expand_volume(req))
+    } else {
+        .None
+    }
+}
+
+/// `GrpcHandler` layer composing `csi.v1.Identity` and `csi.v1.Controller` over `ControllerBackend`.
+pub layer ControllerService(cfg: IdentityConfig): GrpcHandler needs { ControllerBackend } {
+    fn handle(path: str, req: [u8]) -> GrpcReply {
+        match handle_identity(cfg, cfg.ready, path, req) {
+            .Some(reply) => reply,
+            .None => match handle_controller(path, req) {
+                .Some(reply) => reply,
+                .None => GrpcReply.err(GRPC_UNIMPLEMENTED, "unimplemented method: $path"),
+            },
+        }
+    }
+}
