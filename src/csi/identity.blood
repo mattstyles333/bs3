@@ -58,9 +58,10 @@ priv fn handle_get_plugin_info(cfg: IdentityConfig, req: [u8]) -> GrpcReply {
         return GrpcReply.err(GRPC_INVALID_ARGUMENT, "invalid GetPluginInfoRequest protobuf")
     }
     let name = if cfg.name.is_empty() { DRIVER_NAME } else { cfg.name.clone() }
+    let vendor_version = if cfg.vendor_version.is_empty() { DRIVER_VERSION } else { cfg.vendor_version.clone() }
     let body = encode_get_plugin_info_response(GetPluginInfoResponse {
         name: name,
-        vendor_version: cfg.vendor_version.clone(),
+        vendor_version: vendor_version,
     })
     GrpcReply.ok(move body)
 }
