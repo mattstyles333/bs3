@@ -1741,7 +1741,7 @@ pub fn serve_unix_stoppable(
                             }
                             if csi_stop_requested(stop) {
                                 close_quiet(cfd)
-                                break
+                                continue()
                             }
                             let stop_opt: Option<std.sync.Shared<std.sync.Atomic<bool>>> = .Some(std.sync.Shared.share(stop))
                             serve_conn_inner(cfd, cfg, stop_opt)
