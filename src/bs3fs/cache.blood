@@ -75,11 +75,13 @@ fn Blocks.drop_slot(mut b: Blocks, slot: u64) {
     if slot >= b.slots.len() { return }
     b.detach(slot)
     let last = b.slots.len() - 1
+    let evicted = b.slots[slot].key
     let removed = b.slots.swap_remove(slot) catch { std.NotFound { .. } => return }
+    let _ = b.map.remove(evicted)
     let last_link = b.links.pop() ?? BlockLink { prev: .None, next: .None }
     if slot != last {
         b.links[slot] = last_link
-        let moved = b.slots.view_linear()[slot].key
+        let moved = b.slots[slot].key
         b.map.insert(moved, slot)
         if last_link.prev is .Some(p) {
             let pl = b.links[p]

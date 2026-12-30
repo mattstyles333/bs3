@@ -580,6 +580,21 @@ pub fn ReadSlice.owned(move data: Vec<u8>) -> ReadSlice { ReadSlice.Owned { data
 
 pub fn ReadSlice.shared(move data: std.sync.Shared<Vec<u8>>, off: u64, len: u64) -> ReadSlice { ReadSlice.Shared { data, off, len } }
 
+/// A slice of a shared cached block clamped to what it holds; empty once the block ends first.
+fn ReadSlice.block(move data: std.sync.Shared<Vec<u8>>, off: u64, want: u64) -> ReadSlice {
+    let blen = std.sync.Shared.with(data) { bytes => bytes.len() }
+    if off >= blen {
+        std.sync.Shared.release(move data)
+        return ReadSlice.owned([])
+    }
+    let take = std.num.min(want, blen - off)
+    if take == 0 {
+        std.sync.Shared.release(move data)
+        return ReadSlice.owned([])
+    }
+    ReadSlice.shared(move data, off, take)
+}
+
 /// Consumes a slice by handing its bytes to `owned` or its shared block to `shared`.
 pub fn ReadSlice.consume<R: ?Discard>(move s: ReadSlice, owned: fn(move Vec<u8>) -> R, shared: fn(move std.sync.Shared<Vec<u8>>, u64, u64) -> R) -> R {
     match move s {
@@ -709,7 +724,7 @@ fn Vfs.read_remote_slice(v: Vfs, ino: u64, fh: u64, info: NodeBrief, offset: u64
         match (v.meta.with { mut m => m.blocks.share(last_window) }) {
             .Some(data) => {
                 if in_order && windows { v.read_ahead(ino, last_window, info.size) }
-                return ReadSlice.shared(move data, offset - last_window.index * WINDOW, end - offset)
+                return ReadSlice.block(move data, offset - last_window.index * WINDOW, end - offset)
             },
             .None => {},
         }
@@ -719,7 +734,7 @@ fn Vfs.read_remote_slice(v: Vfs, ino: u64, fh: u64, info: NodeBrief, offset: u64
         match (v.meta.with { mut m => m.blocks.share(small) }) {
             .Some(data) => {
                 if in_order && windows { v.read_ahead(ino, last_window, info.size) }
-                return ReadSlice.shared(move data, offset - small.index * SMALL, end - offset)
+                return ReadSlice.block(move data, offset - small.index * SMALL, end - offset)
             },
             .None => {},
         }
