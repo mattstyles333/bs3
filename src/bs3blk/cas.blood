@@ -159,6 +159,7 @@ priv fn cas_pending_op_eq(a: PendingOp, b: PendingOp) -> bool {
         && a.op == b.op
         && a.phase == b.phase
         && a.vol_uuid == b.vol_uuid
+        && a.vol_name == b.vol_name
         && a.src_vol_uuid == b.src_vol_uuid
         && a.src_snap_name == b.src_snap_name
         && a.target_key == b.target_key
