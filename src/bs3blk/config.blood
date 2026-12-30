@@ -15,13 +15,26 @@ pub struct StoreConfig {
     pub plain_http: bool
 }
 
+priv fn strict_port(raw: str) -> Option<u16> {
+    if raw.is_empty() || raw.len() > 5 { return .None }
+    let n: u64 = 0
+    for i in 0..raw.len() {
+        let c = raw.byte(i)
+        if c < '0' || c > '9' { return .None }
+        n = n * 10 + (c - '0').to_u64()
+    }
+    if n == 0 || n > 65_535 { return .None }
+    .Some(n.to_u16())
+}
+
 /// Normalizes an `http://` or `https://` server URL.
 /// Plain `http://` is accepted only for loopback hosts (`localhost`, `[::1]`, `127.x.y.z`)
 /// unless `plain_http` is set. Strips a trailing `/` and default `:80`/`:443`, lowercases the host.
 pub fn normalize_server_url(url: str, plain_http: bool) -> str fails { BlkErr } {
     let bad = BlkErr { errno: EINVAL, msg: "the server URL must look like http://127.0.0.1:9000 or https://bs3.example.com" }
     let scheme = if url.starts_with("http://") { "http" } else if url.starts_with("https://") { "https" } else { fail bad.clone() }
-    let host = url[scheme.len() + 3..].clone()
+    let offset: u64 = if scheme == "http" { 7 } else { 8 }
+    let host = url[offset..].clone()
     if host.ends_with("/") { host = host[..host.len() - 1].clone() }
     if host.is_empty() { fail bad.clone() }
     for i in 0..host.len() {
@@ -30,18 +43,59 @@ pub fn normalize_server_url(url: str, plain_http: bool) -> str fails { BlkErr } 
             fail bad.clone()
         }
     }
-    let usual = if scheme == "http" { ":80" } else { ":443" }
-    if host.ends_with(usual) { host = host[..host.len() - usual.len()].clone() }
-    if host.is_empty() { fail bad.clone() }
-    host = std.text.ascii_lower_str(host).clone()
-    let name = host[..if host.starts_with("[") { (host.find("]") ?? 0) + 1 } else { host.find(":") ?? host.len() }].clone()
-    let loopback = name == "localhost"
-        || name == "[::1]"
-        || (name.starts_with("127.") && name.split(".").len() == 4 && name.split(".").all({ p => (std.num.parse_u64(p) ?? 256) <= 255 }))
-    if scheme == "http" && !plain_http && !loopback {
-        fail BlkErr { errno: EINVAL, msg: "$host is another machine. Use https, or add --plain-http on a private network" }
+    let default_port: u64 = if scheme == "http" { 80 } else { 443 }
+    let name: str = ""
+    let port: u64 = default_port
+    if host.starts_with("[") {
+        let close: u64 = host.find("]") ?? (fail bad.clone())
+        if close <= 1 { fail bad.clone() }
+        name = host[..close + 1].clone()
+        if close + 1 < host.len() {
+            if host.byte(close + 1) != ':' { fail bad.clone() }
+            port = match strict_port(host[close + 2..].clone()) {
+                .Some(p) => p.to_u64(),
+                .None => fail bad.clone(),
+            }
+        } else {
+            port = default_port
+        }
+    } else {
+        let i: u64 = host.find(":") ?? host.len()
+        let hostname: str = ""
+        if i < host.len() {
+            hostname = host[..i].clone()
+            for j in 0..hostname.len() {
+                let c = hostname.byte(j)
+                if c == '[' || c == ']' || c == ':' { fail bad.clone() }
+            }
+            let ps = host[i + 1..].clone()
+            for j in 0..ps.len() {
+                if ps.byte(j) == ':' { fail bad.clone() }
+            }
+            port = match strict_port(ps) {
+                .Some(p) => p.to_u64(),
+                .None => fail bad.clone(),
+            }
+        } else {
+            hostname = host.clone()
+            for j in 0..hostname.len() {
+                let c = hostname.byte(j)
+                if c == '[' || c == ']' || c == ':' { fail bad.clone() }
+            }
+            port = default_port
+        }
+        name = hostname
     }
-    "$scheme://$host"
+    if name == "[" || name == "[]" { fail bad.clone() }
+    let lowered = std.text.ascii_lower_str(name).clone()
+    let shown = if port == default_port { lowered.clone() } else { "$lowered:$port" }
+    let loopback = lowered == "localhost"
+        || lowered == "[::1]"
+        || (lowered.starts_with("127.") && lowered.split(".").len() == 4 && lowered.split(".").all({ p => (std.num.parse_u64(p) ?? 256) <= 255 }))
+    if scheme == "http" && !plain_http && !loopback {
+        fail BlkErr { errno: EINVAL, msg: "$shown is another machine. Use https, or add --plain-http on a private network" }
+    }
+    "$scheme://$shown"
 }
 
 /// Normalizes a key prefix: empty defaults to `_bs3blk/`; empty segments are skipped;
@@ -67,10 +121,12 @@ pub fn normalize_prefix(raw: str) -> str fails { BlkErr } {
 }
 
 priv fn valid_bucket(bucket: str) -> bool {
-    if bucket.is_empty() { return false }
+    if bucket.is_empty() || bucket.len() > 255 { return false }
+    if bucket == "." || bucket == ".." { return false }
     for i in 0..bucket.len() {
         let c = bucket.byte(i)
-        if c == '/' || c < 32 || c == 127 { return false }
+        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-'
+        if !ok { return false }
     }
     true
 }
@@ -84,7 +140,7 @@ priv fn env_pair(a: str, b: str) -> Option<str> needs { std.sys.Env } {
 /// (`BS3_*`, then `S0_*`, then `MINIO_ROOT_*` fallbacks).
 pub fn StoreConfig.from_env(bucket: str, prefix: str, server_override: str, region_override: str, plain_http: bool) -> StoreConfig needs { std.sys.Env } fails { BlkErr } {
     if !valid_bucket(bucket) {
-        fail BlkErr { errno: EINVAL, msg: "the bucket name can't be empty and can't contain / or control characters" }
+        fail BlkErr { errno: EINVAL, msg: "the bucket name must be 1-255 characters of ASCII letters, digits, '.', '_' or '-'" }
     }
     let server_raw = if !server_override.is_empty() {
         server_override.clone()
