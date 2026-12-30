@@ -11,16 +11,16 @@ pub fn main() -> u8 needs { std.sys.Host, std.os.Libc } {
         std.sys.Stdio.eprintln("s0 $RELEASE")
         return 0
     }
-    if !args.is_empty() && args[0] == "mount" { return provide { fuse.Scm, std.tasks.PoolTasks } { run_mount(args) } }
+    if !args.is_empty() && args[0] == "mount" { return provide { tls.awslc.Sys, tls.awslc.Live, fuse.Scm, std.tasks.PoolTasks } { run_mount(args) } }
     if args.is_empty() || args[0] != "server" {
-        return provide { http.DnsLookup, http.ClientFetch(cli.DIRECT), cli.Outbound.Direct } { cli.run_command(args) }
+        return provide { tls.awslc.Sys, tls.awslc.Live, http.DnsLookup, http.ClientFetch(cli.DIRECT), cli.Outbound.Direct } { cli.run_command(args) }
     }
     if args.contains("--help") {
         std.sys.Stdio.eprintln(USAGE)
         return 2
     }
     try {
-        provide { std.tasks.PoolTasks, web.Peers.Live, disk.Volume, disk.Memory, Limits, http.DnsLookup, http.HostLookup.Cached(notify.NAMES_NS), http.ClientFetch(notify.CLIENT), notify.Outbound.Live } {
+        provide { tls.awslc.Sys, tls.awslc.Live, std.tasks.PoolTasks, web.Peers.Live, disk.Volume, disk.Memory, Limits, http.DnsLookup, http.HostLookup.Cached(notify.NAMES_NS), http.ClientFetch(notify.CLIENT), notify.Outbound.Live } {
             let s = parse(args[1..], std.tasks.Tasks.width())?
             if s.web_domain.is_empty() { let d = std.text.ascii_lower_str(std.sys.Env.var("BS3_WEB_DOMAIN") ?? ""); s.web_domain = if d.starts_with(".") { d[1..d.len()].clone() } else { d.clone() } }
             if s.site.is_empty() { s.site = std.sys.Env.var("BS3_SITE") ?? "" }
