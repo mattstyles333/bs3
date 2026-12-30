@@ -5,6 +5,8 @@ namespace bs3fs
 
 const IDLE_MAX: u64 = 32
 const IDLE_FOR_MS: u64 = 20_000
+/// A repeatable request may reuse a connection used this recently without polling it first.
+const IDLE_FRESH_MS: u64 = 250
 const HEAD_MAX: u64 = 65_536
 const RECV: u64 = 262_144
 /// How much is read at once while looking for the end of the headers, and of a body.
@@ -19,7 +21,13 @@ const QUIET_MS: u64 = 30_000
 /// A non-blocking socket: it is read and written at once, and waited for only when it isn't ready.
 struct Conn { fd: i32, poll: std.sys.Poller, used_ms: u64, wait_ms: u64, events: Vec<std.sys.PollEvent> }
 
-struct Pool { idle: Vec<Conn>, addrs: Map<str, std.sys.SocketAddr> }
+struct Pool {
+    idle: Vec<Conn>,
+    addrs: Map<str, std.sys.SocketAddr>,
+    last_name: str,
+    last_port: u16,
+    last_addr: Option<std.sys.SocketAddr>,
+}
 
 /// Why an exchange failed. `early` when no byte of an answer had come.
 struct Broken { why: str, early: bool }
@@ -92,30 +100,37 @@ struct Target { name: str, port: u16, path: str }
 
 /// `http://host[:port]/path?query`, apart.
 fn target(url: str) -> Target fails { Broken } {
-    let rest = url[7..].clone()
-    let slash = rest.find("/") ?? rest.len()
-    let host = rest[..slash].clone()
+    let rest = url[7..]
+    let slash = std.text.find(rest, "/") catch { std.NotFound { .. } => rest.len() }
+    let host = rest[..slash]
     let path = if slash == rest.len() { "/" } else { rest[slash..].clone() }
     let colon = host.len()
     let i = host.len()
     while i > 0 {
         i -= 1
-        if host.byte(i) == ']' { break }
-        if host.byte(i) == ':' { colon = i; break }
+        let c = std.text.byte(host, i)
+        if c == ']' { break }
+        if c == ':' { colon = i; break }
     }
     let port = if colon < host.len() { (std.num.parse_u64(host[colon + 1..]) ?? 80).to_u32() } else { 80 }
-    let name = host[..colon].clone()
-    if name.starts_with("[") && name.ends_with("]") { name = name[1..name.len() - 1].clone() }
-    if name.is_empty() || port == 0 || port > 65_535 { fail gone("the server's address is no good") }
-    Target { name, port: port.to_u16(), path }
+    let raw_name = host[..colon]
+    let name = if std.text.starts_with(raw_name, "[") && std.text.ends_with(raw_name, "]") {
+        raw_name[1..raw_name.len() - 1]
+    } else {
+        raw_name
+    }
+    if name.len() == 0 || port == 0 || port > 65_535 { fail gone("the server's address is no good") }
+    Target { name: name.clone(), port: port.to_u16(), path }
 }
 
-fn dial(addr: std.sys.SocketAddr) -> Conn needs { std.sys.Net, std.sys.Poll } fails { Broken } {
+fn dial(addr: std.sys.SocketAddr) -> Conn needs { std.sys.Net, std.sys.Poll, std.os.Libc } fails { Broken } {
     let poll = match try std.sys.Poll.open() { .Ok(p) => p, .Err(_) => fail gone("can't poll") }
     let .Ok(fd) = try std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 10, nsec: 0 })) else {
         let _ = try std.sys.Poll.close(mut poll)
         fail gone("can't connect")
     }
+    let delayed = (try std.os.set_option(fd, std.os.IPPROTO_TCP, std.os.TCP_NODELAY, 1)).is_err()
+    let _ = delayed
     if (try std.sys.Net.set_nonblocking(fd, true)) is .Err(_) {
         if (try std.sys.Poll.close(mut poll)) is .Err(_) { std.sys.Net.close_quiet(move fd); fail gone("can't poll") }
         std.sys.Net.close_quiet(move fd)
@@ -179,6 +194,74 @@ fn chunked(mut c: Conn, mut rest: std.bytes.Bytes) -> Vec<u8> needs { std.sys.Ne
     }
 }
 
+/// End of the `\r\n`-terminated line starting at `from`, or `raw.len()`.
+fn crlf_end(raw: [u8], from: u64) -> u64 {
+    let i = from
+    while i + 1 < raw.len() {
+        if raw[i] == '\r' && raw[i + 1] == '\n' { return i }
+        i += 1
+    }
+    raw.len()
+}
+
+/// A decimal `u64` directly from bytes, with the optional leading `+` that `parse_u64` accepts.
+fn parse_u64_bytes(raw: [u8], from: u64, to: u64) -> Option<u64> {
+    let i = from
+    if i < to && raw[i] == '+' { i += 1 }
+    if i >= to { return .None }
+    let n: u64 = 0
+    while i < to {
+        let c = raw[i]
+        if c < '0' || c > '9' { return .None }
+        let d = (c - '0').to_u64()
+        if n > (std.u64.MAX - d) / 10 { return .None }
+        n = n * 10 + d
+        i += 1
+    }
+    .Some(n)
+}
+
+/// An ASCII-lowercased, UTF-8-lossy header name straight from its bytes.
+fn lower_header(raw: [u8], from: u64, to: u64) -> str {
+    let n = to - from
+    if n == 0 { return "" }
+    if n <= 23 {
+        let tmp: [u8; 24] = [0; 24]
+        for i in 0..n { tmp[i] = std.text.ascii_lower(raw[from + i]) }
+        return std.text.from_utf8_lossy(tmp[0..n])
+    }
+    let out = std.bytes.Bytes.with_capacity(n)
+    for i in 0..n { out.push_byte(std.text.ascii_lower(raw[from + i])) }
+    out.into_str_lossy()
+}
+
+/// True when `raw[from..to]` is `lit` ignoring ASCII case; both are lowercase literals.
+fn name_is(raw: [u8], from: u64, to: u64, lit: str) -> bool {
+    let n = to - from
+    if n != lit.len() { return false }
+    for i in 0..n {
+        if std.text.ascii_lower(raw[from + i]) != lit.byte(i) { return false }
+    }
+    true
+}
+
+/// Case-insensitive `contains("chunked")` over raw header value bytes.
+fn has_chunked(raw: [u8], from: u64, to: u64) -> bool {
+    if to - from < 7 { return false }
+    let i = from
+    while i + 7 <= to {
+        if std.text.ascii_lower(raw[i]) == 'c'
+            && std.text.ascii_lower(raw[i + 1]) == 'h'
+            && std.text.ascii_lower(raw[i + 2]) == 'u'
+            && std.text.ascii_lower(raw[i + 3]) == 'n'
+            && std.text.ascii_lower(raw[i + 4]) == 'k'
+            && std.text.ascii_lower(raw[i + 5]) == 'e'
+            && std.text.ascii_lower(raw[i + 6]) == 'd' { return true }
+        i += 1
+    }
+    false
+}
+
 /// The reply, and whether the connection can serve again.
 fn exchange(mut c: Conn, request: [u8], body: [u8], head_only: bool) -> (base.HttpReply, bool) needs { std.sys.Net, std.sys.Poll } fails { Broken } {
     if (try c.send(request, body)) is .Err(_) { fail Broken { why: "can't send", early: true } }
@@ -186,6 +269,9 @@ fn exchange(mut c: Conn, request: [u8], body: [u8], head_only: bool) -> (base.Ht
     let end: u64 = 0
     let status: u32 = 0
     let headers: Vec<(str, str)> = []
+    let length: Option<u64> = .None
+    let encoded = false
+    let keep = true
     loop {
         if head_end(got.view_of()) is .Some(at) { end = at }
         else {
@@ -197,31 +283,52 @@ fn exchange(mut c: Conn, request: [u8], body: [u8], head_only: bool) -> (base.Ht
             }
             continue
         }
-        let text = std.text.from_utf8_lossy(got.view_of()[..end])
-        let lines = text.split("\r\n")
-        let first = lines[0].split(" ")
-        if first.len() < 2 || !lines[0].starts_with("HTTP/1.") { fail gone("not an HTTP answer") }
-        status = (std.num.parse_u64(first[1]) ?? 0).to_u32()
-        headers.clear()
-        for i in 1..lines.len() {
-            let .Ok(colon) = try lines[i].find(":") else { continue }
-            let raw_name: str = lines[i][..colon].clone()
-            let value: str = lines[i][colon + 1..].clone()
-            let name: str = std.text.ascii_lower_str(raw_name).clone()
-            let trimmed: str = value.trim().clone()
-            headers.push((move name, move trimmed))
+        let raw = got.view_of()[..end]
+        let eol = crlf_end(raw, 0)
+        if eol < 7 || raw[0] != 'H' || raw[1] != 'T' || raw[2] != 'T' || raw[3] != 'P' || raw[4] != '/' || raw[5] != '1' || raw[6] != '.' {
+            fail gone("not an HTTP answer")
+        }
+        let sp = eol
+        let k: u64 = 0
+        while k < eol {
+            if raw[k] == ' ' { sp = k; break }
+            k += 1
+        }
+        if sp == eol { fail gone("not an HTTP answer") }
+        let ts = sp + 1
+        let te = ts
+        while te < eol && raw[te] != ' ' { te += 1 }
+        status = (parse_u64_bytes(raw, ts, te) ?? 0).to_u32()
+        if status >= 200 {
+            headers.clear()
+            let pos = eol + 2
+            while pos < raw.len() {
+                let le = crlf_end(raw, pos)
+                if le <= pos { break }
+                let colon = pos
+                while colon < le && raw[colon] != ':' { colon += 1 }
+                if colon < le {
+                    let name = lower_header(raw, pos, colon)
+                    let a = colon + 1
+                    let b = le
+                    while a < b && std.text.is_ascii_space(raw[a]) { a += 1 }
+                    while b > a && std.text.is_ascii_space(raw[b - 1]) { b -= 1 }
+                    let value = std.text.from_utf8_lossy(raw[a..b])
+                    if name_is(raw, pos, colon, "content-length") {
+                        length = .Some(std.num.parse_u64(value) catch { _ => fail gone("a bad length") })
+                    } else if name_is(raw, pos, colon, "transfer-encoding") {
+                        encoded = has_chunked(raw, a, b)
+                    } else if name_is(raw, pos, colon, "connection") && name_is(raw, a, b, "close") {
+                        keep = false
+                    }
+                    headers.push((move name, move value))
+                }
+                pos = le + 2
+            }
         }
         got.consume(end)
         if status >= 200 { break }
         if status < 100 { fail gone("not an HTTP answer") }
-    }
-    let length: Option<u64> = .None
-    let encoded = false
-    let keep = true
-    for h in headers {
-        if h.0 == "content-length" { length = .Some(std.num.parse_u64(h.1) catch { _ => fail gone("a bad length") }) }
-        else if h.0 == "transfer-encoding" { encoded = std.text.ascii_lower_str(h.1).contains("chunked") }
-        else if h.0 == "connection" && std.text.ascii_lower_str(h.1) == "close" { keep = false }
     }
     if head_only || status == 204 || status == 304 { return (base.HttpReply { status, headers, body: [] }, keep && got.is_empty()) }
     if encoded {
@@ -263,19 +370,35 @@ fn request_head(c: base.HttpCall, path: str) -> std.bytes.Bytes fails { Broken }
 }
 
 /// An idle connection that is still quiet, the newest first. A readable one was closed by the server.
-fn take_idle(pool: std.sync.Mutex<Pool>, now: u64) -> Option<Conn> needs { std.sys.Net, std.sys.Poll } {
+/// Fresh connections skip the poll for repeatable requests, which can transparently redial on close.
+fn take_idle(pool: std.sync.Mutex<Pool>, now: u64, probe_fresh: bool) -> Option<Conn> needs { std.sys.Net, std.sys.Poll } {
     loop {
         let .Some(c) = pool.with { mut p => (try p.idle.pop()).ok() } else { return .None }
         let conn = c
-        let stale = now > conn.used_ms + IDLE_FOR_MS || (conn.ready(0) catch { std.sys.IoError { .. } => true })
+        let age = if now >= conn.used_ms { now - conn.used_ms } else { IDLE_FOR_MS + 1 }
+        let expired = age > IDLE_FOR_MS
+        let probe = probe_fresh || age > IDLE_FRESH_MS
+        let stale = expired || (probe && (conn.ready(0) catch { std.sys.IoError { .. } => true }))
         if !stale { return .Some(move conn) }
         Conn.drop(move conn)
     }
 }
 
 fn address(pool: std.sync.Mutex<Pool>, t: Target) -> std.sys.SocketAddr needs { std.sys.Dns } fails { Broken } {
-    let key = "${t.name}:${t.port}"
-    let cached = pool.with { mut p => p.addrs.lookup(key) }
+    let cached: Option<std.sys.SocketAddr> = pool.with { mut p =>
+        if p.last_addr is .Some(a) && p.last_name == t.name && p.last_port == t.port {
+            .Some(a)
+        } else {
+            let k = "${t.name}:${t.port}"
+            let found = p.addrs.lookup(k)
+            if found is .Some(a) {
+                p.last_name = t.name.clone()
+                p.last_port = t.port
+                p.last_addr = .Some(a)
+            }
+            found
+        }
+    }
     if cached is .Some(a) { return a }
     let a = if (try std.sys.SocketAddr.parse_ip(t.name, t.port)) is .Ok(x) { x }
         else {
@@ -287,7 +410,13 @@ fn address(pool: std.sync.Mutex<Pool>, t: Target) -> std.sys.SocketAddr needs { 
                 _ => fail gone("can't resolve the server's name")
             }
         }
-    pool.with { mut p => p.addrs.insert(key.clone(), a) }
+    let key = "${t.name}:${t.port}"
+    pool.with { mut p =>
+        p.addrs.insert(key, a)
+        p.last_name = t.name.clone()
+        p.last_port = t.port
+        p.last_addr = .Some(a)
+    }
     a
 }
 
@@ -296,7 +425,7 @@ fn native_read_call(path: str) -> bool {
     path == "/bs3/fs/v1/stat" || path == "/bs3/fs/v1/readdir" || path == "/bs3/fs/v1/changes"
 }
 
-fn pooled(pool: std.sync.Mutex<Pool>, c: base.HttpCall) -> base.HttpReply needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock } fails { base.Unreachable } {
+fn pooled(pool: std.sync.Mutex<Pool>, c: base.HttpCall) -> base.HttpReply needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.os.Libc } fails { base.Unreachable } {
     try {
         let t = target(c.url)?
         let request = request_head(c, t.path)?
@@ -304,7 +433,7 @@ fn pooled(pool: std.sync.Mutex<Pool>, c: base.HttpCall) -> base.HttpReply needs 
         // A POST may have been done although no answer came, so it isn't sent twice, except for
         // the read-only native metadata calls, which are safe to repeat.
         let again = c.head.method != "POST" || native_read_call(t.path)
-        let reuse = take_idle(pool, wall_ms())
+        let reuse = take_idle(pool, wall_ms(), !again)
         loop {
             let fresh = reuse.is_none()
             let conn = match reuse.take() {
@@ -315,7 +444,12 @@ fn pooled(pool: std.sync.Mutex<Pool>, c: base.HttpCall) -> base.HttpReply needs 
                     match dialed {
                         .Ok(x) => x,
                         .Err(e) => {
-                            pool.with { mut p => p.addrs.clear() }
+                            pool.with { mut p =>
+                                p.addrs.clear()
+                                p.last_name = ""
+                                p.last_port = 0
+                                p.last_addr = .None
+                            }
                             fail e
                         }
                     }
@@ -345,8 +479,8 @@ fn pooled(pool: std.sync.Mutex<Pool>, c: base.HttpCall) -> base.HttpReply needs 
 }
 
 /// What a mount talks through: its own kept-alive connections for `http://`, the HTTP client for `https://`.
-pub layer Outbound.Pooled: base.Outbound needs { http.Client, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock } {
-    let pool: std.sync.Mutex<Pool> = std.sync.Mutex.new(Pool { idle: [], addrs: Map.new() })
+pub layer Outbound.Pooled: base.Outbound needs { http.Client, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.os.Libc } {
+    let pool: std.sync.Mutex<Pool> = std.sync.Mutex.new(Pool { idle: [], addrs: Map.new(), last_name: "", last_port: 0, last_addr: .None })
 
     fn call(c: base.HttpCall) -> base.HttpReply fails { base.Unreachable } {
         if c.url.starts_with("http://") { pooled(pool, c)? } else { call_http(c)? }
