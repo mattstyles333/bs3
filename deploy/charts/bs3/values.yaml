@@ -1,0 +1,218 @@
+# BS3 Helm chart values, tailored for k3s (single-node or HA).
+#
+# TLS: Blood's server-side TLS is unaudited and is NEVER exposed by this chart.
+# `bs3 server` listens on plain HTTP inside the cluster (ClusterIP Service).
+# Terminate TLS at your Ingress, Caddy, or edge proxy; do not publish port 9000
+# directly to untrusted networks.
+
+image:
+  repository: ghcr.io/mattstyles333/bs3
+  tag: v0.5.0
+  pullPolicy: IfNotPresent
+
+imagePullSecrets: []
+
+nameOverride: ""
+fullnameOverride: ""
+
+# Extra labels/annotations applied to every rendered object (optional).
+commonLabels: {}
+commonAnnotations: {}
+
+s3:
+  enabled: true
+  # 1 = standalone server; 3+ = Raft cluster (3, 5, 7, ...; never 2).
+  replicas: 1
+  storageSize: 50Gi
+  # Empty uses the cluster default StorageClass (local-path on k3s).
+  storageClassName: ""
+  port: 9000
+  serviceType: ClusterIP
+  serviceAnnotations: {}
+
+  # Existing Secret containing `user`, `password`, `keys` (and optionally
+  # `bootstrap`, `token`). When empty the chart creates `<fullname>-credentials`
+  # with generated values that are preserved across upgrades via `lookup`.
+  existingSecret: ""
+  # Only used when creating the chart-managed Secret.
+  rootUser: bs3admin
+  # Leave empty to generate a random password; set in production.
+  rootPassword: ""
+  # Encryption key file content (`S0_KEYS_FILE`). Leave empty to generate once;
+  # back it up away from the cluster. Losing it loses users' sealed secrets.
+  keys: ""
+  # Cluster bootstrap secret (>= 16 characters). Leave empty to generate.
+  bootstrapSecret: ""
+  # Existing Secret containing the S3 metrics bearer token (key: `token`).
+  # Empty uses the chart-managed credentials Secret's `token` key.
+  metricsTokenSecret: ""
+  # Only used when creating the chart-managed Secret. Leave empty to generate.
+  metricsToken: ""
+
+  dataMountPath: /data
+  extraArgs: []
+  extraEnv: []
+  podAnnotations: {}
+  podLabels: {}
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+  resources:
+    requests:
+      cpu: 500m
+      memory: 1Gi
+    limits:
+      memory: 4Gi
+
+csi:
+  enabled: true
+  driverName: block.bs3.io
+  bucket: bs3-block
+  prefix: _bs3blk/
+  region: us-east-1
+  # Node attach driver: auto | nbd | ublk.
+  driver: auto
+  ramMb: 64
+  dirtyMb: 64
+  leaseTtlMs: 30000
+  maxVolumes: 64
+
+  # Existing Secret with keys `BS3_SERVER`, `BS3_BUCKET`, `BS3_PREFIX`,
+  # `BS3_ACCESS_KEY`, `BS3_SECRET_KEY`, `BS3_REGION`. Empty builds the
+  # configuration from s3.* and the S3 credentials Secret.
+  existingSecret: ""
+
+  nvmeCache:
+    enabled: true
+    # Shared node-local NVMe read cache across RO snapshots and FUSE mounts.
+    # Point at an NVMe mount path on each k3s node for best performance.
+    hostPath: /var/lib/bs3-cache
+    sizeMb: 4096
+    hydrate: true
+
+  metrics:
+    enabled: true
+    port: 9108
+
+  storageClasses:
+    block:
+      enabled: true
+      name: bs3-block
+      isDefault: false
+      fsType: ext4
+      chunkKb: "256"
+      reclaimPolicy: Delete
+      allowVolumeExpansion: true
+      volumeBindingMode: WaitForFirstConsumer
+    # RWX FUSE-backed filesystem volumes (object-store namespace mounted via FUSE).
+    fs:
+      enabled: true
+      name: bs3-fs
+      mode: rwx-fuse
+      reclaimPolicy: Delete
+      allowVolumeExpansion: true
+      volumeBindingMode: WaitForFirstConsumer
+    snapshotClass:
+      enabled: true
+      name: bs3-block-snap
+      deletionPolicy: Delete
+
+  # Official Kubernetes CSI sidecar images, pinned to the versions in
+  # deploy/kubernetes/bs3-csi.yaml.
+  sidecars:
+    provisioner:
+      image: registry.k8s.io/sig-storage/csi-provisioner:v5.2.0
+    attacher:
+      image: registry.k8s.io/sig-storage/csi-attacher:v4.7.0
+    resizer:
+      image: registry.k8s.io/sig-storage/csi-resizer:v1.12.0
+    snapshotter:
+      image: registry.k8s.io/sig-storage/csi-snapshotter:v8.2.0
+    livenessProbe:
+      image: registry.k8s.io/sig-storage/livenessprobe:v2.12.0
+    nodeDriverRegistrar:
+      image: registry.k8s.io/sig-storage/csi-node-driver-registrar:v2.12.0
+
+  controller:
+    replicas: 1
+    podAnnotations: {}
+    resources:
+      requests:
+        cpu: 50m
+        memory: 64Mi
+      limits:
+        memory: 256Mi
+  node:
+    podAnnotations: {}
+    tolerations:
+      - operator: Exists
+    resources:
+      requests:
+        cpu: 100m
+        memory: 128Mi
+      limits:
+        memory: 1Gi
+
+cosi:
+  # Opt-in: requires the COSI CRDs (and COSI controller) to be installed first.
+  enabled: false
+  driverName: s3.bs3.io
+  bucketClassName: bs3-s3
+  bucketClassDeletionPolicy: Delete
+  # Existing Secret with keys `BS3_SERVER`, `BS3_ACCESS_KEY`,
+  # `BS3_SECRET_KEY` (and optionally `BS3_REGION`). Empty builds config from
+  # s3.* and the S3 credentials Secret.
+  existingSecret: ""
+  # Pinned COSI sidecar image.
+  sidecarImage: registry.k8s.io/sig-storage/container-object-storage-interface-sidecar:v0.1.0
+  sidecarImagePullPolicy: IfNotPresent
+  parameters: {}
+  resources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+    limits:
+      memory: 256Mi
+
+maintenance:
+  gc:
+    # Daily coordinated offline mark-and-sweep GC with stale op reconciliation.
+    enabled: true
+    schedule: "0 3 * * *"
+    suspend: false
+    startingDeadlineSeconds: 300
+    backoffLimit: 2
+    resources:
+      requests:
+        cpu: 50m
+        memory: 64Mi
+      limits:
+        memory: 256Mi
+  snapshotPrune:
+    enabled: false
+    schedule: "0 * * * *"
+    suspend: false
+    # Volume names in the CSI bucket to prune. Empty prunes the whole bucket
+    # (pass explicit volume names to prune per volume).
+    volumes: []
+    keepLast: 4
+    keepHourly: 24
+    keepDaily: 7
+    keepWeekly: 4
+    resources:
+      requests:
+        cpu: 50m
+        memory: 64Mi
+      limits:
+        memory: 256Mi
+
+monitoring:
+  serviceMonitor:
+    # Opt-in for Prometheus Operator / kube-prometheus-stack.
+    # Scrapes BS3 S3 `/bs3/metrics` (bearer token) and CSI/Block `/metrics`.
+    enabled: false
+    interval: "30s"
+    scrapeTimeout: "10s"
+    # Namespace for ServiceMonitor objects; empty uses the release namespace.
+    namespace: ""
+    additionalLabels: {}

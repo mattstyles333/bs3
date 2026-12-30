@@ -1,0 +1,151 @@
+{{- if .Values.cosi.enabled }}
+{{- $name := include "bs3.name" . }}
+{{- $fullname := include "bs3.fullname" . }}
+# COSI is opt-in: install the COSI CRDs and controller first. The chart does
+# not install CRDs.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $fullname }}-cosi
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "bs3.labels" . | nindent 4 }}
+    app: {{ $name }}-cosi
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ $fullname }}-cosi
+  labels:
+    {{- include "bs3.labels" . | nindent 4 }}
+    app: {{ $name }}-cosi
+rules:
+  - apiGroups: [objectstorage.k8s.io]
+    resources:
+      - bucketclasses
+      - bucketclasses/status
+      - bucketclaims
+      - bucketclaims/status
+      - buckets
+      - buckets/status
+      - bucketaccesses
+      - bucketaccesses/status
+      - bucketaccessclasses
+      - bucketaccessclasses/status
+    verbs: [get, list, watch, create, update, patch, delete]
+  - apiGroups: [""]
+    resources: [events]
+    verbs: [list, watch, create, update, patch]
+  - apiGroups: [coordination.k8s.io]
+    resources: [leases]
+    verbs: [get, list, watch, create, update, patch, delete]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ $fullname }}-cosi
+  labels:
+    {{- include "bs3.labels" . | nindent 4 }}
+    app: {{ $name }}-cosi
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ $fullname }}-cosi
+subjects:
+  - kind: ServiceAccount
+    name: {{ $fullname }}-cosi
+    namespace: {{ .Release.Namespace }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $fullname }}-cosi
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "bs3.labels" . | nindent 4 }}
+    app: {{ $name }}-cosi
+    app.kubernetes.io/component: cosi
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: {{ $name }}-cosi
+      app.kubernetes.io/component: cosi
+  template:
+    metadata:
+      labels:
+        {{- include "bs3.selectorLabels" . | nindent 8 }}
+        app: {{ $name }}-cosi
+        app.kubernetes.io/component: cosi
+    spec:
+      {{- include "bs3.imagePullSecrets" . | nindent 6 }}
+      serviceAccountName: {{ $fullname }}-cosi
+      terminationGracePeriodSeconds: 30
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: bs3-cosi
+          image: {{ include "bs3.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command:
+            - bs3
+            - cosi
+          env:
+            - name: COSI_DRIVER_NAME
+              value: {{ .Values.cosi.driverName | quote }}
+            - name: COSI_ENDPOINT
+              value: unix:///var/lib/cosi/cosi.sock
+            {{- include "bs3.cosiEnv" . | nindent 12 }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          resources:
+            {{- toYaml .Values.cosi.resources | nindent 12 }}
+          volumeMounts:
+            - name: cosi-sock
+              mountPath: /var/lib/cosi
+        - name: cosi-sidecar
+          image: {{ .Values.cosi.sidecarImage }}
+          imagePullPolicy: {{ .Values.cosi.sidecarImagePullPolicy }}
+          args:
+            - --driver-name={{ .Values.cosi.driverName }}
+            - --endpoint=unix:///var/lib/cosi/cosi.sock
+            - --leader-election=true
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+          volumeMounts:
+            - name: cosi-sock
+              mountPath: /var/lib/cosi
+      volumes:
+        - name: cosi-sock
+          emptyDir: {}
+---
+apiVersion: objectstorage.k8s.io/v1alpha1
+kind: BucketClass
+metadata:
+  name: {{ .Values.cosi.bucketClassName }}
+  labels:
+    {{- include "bs3.labels" . | nindent 4 }}
+    app: {{ $name }}-cosi
+driverName: {{ .Values.cosi.driverName }}
+deletionPolicy: {{ .Values.cosi.bucketClassDeletionPolicy }}
+parameters:
+  {{- toYaml .Values.cosi.parameters | nindent 2 }}
+{{- end }}

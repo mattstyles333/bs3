@@ -1,0 +1,51 @@
+BS3 {{ .Chart.AppVersion }} is installed in namespace {{ .Release.Namespace }}.
+
+1. Watch the pods come up (S3 StatefulSet, CSI controller/node):
+     kubectl -n {{ .Release.Namespace }} get pods -w -l app.kubernetes.io/instance={{ .Release.Name }}
+
+2. Read the root credentials and back up the encryption key, then store them
+   safely away from the cluster:
+     kubectl -n {{ .Release.Namespace }} get secret {{ include "bs3.secretName" . }} -o jsonpath='{.data.user}' | base64 -d; echo
+     kubectl -n {{ .Release.Namespace }} get secret {{ include "bs3.secretName" . }} -o jsonpath='{.data.password}' | base64 -d; echo
+     kubectl -n {{ .Release.Namespace }} get secret {{ include "bs3.secretName" . }} -o jsonpath='{.data.keys}' | base64 -d
+   For production, set `s3.existingSecret` (keys: user, password, keys; plus
+   bootstrap and token for HA/metrics) instead of relying on the chart-managed secret.
+
+3. Reach the S3 API locally (plain HTTP on port {{ .Values.s3.port }} inside the cluster):
+     kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "bs3.fullname" . }} {{ .Values.s3.port }}:{{ .Values.s3.port }}
+   TLS is terminated by your Ingress / Caddy / edge proxy. Never expose Blood's
+   own TLS, and do not publish port {{ .Values.s3.port }} directly to untrusted networks.
+
+4. Check the CSI driver and storage classes:
+     kubectl get csidriver {{ .Values.csi.driverName }}
+     kubectl get storageclass {{ .Values.csi.storageClasses.block.name }} {{ .Values.csi.storageClasses.fs.name }}
+   Example PVC:
+     apiVersion: v1
+     kind: PersistentVolumeClaim
+     metadata: { name: demo, namespace: {{ .Release.Namespace }} }
+     spec:
+       accessModes: [ReadWriteOnce]
+       storageClassName: {{ .Values.csi.storageClasses.block.name }}
+       resources: { requests: { storage: 1Gi } }
+
+5. Maintenance: GC CronJob `{{ include "bs3.fullname" . }}-block-gc` runs on
+   schedule `{{ .Values.maintenance.gc.schedule }}` (concurrencyPolicy: Forbid)
+   with `bs3 block gc --reconcile-stale`.
+{{- if .Values.maintenance.snapshotPrune.enabled }}
+   Snapshot prune CronJob runs on `{{ .Values.maintenance.snapshotPrune.schedule }}`.
+{{- end }}
+
+6. Metrics:
+{{- if .Values.monitoring.serviceMonitor.enabled }}
+   ServiceMonitors scrape S3 `/bs3/metrics` (bearer token from
+   `{{ include "bs3.metricsSecretName" . }}` key `token`) and CSI/Block `/metrics`.
+{{- else }}
+   S3 /bs3/metrics requires bearer token from secret `{{ include "bs3.metricsSecretName" . }}` key `token`.
+   Set `monitoring.serviceMonitor.enabled=true` with Prometheus Operator to scrape S3 and CSI/Block.
+{{- end }}
+   CSI/Block metrics port: {{ .Values.csi.metrics.port }}.
+{{- if .Values.cosi.enabled }}
+
+7. COSI is enabled (driver {{ .Values.cosi.driverName }}, BucketClass {{ .Values.cosi.bucketClassName }}).
+   Ensure the COSI CRDs/controller are installed in the cluster first.
+{{- end }}

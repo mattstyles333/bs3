@@ -1,0 +1,230 @@
+{{- if .Values.s3.enabled }}
+{{- $replicas := int .Values.s3.replicas }}
+{{- if lt $replicas 1 }}{{ fail "s3.replicas must be at least 1" }}{{ end }}
+{{- if and (ne $replicas 1) (lt $replicas 3) }}{{ fail "s3.replicas must be 1 or 3+ (two machines cannot form a safe cluster)" }}{{ end }}
+{{- $fullname := include "bs3.fullname" . }}
+{{- $name := include "bs3.name" . }}
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ $fullname }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "bs3.labels" . | nindent 4 }}
+    app: {{ $name }}
+    app.kubernetes.io/component: s3
+  {{- with .Values.commonAnnotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  serviceName: {{ if gt $replicas 1 }}{{ $fullname }}-machines{{ else }}{{ $fullname }}{{ end }}
+  replicas: {{ $replicas }}
+  {{- if gt $replicas 1 }}
+  podManagementPolicy: Parallel
+  minReadySeconds: 30
+  {{- end }}
+  selector:
+    matchLabels:
+      app: {{ $name }}
+      app.kubernetes.io/component: s3
+  template:
+    metadata:
+      labels:
+        {{- include "bs3.selectorLabels" . | nindent 8 }}
+        app: {{ $name }}
+        app.kubernetes.io/component: s3
+        {{- with .Values.s3.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      annotations:
+        {{- with .Values.s3.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+        bs3.s4l.link/role: s3
+    spec:
+      {{- include "bs3.imagePullSecrets" . | nindent 6 }}
+      terminationGracePeriodSeconds: 60
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile:
+          type: RuntimeDefault
+      initContainers:
+        # Copy the key file to writable emptyDir with mode 0600. `bs3 server`
+        # refuses key files that a group can read, as mounted secrets are.
+        - name: keys-init
+          image: {{ include "bs3.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command:
+            - /bin/sh
+            - -ec
+          args:
+            - |
+              cp /run/secrets/bs3/keys /run/bs3/keys
+              chmod 600 /run/bs3/keys
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          volumeMounts:
+            - name: credentials
+              mountPath: /run/secrets/bs3
+              readOnly: true
+            - name: run-bs3
+              mountPath: /run/bs3
+      containers:
+        - name: bs3
+          image: {{ include "bs3.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command:
+            - bs3
+          args:
+            - server
+            - --data
+            - {{ .Values.s3.dataMountPath | quote }}
+            - --listen
+            - {{ printf "0.0.0.0:%v" .Values.s3.port | quote }}
+            - --keys
+            - /run/bs3/keys
+            {{- if gt $replicas 1 }}
+            - --name
+            - $(POD_NAME)
+            - --internal
+            - $(POD_NAME).{{ $fullname }}-machines:9001
+            - --bootstrap
+            - {{ range $i := until $replicas }}{{ if $i }},{{ end }}{{ $fullname }}-{{ $i }}={{ $fullname }}-{{ $i }}.{{ $fullname }}-machines:9001{{ end }}
+            {{- end }}
+            {{- with .Values.s3.extraArgs }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: S0_NAME
+              value: {{ printf "%s.%s.svc.cluster.local" $fullname .Release.Namespace | quote }}
+            - name: MINIO_ROOT_USER
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "bs3.secretName" . }}
+                  key: user
+            - name: MINIO_ROOT_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "bs3.secretName" . }}
+                  key: password
+            # The chart starts bs3 directly (no bundled Caddy), so map the
+            # token to both names; `bs3 server` reads S0_METRICS_TOKEN.
+            - name: S0_METRICS_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "bs3.metricsSecretName" . }}
+                  key: token
+                  optional: true
+            - name: BS3_METRICS_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "bs3.metricsSecretName" . }}
+                  key: token
+                  optional: true
+            {{- if gt $replicas 1 }}
+            - name: S0_BOOTSTRAP_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "bs3.secretName" . }}
+                  key: bootstrap
+            {{- end }}
+            {{- with .Values.s3.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          ports:
+            - name: http
+              containerPort: {{ .Values.s3.port }}
+              protocol: TCP
+            {{- if gt $replicas 1 }}
+            - name: internal
+              containerPort: 9001
+              protocol: TCP
+            {{- end }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          startupProbe:
+            httpGet:
+              path: /bs3/health/live
+              port: http
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 120
+          readinessProbe:
+            httpGet:
+              path: /minio/health/ready
+              port: http
+            periodSeconds: 5
+            timeoutSeconds: 3
+          livenessProbe:
+            httpGet:
+              path: /bs3/health/live
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 3
+          resources:
+            {{- toYaml .Values.s3.resources | nindent 12 }}
+          volumeMounts:
+            - name: data
+              mountPath: {{ .Values.s3.dataMountPath }}
+            - name: proxy
+              mountPath: /var/lib/s0
+            - name: run-bs3
+              mountPath: /run/bs3
+              readOnly: true
+      volumes:
+        - name: credentials
+          secret:
+            secretName: {{ include "bs3.secretName" . }}
+            defaultMode: 0440
+        - name: run-bs3
+          emptyDir: {}
+        - name: proxy
+          emptyDir: {}
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: [ReadWriteOnce]
+        {{- if .Values.s3.storageClassName }}
+        storageClassName: {{ .Values.s3.storageClassName | quote }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ .Values.s3.storageSize }}
+{{- if gt (int .Values.s3.replicas) 1 }}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ $fullname }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "bs3.labels" . | nindent 4 }}
+    app: {{ $name }}
+    app.kubernetes.io/component: s3
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels:
+      app: {{ $name }}
+      app.kubernetes.io/component: s3
+{{- end }}
+{{- end }}
