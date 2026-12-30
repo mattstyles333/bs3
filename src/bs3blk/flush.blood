@@ -22,7 +22,7 @@ priv struct fl_WalBuild {
 priv struct fl_UploadJob {
     chunk_idx: u64
     seq: u64
-    buf: Vec<u8>
+    buf: std.sync.Shared<Vec<u8>>
 }
 
 /// Argument for one parallel chunk-upload worker thread.
@@ -69,61 +69,76 @@ priv fn fl_snapshot_handoff(st: ChunkState, target_seq: u64) -> st_Slice needs {
     let moved_entries: u64 = 0
     let moved_bytes: u64 = 0
     let stop = false
+    let dirty_mask = std.sync.Shared.with(st.dirty_gates) { a => a.load(.Acquire) }
     let gi: u64 = 0
     while gi < CHUNK_GATE_COUNT && !stop {
-        let local = std.sync.Shared.with_mutex(st.gates[gi]) { mut b =>
-            let keys: Vec<u64> = []
-            for k in b.dirty.keys_view() {
-                keys.push(k)
-            }
-            keys.sort()
-            let out: Vec<st_SliceMeta> = []
-            let ki: u64 = 0
-            while ki < keys.len() {
-                if stop { break }
-                if moved_entries >= MAX_WAL_ENTRIES {
-                    stop = true
-                    break
+        let bit = 1u64 << gi
+        if (dirty_mask & bit) != 0 {
+            let gate_moved = false
+            let dirty_empty = false
+            let local = std.sync.Shared.with_mutex(st.gates[gi]) { mut b =>
+                let keys: Vec<u64> = []
+                for k in b.dirty.keys_view() {
+                    keys.push(k)
                 }
-                let k = keys[ki]
-                let is_data = match b.dirty.get_view(k) {
-                    .Some(.Data { .. }) => true,
-                    .Some(.Trim { .. }) => false,
-                    .None => false,
-                }
-                let present = b.dirty.get_view(k) is .Some(_)
-                if !present {
+                keys.sort()
+                let out: Vec<st_SliceMeta> = []
+                let ki: u64 = 0
+                while ki < keys.len() {
+                    if stop { break }
+                    if moved_entries >= MAX_WAL_ENTRIES {
+                        stop = true
+                        break
+                    }
+                    let k = keys[ki]
+                    let is_data = match b.dirty.get_view(k) {
+                        .Some(.Data { .. }) => true,
+                        .Some(.Trim { .. }) => false,
+                        .None => false,
+                    }
+                    let present = b.dirty.get_view(k) is .Some(_)
+                    if !present {
+                        ki += 1
+                        continue
+                    }
+                    if is_data && moved_bytes + cb > st.max_dirty_bytes {
+                        stop = true
+                        break
+                    }
+                    let old = b.dirty.remove(k)
+                    match move old {
+                        .Some(st_DirtyEntry.Data { buf, gen }) => {
+                            b.flushing.push_linear(st_FlushingSlot {
+                                chunk_idx: k,
+                                entry: st_FlushingEntry.Data { buf: std.sync.Shared.new<Vec<u8>>(move buf), gen },
+                            })
+                            moved_entries += 1
+                            moved_bytes += cb
+                            gate_moved = true
+                            out.push(st_SliceMeta { chunk_idx: k, is_data: true, gen })
+                        },
+                        .Some(st_DirtyEntry.Trim { gen }) => {
+                            b.flushing.push_linear(st_FlushingSlot { chunk_idx: k, entry: st_FlushingEntry.Trim { gen } })
+                            moved_entries += 1
+                            gate_moved = true
+                            out.push(st_SliceMeta { chunk_idx: k, is_data: false, gen })
+                        },
+                        .None => (),
+                    }
                     ki += 1
-                    continue
                 }
-                if is_data && moved_bytes + cb > st.max_dirty_bytes {
-                    stop = true
-                    break
-                }
-                let old = b.dirty.remove(k)
-                match move old {
-                    .Some(st_DirtyEntry.Data { buf, gen }) => {
-                        b.flushing.push_linear(st_FlushingSlot {
-                            chunk_idx: k,
-                            entry: st_FlushingEntry.Data { buf: std.sync.Shared.new<Vec<u8>>(move buf), gen },
-                        })
-                        moved_entries += 1
-                        moved_bytes += cb
-                        out.push(st_SliceMeta { chunk_idx: k, is_data: true, gen })
-                    },
-                    .Some(st_DirtyEntry.Trim { gen }) => {
-                        b.flushing.push_linear(st_FlushingSlot { chunk_idx: k, entry: st_FlushingEntry.Trim { gen } })
-                        moved_entries += 1
-                        out.push(st_SliceMeta { chunk_idx: k, is_data: false, gen })
-                    },
-                    .None => (),
-                }
-                ki += 1
+                dirty_empty = b.dirty.len() == 0
+                out
             }
-            out
-        }
-        for it in local {
-            items.push(it)
+            for it in local {
+                items.push(it)
+            }
+            if gate_moved {
+                std.sync.Shared.with(st.flushing_gates) { a => { let _ = a.fetch_or(bit, .Release) } }
+            }
+            if dirty_empty {
+                std.sync.Shared.with(st.dirty_gates) { a => { let _ = a.fetch_and(~bit, .Release) } }
+            }
         }
         gi += 1
     }
@@ -153,16 +168,22 @@ priv fn fl_clear_flushing_and_advance(st: ChunkState, seq: u64) -> () needs { st
     st_rw_write_lock(st.mutate_rwlock)
     let locked = true
     defer if locked { st_rw_write_unlock(st.mutate_rwlock) }
+    let mask = std.sync.Shared.with(st.flushing_gates) { a => a.load(.Acquire) }
     let gi: u64 = 0
     while gi < CHUNK_GATE_COUNT {
-        std.sync.Shared.with_mutex(st.gates[gi]) { mut b =>
-            let old = std.mem.replace(mut b.flushing, Vec.new_linear<st_FlushingSlot>())
-            old.drain_with { move slot =>
-                let st_FlushingSlot { chunk_idx: _, entry } = move slot
-                st_release_flushing_entry(move entry)
+        if (mask & (1u64 << gi)) != 0 {
+            std.sync.Shared.with_mutex(st.gates[gi]) { mut b =>
+                let old = std.mem.replace(mut b.flushing, Vec.new_linear<st_FlushingSlot>())
+                old.drain_with { move slot =>
+                    let st_FlushingSlot { chunk_idx: _, entry } = move slot
+                    st_release_flushing_entry(move entry)
+                }
             }
         }
         gi += 1
+    }
+    if mask != 0 {
+        std.sync.Shared.with(st.flushing_gates) { a => { let _ = a.fetch_and(~mask, .Release) } }
     }
     std.sync.Shared.with_mutex(st.cap) { mut c =>
         if seq > c.durable_seq { c.durable_seq = seq }
@@ -180,41 +201,53 @@ priv fn fl_restore_slice(st: ChunkState) -> () needs { std.sys.Clock } {
     st_rw_write_lock(st.mutate_rwlock)
     let locked = true
     defer if locked { st_rw_write_unlock(st.mutate_rwlock) }
+    let mask = std.sync.Shared.with(st.flushing_gates) { a => a.load(.Acquire) }
+    let dirty_bits: u64 = 0
     let gi: u64 = 0
     while gi < CHUNK_GATE_COUNT {
-        let counts = std.sync.Shared.with_mutex(st.gates[gi]) { mut b =>
-            let cnt_e: u64 = 0
-            let cnt_b: u64 = 0
-            let old = std.mem.replace(mut b.flushing, Vec.new_linear<st_FlushingSlot>())
-            while old.len_linear() > 0 {
-                let .Ok(slot) = try old.pop_linear() else { break }
-                let st_FlushingSlot { chunk_idx: k, entry } = move slot
-                if b.dirty.get_view(k) is .None {
-                    match move entry {
-                        .Data { buf, gen } => {
-                            let v = st_shared_vec_into_vec(move buf)
-                            b.dirty.insert(k, st_DirtyEntry.Data { buf: move v, gen })
-                            cnt_e += 1
-                            cnt_b += cb
-                        },
-                        .Trim { gen } => {
-                            b.dirty.insert(k, st_DirtyEntry.Trim { gen })
-                            cnt_e += 1
-                        },
+        let bit = 1u64 << gi
+        if (mask & bit) != 0 {
+            let counts = std.sync.Shared.with_mutex(st.gates[gi]) { mut b =>
+                let cnt_e: u64 = 0
+                let cnt_b: u64 = 0
+                let old = std.mem.replace(mut b.flushing, Vec.new_linear<st_FlushingSlot>())
+                while old.len_linear() > 0 {
+                    let .Ok(slot) = try old.pop_linear() else { break }
+                    let st_FlushingSlot { chunk_idx: k, entry } = move slot
+                    if b.dirty.get_view(k) is .None {
+                        match move entry {
+                            .Data { buf, gen } => {
+                                let v = st_shared_vec_into_vec(move buf)
+                                b.dirty.insert(k, st_DirtyEntry.Data { buf: move v, gen })
+                                cnt_e += 1
+                                cnt_b += cb
+                            },
+                            .Trim { gen } => {
+                                b.dirty.insert(k, st_DirtyEntry.Trim { gen })
+                                cnt_e += 1
+                            },
+                        }
+                    } else {
+                        st_release_flushing_entry(move entry)
                     }
-                } else {
+                }
+                old.drain_with { move slot =>
+                    let st_FlushingSlot { chunk_idx: _, entry } = move slot
                     st_release_flushing_entry(move entry)
                 }
+                (cnt_e, cnt_b)
             }
-            old.drain_with { move slot =>
-                let st_FlushingSlot { chunk_idx: _, entry } = move slot
-                st_release_flushing_entry(move entry)
-            }
-            (cnt_e, cnt_b)
+            restored_entries += counts.0
+            restored_bytes += counts.1
+            if counts.0 > 0 { dirty_bits |= bit }
         }
-        restored_entries += counts.0
-        restored_bytes += counts.1
         gi += 1
+    }
+    if dirty_bits != 0 {
+        std.sync.Shared.with(st.dirty_gates) { a => { let _ = a.fetch_or(dirty_bits, .Release) } }
+    }
+    if mask != 0 {
+        std.sync.Shared.with(st.flushing_gates) { a => { let _ = a.fetch_and(~mask, .Release) } }
     }
     std.sync.Shared.with_mutex(st.cap) { mut c =>
         c.dirty_entries += restored_entries
@@ -224,16 +257,44 @@ priv fn fl_restore_slice(st: ChunkState) -> () needs { std.sys.Clock } {
     locked = false
 }
 
+/// Releases the shared buffer of one upload job.
+priv fn fl_release_upload_job(move job: fl_UploadJob) {
+    let fl_UploadJob { chunk_idx: _, seq: _, buf } = move job
+    std.sync.Shared.release(move buf)
+}
+
+/// Releases every job's shared buffer and consumes the job list.
+priv fn fl_release_upload_jobs(move jobs: Vec<fl_UploadJob>) {
+    jobs.drain_with { move job => fl_release_upload_job(move job) }
+}
+
+/// Releases every bucket's job list and consumes the bucket vector.
+priv fn fl_release_upload_buckets(move buckets: Vec<Vec<fl_UploadJob>>) {
+    buckets.drain_with { move list => fl_release_upload_jobs(move list) }
+}
+
+/// Appends one upload job to bucket `bucket` of a linear bucket vector.
+priv fn fl_bucket_push(mut buckets: Vec<Vec<fl_UploadJob>>, bucket: u64, move job: fl_UploadJob) {
+    let list = std.mem.replace(mut buckets[bucket], Vec.new_linear<fl_UploadJob>())
+    list.push_linear(move job)
+    let old = std.mem.replace(mut buckets[bucket], move list)
+    fl_release_upload_jobs(move old)
+}
+
 priv fn fl_upload_worker(move arg: fl_UploadArg) -> fl_UploadResult needs { base.Outbound, bs3blk.BootClock, std.sys.Clock, std.sys.Random } {
     let fl_UploadArg { store, lease, abort, vol_uuid, epoch, chunk_bytes, jobs } = move arg
     defer std.sync.Shared.release_with(move store, { move s => Store.close(move s) })
     defer RwLease.close(move lease)
     defer std.sync.Shared.release_atomic(move abort)
+    defer fl_release_upload_jobs(move jobs)
     let results: Vec<(u64, ChunkId)> = []
     let ok = true
     let errno: i32 = 0
     let msg = ""
-    for job in jobs {
+    let ji: u64 = 0
+    while ji < jobs.len_linear() {
+        let chunk_idx = jobs.view_linear()[ji].chunk_idx
+        let seq = jobs.view_linear()[ji].seq
         if ok {
             let pre: Result<u64, BlkErr> = try {
                 if (std.sync.Shared.with(abort) { a => a.load(.Acquire) }) || lease.is_fenced() {
@@ -257,22 +318,24 @@ priv fn fl_upload_worker(move arg: fl_UploadArg) -> fl_UploadResult needs { base
             match pre {
                 .Ok(timeout_ms) => {
                     let res: Result<ChunkId, BlkErr> = std.sync.Shared.with(store) { s =>
-                        try {
-                            Result.Ok(put_immutable_chunk(
-                                s,
-                                vol_uuid,
-                                epoch,
-                                job.seq,
-                                job.buf.view_of(),
-                                chunk_bytes,
-                                timeout_ms,
-                            )?)
-                        } catch {
-                            e => Result.Err(e),
+                        std.sync.Shared.with(jobs.view_linear()[ji].buf) { bytes =>
+                            try {
+                                Result.Ok(put_immutable_chunk(
+                                    s,
+                                    vol_uuid,
+                                    epoch,
+                                    seq,
+                                    bytes.view_of(),
+                                    chunk_bytes,
+                                    timeout_ms,
+                                )?)
+                            } catch {
+                                e => Result.Err(e),
+                            }
                         }
                     }
                     match res {
-                        .Ok(cid) => results.push((job.chunk_idx, cid)),
+                        .Ok(cid) => results.push((chunk_idx, cid)),
                         .Err(e) => {
                             ok = false
                             errno = if e.errno == 0 { EIO } else { e.errno }
@@ -289,6 +352,7 @@ priv fn fl_upload_worker(move arg: fl_UploadArg) -> fl_UploadResult needs { base
                 },
             }
         }
+        ji += 1
     }
     fl_UploadResult { ok, errno, msg, results }
 }
@@ -298,59 +362,98 @@ priv fn fl_upload_jobs(
     lease: RwLease,
     vol_uuid: Uuid128,
     epoch: u64,
-    mut jobs: Map<u64, Vec<fl_UploadJob>>,
+    move jobs: Vec<Vec<fl_UploadJob>>,
 ) -> Map<u64, ChunkId> needs { base.Outbound, bs3blk.BootClock, std.sys.Clock, std.sys.Random, std.sys.Threads } fails { BlkErr } {
+    let buckets = move jobs
+    let nonempty: u64 = 0
+    let inline_idx: u64 = 16
+    let bi: u64 = 0
+    while bi < buckets.len_linear() {
+        if buckets.view_linear()[bi].len_linear() > 0 {
+            if inline_idx == 16 { inline_idx = bi }
+            nonempty += 1
+        }
+        bi += 1
+    }
+    if nonempty == 0 {
+        fl_release_upload_buckets(move buckets)
+        return Map.new()
+    }
     let threads = Vec.new_linear<std.sys.Thread<fl_UploadResult>>()
     let abort = std.sync.Shared.new_atomic<bool>(false)
     defer std.sync.Shared.release_atomic(move abort)
     let spawn_failed = false
-    let bi: u64 = 0
-    while bi < 16 {
-        let list_opt = jobs.remove(bi)
-        if list_opt is .Some(list) {
-            if !list.is_empty() {
-                let arg = fl_UploadArg {
-                    store: std.sync.Shared.share(st.store),
-                    lease: RwLease.clone_handle(lease),
-                    abort: std.sync.Shared.share(abort),
-                    vol_uuid,
-                    epoch,
-                    chunk_bytes: st.chunk_bytes,
-                    jobs: list,
-                }
-                let spawned = std.sys.Thread.spawn(
-                    arg,
-                    .{ stack_bytes: .Some(1_048_576) },
-                    { move a => fl_upload_worker(move a) },
-                )
-                match spawned {
-                    .Ok(t) => threads.push_linear(t),
-                    .Err(e) => {
-                        let failed_arg = e.arg
-                        let fl_UploadArg {
-                            store: failed_store,
-                            lease: failed_lease,
-                            abort: failed_abort,
-                            vol_uuid: _,
-                            epoch: _,
-                            chunk_bytes: _,
-                            jobs: _,
-                        } = move failed_arg
-                        std.sync.Shared.with(failed_abort) { a => a.store(true, .Release) }
-                        std.sync.Shared.release_atomic(move failed_abort)
-                        RwLease.close(move failed_lease)
-                        std.sync.Shared.release_with(move failed_store, { move s => Store.close(move s) })
-                        spawn_failed = true
-                    },
-                }
+    let inline_jobs = Vec.new_linear<fl_UploadJob>()
+    while buckets.len_linear() > 0 {
+        let cur = buckets.len_linear() - 1
+        let .Ok(list) = try buckets.pop_linear() else { break }
+        if list.len_linear() == 0 {
+            fl_release_upload_jobs(move list)
+        } else if cur == inline_idx {
+            let old = std.mem.replace(mut inline_jobs, move list)
+            fl_release_upload_jobs(move old)
+        } else {
+            let arg = fl_UploadArg {
+                store: std.sync.Shared.share(st.store),
+                lease: RwLease.clone_handle(lease),
+                abort: std.sync.Shared.share(abort),
+                vol_uuid,
+                epoch,
+                chunk_bytes: st.chunk_bytes,
+                jobs: move list,
+            }
+            let spawned = std.sys.Thread.spawn(
+                arg,
+                .{ stack_bytes: .Some(1_048_576) },
+                { move a => fl_upload_worker(move a) },
+            )
+            match spawned {
+                .Ok(t) => threads.push_linear(t),
+                .Err(e) => {
+                    let failed_arg = e.arg
+                    let fl_UploadArg {
+                        store: failed_store,
+                        lease: failed_lease,
+                        abort: failed_abort,
+                        vol_uuid: _,
+                        epoch: _,
+                        chunk_bytes: _,
+                        jobs: failed_jobs,
+                    } = move failed_arg
+                    fl_release_upload_jobs(move failed_jobs)
+                    std.sync.Shared.with(failed_abort) { a => a.store(true, .Release) }
+                    std.sync.Shared.release_atomic(move failed_abort)
+                    RwLease.close(move failed_lease)
+                    std.sync.Shared.release_with(move failed_store, { move s => Store.close(move s) })
+                    spawn_failed = true
+                },
             }
         }
-        bi += 1
     }
+    fl_release_upload_buckets(move buckets)
+    // Run the inline bucket on the calling thread after spawning the rest.
     let cids: Map<u64, ChunkId> = Map.new()
     let ok_all = true
     let first_errno: i32 = 0
     let first_msg = ""
+    let inline_arg = fl_UploadArg {
+        store: std.sync.Shared.share(st.store),
+        lease: RwLease.clone_handle(lease),
+        abort: std.sync.Shared.share(abort),
+        vol_uuid,
+        epoch,
+        chunk_bytes: st.chunk_bytes,
+        jobs: move inline_jobs,
+    }
+    let r = fl_upload_worker(move inline_arg)
+    if !r.ok && ok_all {
+        ok_all = false
+        first_errno = r.errno
+        first_msg = r.msg.clone()
+    }
+    for pair in r.results {
+        cids.insert(pair.0, pair.1)
+    }
     while threads.len_linear() > 0 {
         let popped: Result<std.sys.Thread<fl_UploadResult>, std.NotFound> = try {
             Result.Ok(threads.pop_linear()?)
@@ -396,26 +499,26 @@ priv fn fl_committed_meta(st: ChunkState) -> fl_MetaSnap {
 }
 
 priv fn fl_all_zero(buf: [u8]) -> bool {
+    let n = buf.len()
+    let words = n / 8
     let i: u64 = 0
-    while i < buf.len() {
-        if buf[i] != 0 { return false }
+    while i < words {
+        if std.bytes.load_u64_le(buf, i * 8) != 0 { return false }
         i += 1
+    }
+    let j: u64 = words * 8
+    while j < n {
+        if buf[j] != 0 { return false }
+        j += 1
     }
     true
 }
 
-priv fn fl_read_flushing_clone(st: ChunkState, chunk_idx: u64) -> Option<Vec<u8>> {
+priv fn fl_read_flushing_shared(st: ChunkState, chunk_idx: u64) -> Option<std.sync.Shared<Vec<u8>>> {
     let gidx = st_gate_index(chunk_idx)
     std.sync.Shared.with_mutex(st.gates[gidx]) { mut b =>
         match st_flushing_find(b.flushing.view_linear(), chunk_idx) {
-            .Some(fi) => match st_flushing_share_data(b.flushing.view_linear(), fi) {
-                .Some(handle) => {
-                    let out = std.sync.Shared.with(handle) { bytes => bytes.clone() }
-                    std.sync.Shared.release(move handle)
-                    Option.Some(out)
-                },
-                .None => Option.None,
-            },
+            .Some(fi) => st_flushing_share_data(b.flushing.view_linear(), fi),
             .None => Option.None,
         }
     }
@@ -436,7 +539,12 @@ priv fn fl_commit_slice(st: ChunkState, slice: st_Slice) -> fl_SliceCommit needs
     let expected_base_root = meta.base_root_key.clone()
     let expected_size_bytes = head.size_bytes
     let expected_wal_tail_len = meta.wal_tail.len()
-    let jobs_by_bucket: Map<u64, Vec<fl_UploadJob>> = Map.new()
+    let jobs_by_bucket = Vec.new_linear<Vec<fl_UploadJob>>()
+    let bi: u64 = 0
+    while bi < 16 {
+        jobs_by_bucket.push_linear(Vec.new_linear<fl_UploadJob>())
+        bi += 1
+    }
     let next_seq: u64 = meta.next_chunk_seq
     let uploaded_flags_base: Vec<fl_WalBuild> = []
     // Per-item mapping: chunk_idx plus allocated seq (0 means trim/zero).
@@ -444,20 +552,25 @@ priv fn fl_commit_slice(st: ChunkState, slice: st_Slice) -> fl_SliceCommit needs
     while idx < slice.items.len() {
         let it = slice.items[idx]
         if it.is_data {
-            let buf_opt = fl_read_flushing_clone(st, it.chunk_idx)
+            let buf_opt = fl_read_flushing_shared(st, it.chunk_idx)
             let .Some(buf) = buf_opt else {
+                fl_release_upload_buckets(move jobs_by_bucket)
                 fail BlkErr { errno: EIO, msg: "flushing chunk entry missing during upload" }
             }
-            if fl_all_zero(buf.view_of()) {
+            let is_zero = std.sync.Shared.with(buf) { bytes => fl_all_zero(bytes.view_of()) }
+            if is_zero {
+                std.sync.Shared.release(move buf)
                 uploaded_flags_base.push(fl_WalBuild { chunk_idx: it.chunk_idx, has_upload: false, seq: 0 })
             } else {
                 if next_seq == std.u64.MAX {
+                    std.sync.Shared.release(move buf)
+                    fl_release_upload_buckets(move jobs_by_bucket)
                     fail BlkErr { errno: EIO, msg: "next_chunk_seq overflow" }
                 }
                 let seq = next_seq
                 next_seq += 1
                 let bucket = idx % 16
-                jobs_by_bucket.push_entry(bucket, fl_UploadJob { chunk_idx: it.chunk_idx, seq, buf: move buf })
+                fl_bucket_push(mut jobs_by_bucket, bucket, fl_UploadJob { chunk_idx: it.chunk_idx, seq, buf: move buf })
                 uploaded_flags_base.push(fl_WalBuild { chunk_idx: it.chunk_idx, has_upload: true, seq })
             }
         } else {
@@ -466,8 +579,11 @@ priv fn fl_commit_slice(st: ChunkState, slice: st_Slice) -> fl_SliceCommit needs
         idx += 1
     }
     let cids = match st.lease {
-        .Some(l) => fl_upload_jobs(st, l, st.vol_uuid, head.epoch, mut jobs_by_bucket)?,
-        .None => fail BlkErr { errno: EIO, msg: "flush requires an RW lease" },
+        .Some(l) => fl_upload_jobs(st, l, st.vol_uuid, head.epoch, move jobs_by_bucket)?,
+        .None => {
+            fl_release_upload_buckets(move jobs_by_bucket)
+            fail BlkErr { errno: EIO, msg: "flush requires an RW lease" }
+        },
     }
     st_lease_check(st)?
     let wal_entries: Vec<WalEntry> = []
@@ -615,10 +731,14 @@ priv fn fl_cache_uploaded(st: ChunkState, wal_entries: Vec<WalEntry>) needs { st
     while i < wal_entries.len() {
         let e = wal_entries[i]
         if !e.chunk_id.is_zero() {
-            if fl_read_flushing_clone(st, e.chunk_idx) is .Some(buf) {
-                let nb = buf.clone()
-                let _ = st_nvme_put(st, e.chunk_id, nb)
-                let _ = st.ram_cache.put(e.chunk_id, buf)
+            match fl_read_flushing_shared(st, e.chunk_idx) {
+                .Some(handle) => {
+                    std.sync.Shared.with(handle) { bytes =>
+                        let _ = st_nvme_put_view(st, e.chunk_id, bytes.view_of())
+                    }
+                    let _ = st.ram_cache.put_shared(e.chunk_id, move handle)
+                },
+                .None => (),
             }
         }
         i += 1

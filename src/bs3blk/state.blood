@@ -61,17 +61,16 @@ priv struct st_Slice {
     seq: u64
 }
 
-/// Readers-writer lock state (writer-fair, short critical sections only).
-@derive(Copy)
-priv struct st_RwState {
-    readers: u64
-    writer: bool
-    waiting_writers: u64
-}
+/// Bit-packed `st_RwLock` layout: bits 0..31 active readers, bit 62 active
+/// writer, bits 32..61 waiting writers.
+priv const ST_RW_READER_MASK: u64 = 0xFFFF_FFFF
+priv const ST_RW_WRITER_BIT: u64 = 1 << 62
+priv const ST_RW_WAITER_ONE: u64 = 1 << 32
+priv const ST_RW_WAITER_MASK: u64 = 0x3FFF_FFFF << 32
 
-/// Writer-fair readers-writer lock over a shared mutex-guarded state.
+/// Writer-fair readers-writer lock over one atomic packed state word.
 priv struct st_RwLock {
-    state: std.sync.Shared<std.sync.Mutex<st_RwState>>
+    state: std.sync.Shared<std.sync.Atomic<u64>>
 }
 
 /// Atomic capacity-admission and sequence anchors (leaf lock).
@@ -162,11 +161,13 @@ pub struct ChunkState {
     max_dirty_bytes: u64
     lease: Option<RwLease>
     ram_cache: RamCache
-    nvme_cache: std.sync.Shared<std.sync.Mutex<Option<NvmeCache>>>
+    nvme_cache: std.sync.Shared<Option<NvmeCache>>
     size_bytes: std.sync.Shared<std.sync.Atomic<u64>>
     flush_mu: std.sync.Shared<std.sync.Mutex<()>>
     mutate_rwlock: st_RwLock
     gates: Vec<std.sync.Shared<std.sync.Mutex<st_GateBucket>>>
+    dirty_gates: std.sync.Shared<std.sync.Atomic<u64>>
+    flushing_gates: std.sync.Shared<std.sync.Atomic<u64>>
     committed: std.sync.Shared<std.sync.Mutex<st_Committed>>
     cap: std.sync.Shared<std.sync.Mutex<st_Cap>>
 }
@@ -176,8 +177,7 @@ pub struct ChunkState {
 // ---------------------------------------------------------------------------
 
 priv fn st_rwlock_new() -> st_RwLock {
-    let state = st_RwState { readers: 0, writer: false, waiting_writers: 0 }
-    st_RwLock { state: std.sync.Shared.new_mutex<st_RwState>(move state) }
+    st_RwLock { state: std.sync.Shared.new_atomic<u64>(0) }
 }
 
 priv fn st_rwlock_clone(l: st_RwLock) -> st_RwLock {
@@ -186,49 +186,66 @@ priv fn st_rwlock_clone(l: st_RwLock) -> st_RwLock {
 
 priv fn st_rwlock_close(move l: st_RwLock) {
     let st_RwLock { state } = move l
-    std.sync.Shared.release_mutex(move state)
+    std.sync.Shared.release_atomic(move state)
 }
 
 priv fn st_rw_read_lock(l: st_RwLock) -> () needs { std.sys.Clock } {
+    let spins: u64 = 0
     loop {
-        let got = std.sync.Shared.with_mutex(l.state) { mut s =>
-            if !s.writer && s.waiting_writers == 0 {
-                s.readers += 1
-                true
+        let got = std.sync.Shared.with(l.state) { a =>
+            let cur = a.load(.Acquire)
+            if (cur & (ST_RW_WRITER_BIT | ST_RW_WAITER_MASK)) == 0
+                && (cur & ST_RW_READER_MASK) < ST_RW_READER_MASK {
+                let (_, ok) = a.compare_exchange(cur, cur + 1, .Acquire, .Relaxed)
+                ok
             } else {
                 false
             }
         }
         if got { return }
-        std.sys.Clock.sleep(std.time.millis(1))
+        if spins < 64 {
+            spins += 1
+        } else {
+            std.sys.Clock.sleep(std.time.millis(1))
+        }
     }
 }
 
 priv fn st_rw_read_unlock(l: st_RwLock) {
-    std.sync.Shared.with_mutex(l.state) { mut s =>
-        if s.readers > 0 { s.readers -= 1 }
+    std.sync.Shared.with(l.state) { a =>
+        let _ = a.fetch_sub(1u64, .Release)
     }
 }
 
 priv fn st_rw_write_lock(l: st_RwLock) -> () needs { std.sys.Clock } {
-    std.sync.Shared.with_mutex(l.state) { mut s => s.waiting_writers += 1 }
+    std.sync.Shared.with(l.state) { a =>
+        let _ = a.fetch_add(ST_RW_WAITER_ONE, .AcqRel)
+    }
+    let spins: u64 = 0
     loop {
-        let got = std.sync.Shared.with_mutex(l.state) { mut s =>
-            if !s.writer && s.readers == 0 {
-                if s.waiting_writers > 0 { s.waiting_writers -= 1 }
-                s.writer = true
-                true
+        let got = std.sync.Shared.with(l.state) { a =>
+            let cur = a.load(.Acquire)
+            if (cur & (ST_RW_WRITER_BIT | ST_RW_READER_MASK)) == 0 {
+                let next = (cur - ST_RW_WAITER_ONE) | ST_RW_WRITER_BIT
+                let (_, ok) = a.compare_exchange(cur, next, .AcqRel, .Relaxed)
+                ok
             } else {
                 false
             }
         }
         if got { return }
-        std.sys.Clock.sleep(std.time.millis(1))
+        if spins < 64 {
+            spins += 1
+        } else {
+            std.sys.Clock.sleep(std.time.millis(1))
+        }
     }
 }
 
 priv fn st_rw_write_unlock(l: st_RwLock) {
-    std.sync.Shared.with_mutex(l.state) { mut s => s.writer = false }
+    std.sync.Shared.with(l.state) { a =>
+        let _ = a.fetch_sub(ST_RW_WRITER_BIT, .Release)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -536,6 +553,8 @@ pub fn open_chunk_state_rw(
         flush_mu: std.sync.Shared.new_mutex<()>(()),
         mutate_rwlock: st_rwlock_new(),
         gates: st_build_gates(),
+        dirty_gates: std.sync.Shared.new_atomic<u64>(0),
+        flushing_gates: std.sync.Shared.new_atomic<u64>(0),
         committed: std.sync.Shared.new_mutex<st_Committed>(move committed_state),
         cap: std.sync.Shared.new_mutex<st_Cap>(move cap_state),
     }
@@ -643,6 +662,8 @@ pub fn open_chunk_state_ro(
         flush_mu: std.sync.Shared.new_mutex<()>(()),
         mutate_rwlock: st_rwlock_new(),
         gates: st_build_gates(),
+        dirty_gates: std.sync.Shared.new_atomic<u64>(0),
+        flushing_gates: std.sync.Shared.new_atomic<u64>(0),
         committed: std.sync.Shared.new_mutex<st_Committed>(move committed_state),
         cap: std.sync.Shared.new_mutex<st_Cap>(move cap_state),
     }
@@ -674,14 +695,16 @@ pub fn ChunkState.clone_handle(st: ChunkState) -> ChunkState {
         flush_mu: std.sync.Shared.share(st.flush_mu),
         mutate_rwlock: st_rwlock_clone(st.mutate_rwlock),
         gates,
+        dirty_gates: std.sync.Shared.share(st.dirty_gates),
+        flushing_gates: std.sync.Shared.share(st.flushing_gates),
         committed: std.sync.Shared.share(st.committed),
         cap: std.sync.Shared.share(st.cap),
     }
     st2
 }
 
-priv fn st_nvme_slot_close(move s: std.sync.Shared<std.sync.Mutex<Option<NvmeCache>>>) -> () needs { std.sys.Fs } {
-    std.sync.Shared.release_mutex_with(move s, { move opt =>
+priv fn st_nvme_slot_close(move s: std.sync.Shared<Option<NvmeCache>>) -> () needs { std.sys.Fs } {
+    std.sync.Shared.release_with(move s, { move opt =>
         match move opt {
             .Some(x) => NvmeCache.close(move x),
             .None => (),
@@ -689,8 +712,14 @@ priv fn st_nvme_slot_close(move s: std.sync.Shared<std.sync.Mutex<Option<NvmeCac
     })
 }
 
-priv fn st_nvme_slot_new(move c: Option<NvmeCache>) -> std.sync.Shared<std.sync.Mutex<Option<NvmeCache>>> {
-    std.sync.Shared.new_mutex<Option<NvmeCache>>(move c)
+priv fn st_nvme_slot_new(move c: Option<NvmeCache>) -> std.sync.Shared<Option<NvmeCache>> {
+    std.sync.Shared.new<Option<NvmeCache>>(move c)
+}
+
+/// Publishes gate `gidx` as holding at least one dirty entry.
+priv fn st_mark_dirty_gate(st: ChunkState, gidx: u64) {
+    let bit = 1u64 << gidx
+    std.sync.Shared.with(st.dirty_gates) { a => { let _ = a.fetch_or(bit, .Release) } }
 }
 
 /// Releases one handle to the chunk state, closing handles at the last reference.
@@ -708,6 +737,8 @@ pub fn ChunkState.close(move st: ChunkState) -> () needs { std.sys.Fs } {
         flush_mu,
         mutate_rwlock,
         gates,
+        dirty_gates,
+        flushing_gates,
         committed,
         cap,
     } = move st
@@ -719,6 +750,8 @@ pub fn ChunkState.close(move st: ChunkState) -> () needs { std.sys.Fs } {
     RamCache.close(move ram_cache)
     st_rwlock_close(move mutate_rwlock)
     std.sync.Shared.release_atomic(move size_bytes)
+    std.sync.Shared.release_atomic(move dirty_gates)
+    std.sync.Shared.release_atomic(move flushing_gates)
     std.sync.Shared.release_mutex(move flush_mu)
     std.sync.Shared.release_mutex(move committed)
     std.sync.Shared.release_mutex(move cap)
@@ -791,50 +824,43 @@ priv fn st_bump_dirty_seq(st: ChunkState) -> u64 {
 // ---------------------------------------------------------------------------
 
 priv fn st_nvme_get(st: ChunkState, cid: ChunkId, cb: u32) -> Option<Vec<u8>> needs { std.sys.Fs } {
-    std.sync.Shared.with_mutex(st.nvme_cache) { mut slot =>
-        let taken: Option<NvmeCache> = std.mem.replace(mut slot, .None)
-        let .Some(c) = move taken else { return Option.None }
-        let got = NvmeCache.get(c, cid, cb)
-        let old = std.mem.replace(mut slot, .Some(move c))
-        match move old {
-            .Some(x) => NvmeCache.close(move x),
-            .None => (),
+    std.sync.Shared.with(st.nvme_cache) { opt =>
+        match opt {
+            .Some(c) => NvmeCache.get(c, cid, cb),
+            .None => Option.None,
         }
-        got
     }
 }
 
-priv fn st_nvme_put(st: ChunkState, cid: ChunkId, data: Vec<u8>) -> Result<bool, BlkErr> needs { std.sys.Fs, std.sys.Random } {
-    std.sync.Shared.with_mutex(st.nvme_cache) { mut slot =>
-        let taken: Option<NvmeCache> = std.mem.replace(mut slot, .None)
-        let .Some(c) = move taken else { return Result.Ok(false) }
-        let res: Result<bool, BlkErr> = try {
-            Result.Ok(NvmeCache.put(c, cid, data)?)
-        } catch {
-            e => Result.Err(e),
+priv fn st_nvme_put_view(st: ChunkState, cid: ChunkId, data: [u8]) -> Result<bool, BlkErr> needs { std.sys.Fs, std.sys.Random } {
+    std.sync.Shared.with(st.nvme_cache) { opt =>
+        match opt {
+            .Some(c) => try {
+                Result.Ok(NvmeCache.put_view(c, cid, data)?)
+            } catch {
+                e => Result.Err(e),
+            },
+            .None => Result.Ok(false),
         }
-        let old = std.mem.replace(mut slot, .Some(move c))
-        match move old {
-            .Some(x) => NvmeCache.close(move x),
-            .None => (),
-        }
-        res
     }
 }
 
-priv fn st_fetch_chunk(
+priv fn st_fetch_chunk_shared(
     st: ChunkState,
     cid: ChunkId,
-) -> Vec<u8> needs { base.Outbound, bs3blk.BootClock, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { BlkErr } {
-    let hit = st.ram_cache.get(cid, st.chunk_bytes)
-    if hit is .Some(buf) { return buf }
+) -> std.sync.Shared<Vec<u8>> needs { base.Outbound, bs3blk.BootClock, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { BlkErr } {
+    let ram_hit = st.ram_cache.get_shared(cid, st.chunk_bytes)
+    match move ram_hit {
+        .Some(shared) => return shared,
+        .None => (),
+    }
     let cb = st.chunk_bytes
     let nv_hit = st_nvme_get(st, cid, cb)
     match move nv_hit {
         .Some(nbuf) => {
-            let copy = nbuf.clone()
-            let _ = st.ram_cache.put(cid, copy)
-            return nbuf
+            let shared = std.sync.Shared.new<Vec<u8>>(move nbuf)
+            let _ = st.ram_cache.put_shared(cid, std.sync.Shared.share(shared))
+            return shared
         },
         .None => (),
     }
@@ -846,10 +872,80 @@ priv fn st_fetch_chunk(
         }
     }
     let buf = buf_res?
-    let copy = buf.clone()
-    let _ = st_nvme_put(st, cid, copy)
-    let _ = st.ram_cache.put(cid, buf.clone())
-    buf
+    let shared = std.sync.Shared.new<Vec<u8>>(move buf)
+    std.sync.Shared.with(shared) { bytes =>
+        let _ = st_nvme_put_view(st, cid, bytes.view_of())
+    }
+    let _ = st.ram_cache.put_shared(cid, std.sync.Shared.share(shared))
+    shared
+}
+
+priv fn st_fetch_chunk_owned(
+    st: ChunkState,
+    cid: ChunkId,
+) -> Vec<u8> needs { base.Outbound, bs3blk.BootClock, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { BlkErr } {
+    let shared = st_fetch_chunk_shared(st, cid)?
+    st_shared_vec_into_vec(move shared)
+}
+
+/// Result of the single-chunk gate lookup in `ChunkState.read`.
+priv enum st_ReadGate {
+    Bytes { bytes: Vec<u8> }
+    Zero
+    Shared { handle: std.sync.Shared<Vec<u8>> }
+    Absent
+}
+
+/// Single-chunk read: copies only the requested slice and never pre-zeroes or
+/// clones a full chunk.
+priv fn st_read_one_chunk(
+    st: ChunkState,
+    chunk_idx: u64,
+    chunk_off: u64,
+    len: u64,
+) -> Vec<u8> needs { base.Outbound, bs3blk.BootClock, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { BlkErr } {
+    let gidx = st_gate_index(chunk_idx)
+    let gate_res = std.sync.Shared.with_mutex(st.gates[gidx]) { mut b =>
+        match b.dirty.get_view(chunk_idx) {
+            .Some(.Data { buf, gen: _ }) => {
+                let bytes = buf.view_of()[chunk_off..chunk_off + len].to_vec()
+                st_ReadGate.Bytes { bytes }
+            },
+            .Some(.Trim { gen: _ }) => st_ReadGate.Zero,
+            .None => match st_flushing_find(b.flushing.view_linear(), chunk_idx) {
+                .Some(fi) => match st_flushing_share_data(b.flushing.view_linear(), fi) {
+                    .Some(handle) => st_ReadGate.Shared { handle },
+                    .None => st_ReadGate.Zero,
+                },
+                .None => st_ReadGate.Absent,
+            },
+        }
+    }
+    match move gate_res {
+        .Bytes { bytes } => bytes,
+        .Zero => Vec.zeroed_u8(len),
+        .Shared { handle } => {
+            let out = std.sync.Shared.with(handle) { bytes =>
+                bytes.view_of()[chunk_off..chunk_off + len].to_vec()
+            }
+            std.sync.Shared.release(move handle)
+            out
+        },
+        .Absent => {
+            let cid_opt = st_committed_lookup(st, chunk_idx)?
+            match cid_opt {
+                .Some(cid) => {
+                    let handle = st_fetch_chunk_shared(st, cid)?
+                    let out = std.sync.Shared.with(handle) { bytes =>
+                        bytes.view_of()[chunk_off..chunk_off + len].to_vec()
+                    }
+                    std.sync.Shared.release(move handle)
+                    out
+                },
+                .None => Vec.zeroed_u8(len),
+            }
+        },
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -868,6 +964,14 @@ pub fn ChunkState.read(st: ChunkState, off: u64, len: u64) -> Vec<u8> needs { ba
     let size = st_current_size(st)
     validate_io_range(size, off, len)?
     let cb = st.chunk_bytes.to_u64()
+    let first_chunk = off / cb
+    let last_chunk = (off + len - 1) / cb
+    if first_chunk == last_chunk {
+        let chunk_off = off % cb
+        let out = st_read_one_chunk(st, first_chunk, chunk_off, len)?
+        if !st.read_only { st_lease_check(st)? }
+        return out
+    }
     let out = Vec.zeroed_u8(len)
     let pos: u64 = 0
     while pos < len {
@@ -875,7 +979,6 @@ pub fn ChunkState.read(st: ChunkState, off: u64, len: u64) -> Vec<u8> needs { ba
         let chunk_idx = abs / cb
         let chunk_off = abs % cb
         let step = std.num.min(len - pos, cb - chunk_off)
-        let chunk_end = chunk_off + step
         let gidx = st_gate_index(chunk_idx)
         let hit: (bool, Option<std.sync.Shared<Vec<u8>>>) = std.sync.Shared.with_mutex(st.gates[gidx]) { mut b =>
             match b.dirty.get_view(chunk_idx) {
@@ -905,12 +1008,14 @@ pub fn ChunkState.read(st: ChunkState, off: u64, len: u64) -> Vec<u8> needs { ba
             },
             .None => (),
         }
-        let _ = chunk_end
         if !handled {
             let cid_opt = st_committed_lookup(st, chunk_idx)?
             if cid_opt is .Some(cid) {
-                let buf = st_fetch_chunk(st, cid)?
-                std.Vec.copy_from_slice(mut out, pos, buf.view_of(), chunk_off, step)
+                let handle = st_fetch_chunk_shared(st, cid)?
+                std.sync.Shared.with(handle) { bytes =>
+                    std.Vec.copy_from_slice(mut out, pos, bytes.view_of(), chunk_off, step)
+                }
+                std.sync.Shared.release(move handle)
             }
         }
         pos += step
@@ -960,6 +1065,7 @@ priv fn st_write_full_chunk(
             if adm.admitted {
                 if std.mem.replace(mut buf_slot, .None) is .Some(buf) {
                     b.dirty.insert(chunk_idx, st_DirtyEntry.Data { buf: move buf, gen: adm.gen })
+                    st_mark_dirty_gate(st, gidx)
                 }
                 true
             } else {
@@ -1012,6 +1118,7 @@ priv fn st_trim_full_chunk(
             let adm = st_cap_admit(st, added_entries, added_bytes, freed_bytes)
             if adm.admitted {
                 b.dirty.insert(chunk_idx, st_DirtyEntry.Trim { gen: adm.gen })
+                st_mark_dirty_gate(st, gidx)
                 true
             } else {
                 batch_seq = adm.batch_seq
@@ -1103,6 +1210,7 @@ priv fn st_rmw_chunk(
                         }
                         if std.mem.replace(mut patched_slot, .None) is .Some(buf) {
                             b.dirty.insert(chunk_idx, st_DirtyEntry.Data { buf: move buf, gen: adm.gen })
+                            st_mark_dirty_gate(st, gidx)
                         }
                         expected_slot = .None
                         return st_RmwAction.Done
@@ -1118,17 +1226,20 @@ priv fn st_rmw_chunk(
                     let ng = st_cap_next_gen(st)
                     let _ = old_gen
                     b.dirty.insert(chunk_idx, st_DirtyEntry.Data { buf: move buf, gen: ng })
+                    st_mark_dirty_gate(st, gidx)
                     return st_RmwAction.Done
                 },
                 .Some(st_DirtyEntry.Trim { gen: old_gen }) => {
                     let adm = st_cap_admit(st, 0, cb, 0)
                     if !adm.admitted {
                         b.dirty.insert(chunk_idx, st_DirtyEntry.Trim { gen: old_gen })
+                        st_mark_dirty_gate(st, gidx)
                         return st_RmwAction.Flush { seq: adm.batch_seq }
                     }
                     let buf = Vec.zeroed_u8(cb)
                     st_apply_patch(mut buf, chunk_off, chunk_end, src, src_off, zero)
                     b.dirty.insert(chunk_idx, st_DirtyEntry.Data { buf: move buf, gen: adm.gen })
+                    st_mark_dirty_gate(st, gidx)
                     return st_RmwAction.Done
                 },
                 .None => (),
@@ -1148,6 +1259,7 @@ priv fn st_rmw_chunk(
                             }
                             st_apply_patch(mut out, chunk_off, chunk_end, src, src_off, zero)
                             b.dirty.insert(chunk_idx, st_DirtyEntry.Data { buf: move out, gen: adm.gen })
+                            st_mark_dirty_gate(st, gidx)
                             return st_RmwAction.Done
                         },
                         .None => {
@@ -1158,6 +1270,7 @@ priv fn st_rmw_chunk(
                             let out = Vec.zeroed_u8(cb)
                             st_apply_patch(mut out, chunk_off, chunk_end, src, src_off, zero)
                             b.dirty.insert(chunk_idx, st_DirtyEntry.Data { buf: move out, gen: adm.gen })
+                            st_mark_dirty_gate(st, gidx)
                             return st_RmwAction.Done
                         },
                     }
@@ -1181,6 +1294,7 @@ priv fn st_rmw_chunk(
                             let out = Vec.zeroed_u8(cb)
                             st_apply_patch(mut out, chunk_off, chunk_end, src, src_off, zero)
                             b.dirty.insert(chunk_idx, st_DirtyEntry.Data { buf: move out, gen: adm.gen })
+                            st_mark_dirty_gate(st, gidx)
                             st_RmwAction.Done
                         },
                         .Some(cid) => st_RmwAction.Fetch { cid },
@@ -1235,7 +1349,7 @@ priv fn st_rmw_chunk(
             .Fetch { cid } => {
                 st_rw_read_unlock(st.mutate_rwlock)
                 locked = false
-                let mut_buf = st_fetch_chunk(st, cid)?
+                let mut_buf = st_fetch_chunk_owned(st, cid)?
                 st_apply_patch(mut mut_buf, chunk_off, chunk_end, src, src_off, zero)
                 patched_slot = .Some(move mut_buf)
                 expected_slot = .Some(cid)
@@ -1284,8 +1398,7 @@ pub fn ChunkState.write(st: ChunkState, off: u64, data: [u8], fua: bool) -> () n
         let chunk_end = chunk_off + step
         let is_full = chunk_off == 0 && chunk_end == cb
         if is_full {
-            let buf = Vec.zeroed_u8(cb)
-            std.Vec.copy_from_slice(mut buf, 0, data, pos, cb)
+            let buf = data[pos..pos + cb].to_vec()
             st_write_full_chunk(st, chunk_idx, move buf)?
         } else {
             st_rmw_chunk(st, chunk_idx, chunk_off, chunk_end, data, pos, false)?
