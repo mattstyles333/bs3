@@ -2,8 +2,10 @@ namespace bs3blk
 
 /// Maximum HTTP request header bytes accepted by the metrics exporter.
 priv const bm_HTTP_MAX_HEADER: u64 = 8_192
-/// Per-connection read and write deadline in nanoseconds.
-priv const bm_HTTP_TIMEOUT_NS: u64 = 1_000_000_000
+/// Total per-connection read plus write deadline in milliseconds.
+priv const bm_HTTP_TIMEOUT_MS: u64 = 1_000
+/// Maximum poll slice in milliseconds so `stop` is observed promptly.
+priv const bm_POLL_SLICE_MS: u64 = 100
 /// Listener poll interval in nanoseconds so shutdown is immediate.
 priv const bm_POLL_TIMEOUT_NS: u64 = 100_000_000
 /// Poll token for the listening socket.
@@ -246,7 +248,7 @@ pub fn snapshot_volume_metrics(v: Volume) -> VolumeMetricsSnap needs { bs3blk.Bo
     let ram = RamCache.stats(v.ram_cache)
     let nvme = std.sync.Shared.with(v.state.nvme_cache) { opt =>
         match opt {
-            .Some(c) => NvmeCache.stats(c),
+            .Some(c) => NvmeCache.stats_nonblocking(c),
             .None => bm_empty_nvme_stats(),
         }
     }
@@ -387,6 +389,38 @@ priv fn bm_close_poll(mut p: std.sys.Poller) needs { std.sys.Poll } {
     }
 }
 
+priv fn bm_stop_requested(stop: std.sync.Shared<std.sync.Atomic<bool>>) -> bool {
+    std.sync.Shared.with(stop) { a => a.load(.Acquire) }
+}
+
+priv fn bm_now_ms() -> Option<u64> needs { bs3blk.BootClock } {
+    let res = try boottime_ms()
+    match res {
+        .Ok(ms) => .Some(ms),
+        .Err(_) => .None,
+    }
+}
+
+/// Waits up to one bounded poll slice against an absolute deadline.
+/// Returns `.Some(true)` when ready, `.Some(false)` on a slice timeout, `.None` past deadline.
+priv fn bm_wait_poll(mut poll: std.sys.Poller, deadline_ms: u64) -> Option<bool>
+    needs { bs3blk.BootClock, std.sys.Poll } {
+    let now = match bm_now_ms() {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if now >= deadline_ms { return .None }
+    let remain_ms = deadline_ms - now
+    let slice_ms = if remain_ms > bm_POLL_SLICE_MS { bm_POLL_SLICE_MS } else { remain_ms }
+    let events: Vec<std.sys.PollEvent> = []
+    let waited = try std.sys.Poll.wait(mut poll, mut events, .Some(slice_ms * 1_000_000))
+    let ready = match waited {
+        .Ok(n) => n,
+        .Err(_) => return .None,
+    }
+    .Some(ready > 0)
+}
+
 priv fn bm_header_complete(bs: [u8]) -> bool {
     let n = bs.len()
     if n < 2 { return false }
@@ -499,47 +533,28 @@ priv fn bm_build_response(
     bm_wire_response(404, "Not Found", "Content-Type: text/plain; charset=utf-8\r\n", "not found\n")
 }
 
-priv fn bm_handle_connection(
+priv fn bm_read_request(
     fd_raw: i32,
-    token: str,
-    volume: str,
-    driver: str,
-    vol: Volume,
-    metrics: BlockMetrics,
-) needs { bs3blk.BootClock, std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    defer std.sys.Net.close_quiet(std.os.from_raw(fd_raw))
-    let poll = match try std.sys.Poll.open() {
-        .Ok(p) => p,
-        .Err(_) => return,
-    }
-    let reg = try std.sys.Poll.register(mut poll, fd_raw, std.sys.Token { raw: bm_TOKEN_CONN }, std.sys.Interest.of(.Readable))
-    if reg is .Err(_) {
-        bm_close_poll(mut poll)
-        return
-    }
+    mut poll: std.sys.Poller,
+    deadline_ms: u64,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+) -> (std.bytes.Bytes, bool) needs { bs3blk.BootClock, std.sys.Net, std.sys.Poll } {
     let req = std.bytes.Bytes.new()
-    let events: Vec<std.sys.PollEvent> = []
-    let deadline = std.sys.Clock.now() + bm_HTTP_TIMEOUT_NS
     let complete = false
     let broken = false
     while !complete && !broken {
-        let now = std.sys.Clock.now()
-        if now >= deadline {
+        if bm_stop_requested(stop) {
             broken = true
             break
         }
-        let waited = try std.sys.Poll.wait(mut poll, mut events, .Some(deadline - now))
-        let ready = match waited {
-            .Ok(n) => n,
-            .Err(_) => 0u64,
-        }
-        if ready == 0 {
-            if now >= deadline {
+        let ready = match bm_wait_poll(mut poll, deadline_ms) {
+            .Some(v) => v,
+            .None => {
                 broken = true
                 break
-            }
-            continue
+            },
         }
+        if !ready { continue }
         let room = bm_HTTP_MAX_HEADER - req.len()
         if room == 0 {
             broken = true
@@ -570,47 +585,114 @@ priv fn bm_handle_connection(
             },
         }
     }
-    let head_text = std.text.from_utf8_lossy(req.view_of())
-    let wire = bm_build_response(head_text, complete && !broken, token, volume, driver, vol, metrics)
-    if !wire.is_empty() {
-        let modified = match try std.sys.Poll.modify(mut poll, fd_raw, std.sys.Token { raw: bm_TOKEN_CONN }, std.sys.Interest.of(.Writable)) {
-            .Ok(_) => true,
-            .Err(_) => false,
+    (req, complete && !broken)
+}
+
+priv fn bm_send_response(
+    fd_raw: i32,
+    mut poll: std.sys.Poller,
+    deadline_ms: u64,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+    wire: str,
+) needs { bs3blk.BootClock, std.sys.Net, std.sys.Poll } {
+    let modified = match try std.sys.Poll.modify(mut poll, fd_raw, std.sys.Token { raw: bm_TOKEN_CONN }, std.sys.Interest.of(.Writable)) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+    if !modified { return }
+    let resp = std.bytes.Bytes.new()
+    resp.push_str(wire)
+    let sent: u64 = 0
+    while sent < resp.len() {
+        if bm_stop_requested(stop) { break }
+        let now = match bm_now_ms() {
+            .Some(v) => v,
+            .None => break,
         }
-        if modified {
-            let resp = std.bytes.Bytes.new()
-            resp.push_str(wire)
-            let sent: u64 = 0
-            let send_deadline = std.sys.Clock.now() + bm_HTTP_TIMEOUT_NS
-            while sent < resp.len() {
-                let f = std.os.from_raw(fd_raw)
-                let wrote = try std.sys.Net.send_from(f, resp, sent)
-                let _ = std.os.into_raw(move f)
-                match wrote {
-                    .Ok(0) => break,
-                    .Ok(n) => sent += n,
-                    .Err(e) => {
-                        if !(e.kind is .WouldBlock) {
-                            break
-                        }
-                        let now = std.sys.Clock.now()
-                        if now >= send_deadline {
-                            break
-                        }
-                        let waited = try std.sys.Poll.wait(mut poll, mut events, .Some(send_deadline - now))
-                        let ready = match waited {
-                            .Ok(n) => n,
-                            .Err(_) => 0u64,
-                        }
-                        if ready == 0 {
-                            break
-                        }
-                    },
+        if now >= deadline_ms { break }
+        let f = std.os.from_raw(fd_raw)
+        let wrote = try std.sys.Net.send_from(f, resp, sent)
+        let _ = std.os.into_raw(move f)
+        match wrote {
+            .Ok(0) => break,
+            .Ok(n) => sent += n,
+            .Err(e) => {
+                if !(e.kind is .WouldBlock) { break }
+                match bm_wait_poll(mut poll, deadline_ms) {
+                    .Some(_) => (),
+                    .None => break,
                 }
-            }
+            },
         }
     }
+}
+
+priv fn bm_handle_connection(
+    fd_raw: i32,
+    token: str,
+    volume: str,
+    driver: str,
+    vol: Volume,
+    metrics: BlockMetrics,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+) needs { bs3blk.BootClock, std.sys.Net, std.sys.Poll } {
+    defer std.sys.Net.close_quiet(std.os.from_raw(fd_raw))
+    let now = match bm_now_ms() {
+        .Some(v) => v,
+        .None => return,
+    }
+    let conn_deadline = now + bm_HTTP_TIMEOUT_MS
+    if bm_stop_requested(stop) { return }
+    let poll = match try std.sys.Poll.open() {
+        .Ok(p) => p,
+        .Err(_) => return,
+    }
+    let reg = try std.sys.Poll.register(mut poll, fd_raw, std.sys.Token { raw: bm_TOKEN_CONN }, std.sys.Interest.of(.Readable))
+    if reg is .Err(_) {
+        bm_close_poll(mut poll)
+        return
+    }
+    let (req, complete) = bm_read_request(fd_raw, mut poll, conn_deadline, stop)
+    let head_text = std.text.from_utf8_lossy(req.view_of())
+    let wire = if bm_stop_requested(stop) {
+        ""
+    } else {
+        bm_build_response(head_text, complete, token, volume, driver, vol, metrics)
+    }
+    if !wire.is_empty() {
+        bm_send_response(fd_raw, mut poll, conn_deadline, stop, wire)
+    }
     bm_close_poll(mut poll)
+}
+
+priv fn bm_accept_batch(
+    listener: i32,
+    token: str,
+    volume: str,
+    driver: str,
+    vol: Volume,
+    metrics: BlockMetrics,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+) needs { bs3blk.BootClock, std.sys.Net, std.sys.Poll } {
+    let accepted: u64 = 0
+    while accepted < bm_ACCEPT_BATCH {
+        if bm_stop_requested(stop) { break }
+        let lf = std.os.from_raw(listener)
+        let acc = try std.sys.Net.accept_nonblocking(lf)
+        let _ = std.os.into_raw(move lf)
+        match acc {
+            .Ok(cfd) => {
+                if bm_stop_requested(stop) {
+                    std.sys.Net.close_quiet(move cfd)
+                    break
+                }
+                let raw_conn = std.os.into_raw(move cfd)
+                bm_handle_connection(raw_conn, token, volume, driver, vol, metrics, stop)
+                accepted += 1
+            },
+            .Err(_) => break,
+        }
+    }
 }
 
 /// Serves Prometheus `/metrics` and health (`/healthz`, `/livez`) over plain
@@ -632,7 +714,7 @@ pub fn serve_metrics_loop(
     vol: Volume,
     metrics: BlockMetrics,
     stop: std.sync.Shared<std.sync.Atomic<bool>>,
-) -> Result<(), BlkErr> needs { bs3blk.BootClock, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+) -> Result<(), BlkErr> needs { bs3blk.BootClock, std.sys.Net, std.sys.Poll } {
     if !bm_is_loopback(addr) {
         return Result.Err(BlkErr { errno: EINVAL, msg: "metrics listener must bind a loopback address" })
     }
@@ -661,8 +743,7 @@ pub fn serve_metrics_loop(
     let events: Vec<std.sys.PollEvent> = []
     let failed = false
     while true {
-        let stopped = std.sync.Shared.with(stop) { a => a.load(.Acquire) }
-        if stopped { break }
+        if bm_stop_requested(stop) { break }
         let wait_res = try std.sys.Poll.wait(mut poll, mut events, .Some(bm_POLL_TIMEOUT_NS))
         let ready = match wait_res {
             .Ok(n) => n,
@@ -676,20 +757,7 @@ pub fn serve_metrics_loop(
         for e in events {
             if e.token.raw != bm_TOKEN_LISTENER { continue }
             if !(e.readable || e.hangup || e.error) { continue }
-            let accepted: u64 = 0
-            while accepted < bm_ACCEPT_BATCH {
-                let lf2 = std.os.from_raw(listener)
-                let acc = try std.sys.Net.accept_nonblocking(lf2)
-                let _ = std.os.into_raw(move lf2)
-                match acc {
-                    .Ok(cfd) => {
-                        let raw_conn = std.os.into_raw(move cfd)
-                        bm_handle_connection(raw_conn, token, volume, driver, vol, metrics)
-                        accepted += 1
-                    },
-                    .Err(_) => break,
-                }
-            }
+            bm_accept_batch(listener, token, volume, driver, vol, metrics, stop)
         }
     }
     let _ = match try std.sys.Poll.deregister(mut poll, listener) {
