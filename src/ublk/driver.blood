@@ -430,6 +430,7 @@ priv fn queue_worker(move arg: QueueArg) needs { UblkSys, std.sys.Clock } {
     defer std.sync.Sink.release(move req_sink)
 
     if (Shared.with_mutex(state_s) { st => st.abort }) {
+        Shared.with_mutex(state_s) { mut st => { st.opened += 1 } }
         return
     }
 
@@ -561,41 +562,71 @@ priv fn del_dev_task(move arg: CtrlDevArg) -> (Ctrl, i32) needs { UblkSys } {
     (ctrl, errno)
 }
 
-/// Spawns the `START_DEV` helper thread, retrying brief spawn failures.
-priv fn spawn_start_dev(move ctrl: Ctrl, dev_id: i32, pid: i32) -> std.sys.Thread<(Ctrl, i32)> needs { UblkSys, std.sys.Threads, std.sys.Clock } {
-    match std.sys.Thread.spawn(StartArg { ctrl: move ctrl, dev_id, pid }, .{ stack_bytes: .Some(256 * 1024) }, { move a => start_dev_task(move a) }) {
-        .Ok(t) => t,
-        .Err(e) => {
-            let leftover = e.arg
-            let StartArg { ctrl: left, dev_id: _, pid: _ } = move leftover
-            std.sys.Clock.sleep(std.time.millis(1))
-            spawn_start_dev(move left, dev_id, pid)
+/// Maps a `Thread.spawn` failure kind to an errno for the caller.
+priv fn spawn_failure_errno(err: std.sys.IoError) -> i32 {
+    match err.kind {
+        .Other { code } => if code > 0 { code } else { EIO },
+        .Invalid => EINVAL,
+        .Denied => 13,
+        .NotPermitted => 1,
+        .WouldBlock => 11,
+        _ => EIO,
+    }
+}
+
+/// Spawns the `START_DEV` helper thread with bounded retries.
+priv fn spawn_start_dev(move ctrl: Ctrl, dev_id: i32, pid: i32) -> Result<std.sys.Thread<(Ctrl, i32)>, (Ctrl, i32)> needs { UblkSys, std.sys.Threads, std.sys.Clock } {
+    loop (cur: Ctrl = move ctrl, attempts: u32 = 0) {
+        match std.sys.Thread.spawn(StartArg { ctrl: move cur, dev_id, pid }, .{ stack_bytes: .Some(256 * 1024) }, { move a => start_dev_task(move a) }) {
+            .Ok(t) => return .Ok(t),
+            .Err(e) => {
+                let errno = spawn_failure_errno(e.error)
+                let leftover = e.arg
+                let StartArg { ctrl: left, dev_id: _, pid: _ } = move leftover
+                if attempts >= 4 {
+                    return .Err((move left, errno))
+                }
+                std.sys.Clock.sleep(std.time.millis(1))
+                continue(move left, attempts + 1)
+            }
         }
     }
 }
 
-/// Spawns the `STOP_DEV` helper thread, retrying brief spawn failures.
-priv fn spawn_stop_dev(move ctrl: Ctrl, dev_id: i32) -> std.sys.Thread<(Ctrl, i32)> needs { UblkSys, std.sys.Threads, std.sys.Clock } {
-    match std.sys.Thread.spawn(CtrlDevArg { ctrl: move ctrl, dev_id }, .{ stack_bytes: .Some(256 * 1024) }, { move a => stop_dev_task(move a) }) {
-        .Ok(t) => t,
-        .Err(e) => {
-            let leftover = e.arg
-            let CtrlDevArg { ctrl: left, dev_id: _ } = move leftover
-            std.sys.Clock.sleep(std.time.millis(1))
-            spawn_stop_dev(move left, dev_id)
+/// Spawns the `STOP_DEV` helper thread with bounded retries.
+priv fn spawn_stop_dev(move ctrl: Ctrl, dev_id: i32) -> Result<std.sys.Thread<(Ctrl, i32)>, (Ctrl, i32)> needs { UblkSys, std.sys.Threads, std.sys.Clock } {
+    loop (cur: Ctrl = move ctrl, attempts: u32 = 0) {
+        match std.sys.Thread.spawn(CtrlDevArg { ctrl: move cur, dev_id }, .{ stack_bytes: .Some(256 * 1024) }, { move a => stop_dev_task(move a) }) {
+            .Ok(t) => return .Ok(t),
+            .Err(e) => {
+                let errno = spawn_failure_errno(e.error)
+                let leftover = e.arg
+                let CtrlDevArg { ctrl: left, dev_id: _ } = move leftover
+                if attempts >= 4 {
+                    return .Err((move left, errno))
+                }
+                std.sys.Clock.sleep(std.time.millis(1))
+                continue(move left, attempts + 1)
+            }
         }
     }
 }
 
-/// Spawns the `DEL_DEV` helper thread, retrying brief spawn failures.
-priv fn spawn_del_dev(move ctrl: Ctrl, dev_id: i32) -> std.sys.Thread<(Ctrl, i32)> needs { UblkSys, std.sys.Threads, std.sys.Clock } {
-    match std.sys.Thread.spawn(CtrlDevArg { ctrl: move ctrl, dev_id }, .{ stack_bytes: .Some(256 * 1024) }, { move a => del_dev_task(move a) }) {
-        .Ok(t) => t,
-        .Err(e) => {
-            let leftover = e.arg
-            let CtrlDevArg { ctrl: left, dev_id: _ } = move leftover
-            std.sys.Clock.sleep(std.time.millis(1))
-            spawn_del_dev(move left, dev_id)
+/// Spawns the `DEL_DEV` helper thread with bounded retries.
+priv fn spawn_del_dev(move ctrl: Ctrl, dev_id: i32) -> Result<std.sys.Thread<(Ctrl, i32)>, (Ctrl, i32)> needs { UblkSys, std.sys.Threads, std.sys.Clock } {
+    loop (cur: Ctrl = move ctrl, attempts: u32 = 0) {
+        match std.sys.Thread.spawn(CtrlDevArg { ctrl: move cur, dev_id }, .{ stack_bytes: .Some(256 * 1024) }, { move a => del_dev_task(move a) }) {
+            .Ok(t) => return .Ok(t),
+            .Err(e) => {
+                let errno = spawn_failure_errno(e.error)
+                let leftover = e.arg
+                let CtrlDevArg { ctrl: left, dev_id: _ } = move leftover
+                if attempts >= 4 {
+                    return .Err((move left, errno))
+                }
+                std.sys.Clock.sleep(std.time.millis(1))
+                continue(move left, attempts + 1)
+            }
         }
     }
 }
@@ -641,28 +672,55 @@ priv fn finish_with_del(
     move dev_s: Shared<Mutex<Dev>>,
     move state_s: Shared<Mutex<RunState>>,
     move threads: Vec<std.sys.Thread<()>>,
-    req_ch: std.sync.Channel<WorkReq>,
-    rsp_sinks: Vec<std.sync.Sink<WorkRsp>>,
+    move req_ch: std.sync.Channel<WorkReq>,
+    move rsp_sinks: Vec<std.sync.Sink<WorkRsp>>,
     dev_size_bytes: u64,
     read_only: bool,
     max_io_buf_bytes: u32,
 ) -> i32 needs { BlockBackend, UblkSys, std.sys.Threads, std.sys.Clock } {
-    let del_thread = spawn_del_dev(move ctrl, dev_id)
-    let done = false
-    while !done {
-        let alive = Shared.with_mutex(state_s) { st => st.alive }
-        if alive == 0 {
-            done = true
-        } else {
-            pump_work(req_ch, rsp_sinks, dev_size_bytes, read_only, max_io_buf_bytes)
+    let alive = Shared.with_mutex(state_s) { st => st.alive }
+    if alive == 0 || threads.is_empty() {
+        // No live workers: tear down synchronously without spawning a helper thread.
+        join_all(move threads)
+        close_shared_dev(move dev_s)
+        release_channels(move req_ch, move rsp_sinks)
+        let del_errno = del_dev(ctrl, dev_id)
+        Ctrl.close(move ctrl)
+        Shared.release_mutex(move state_s)
+        return del_errno
+    }
+    match spawn_del_dev(move ctrl, dev_id) {
+        .Ok(del_thread) => {
+            let done = false
+            while !done {
+                let alive = Shared.with_mutex(state_s) { st => st.alive }
+                if alive == 0 {
+                    done = true
+                } else {
+                    pump_work(req_ch, rsp_sinks, dev_size_bytes, read_only, max_io_buf_bytes)
+                }
+            }
+            join_all(move threads)
+            close_shared_dev(move dev_s)
+            let (ctrl_done, del_errno) = std.sys.Thread.join(move del_thread)
+            release_channels(move req_ch, move rsp_sinks)
+            Ctrl.close(move ctrl_done)
+            Shared.release_mutex(move state_s)
+            del_errno
+        }
+        .Err((ctrl_left, _)) => {
+            // Spawn retries exhausted: release both channels so workers waiting on replies or
+            // sends unblock, release our device reference, then delete synchronously while the
+            // workers drain and close their rings.
+            release_channels(move req_ch, move rsp_sinks)
+            close_shared_dev(move dev_s)
+            let del_errno = del_dev(ctrl_left, dev_id)
+            join_all(move threads)
+            Ctrl.close(move ctrl_left)
+            Shared.release_mutex(move state_s)
+            del_errno
         }
     }
-    join_all(move threads)
-    close_shared_dev(move dev_s)
-    let (ctrl_done, del_errno) = std.sys.Thread.join(move del_thread)
-    Ctrl.close(move ctrl_done)
-    Shared.release_mutex(move state_s)
-    del_errno
 }
 
 /// Serves at most one queued worker request on the controller thread.
@@ -814,8 +872,25 @@ pub fn attach_and_run(cfg: DriverConfig, stop: Shared<Atomic<bool>>) -> i32 need
             st.abort = true
             st.unstarted = true
         } }
-        let _ = finish_with_del(move ctrl, dev_id, move dev_s, move state_s, move threads, req_ch, rsp_sinks, size_bytes, read_only, actual_max_buf)
-        release_channels(move req_ch, move rsp_sinks)
+        // Wait until every spawned worker has either opened its ring or seen `abort` and
+        // bailed, so no worker submits a fetch after teardown begins.
+        let spawned_count = threads.len()
+        let all_opened = false
+        while !all_opened {
+            let opened = Shared.with_mutex(state_s) { st => st.opened }
+            if opened == spawned_count {
+                all_opened = true
+            } else {
+                std.sys.Clock.sleep(std.time.millis(1))
+            }
+        }
+        let alive = Shared.with_mutex(state_s) { st => st.alive }
+        if alive == 0 {
+            let _ = finish_device(move ctrl, dev_id, move dev_s, move state_s, move threads)
+            release_channels(move req_ch, move rsp_sinks)
+            fail UblkErr { errno: EIO }
+        }
+        let _ = finish_with_del(move ctrl, dev_id, move dev_s, move state_s, move threads, move req_ch, move rsp_sinks, size_bytes, read_only, actual_max_buf)
         fail UblkErr { errno: EIO }
     }
 
@@ -844,8 +919,7 @@ pub fn attach_and_run(cfg: DriverConfig, stop: Shared<Atomic<bool>>) -> i32 need
             st.abort = true
             st.unstarted = true
         } }
-        let del_errno = finish_with_del(move ctrl, dev_id, move dev_s, move state_s, move threads, req_ch, rsp_sinks, size_bytes, read_only, actual_max_buf)
-        release_channels(move req_ch, move rsp_sinks)
+        let del_errno = finish_with_del(move ctrl, dev_id, move dev_s, move state_s, move threads, move req_ch, move rsp_sinks, size_bytes, read_only, actual_max_buf)
         if open_failed { fail UblkErr { errno: open_errno } }
         if del_errno != 0 { fail UblkErr { errno: del_errno } }
         return dev_id
@@ -854,7 +928,17 @@ pub fn attach_and_run(cfg: DriverConfig, stop: Shared<Atomic<bool>>) -> i32 need
     // Workers are already in `Queue.wait`; `START_DEV`'s partition scan needs this controller
     // to keep serving their requests while the command runs on a helper thread.
     let pid = std.os.current_pid().to_i32()
-    let start_thread = spawn_start_dev(move ctrl, dev_id, pid)
+    let start_thread = match spawn_start_dev(move ctrl, dev_id, pid) {
+        .Ok(t) => t,
+        .Err((ctrl_left, spawn_errno)) => {
+            Shared.with_mutex(state_s) { mut st => {
+                st.abort = true
+                st.unstarted = true
+            } }
+            let _ = finish_with_del(move ctrl_left, dev_id, move dev_s, move state_s, move threads, move req_ch, move rsp_sinks, size_bytes, read_only, actual_max_buf)
+            fail UblkErr { errno: spawn_errno }
+        }
+    }
     let start_done = false
     while !start_done {
         if std.sys.Thread.is_finished(start_thread) {
@@ -869,8 +953,7 @@ pub fn attach_and_run(cfg: DriverConfig, stop: Shared<Atomic<bool>>) -> i32 need
             st.abort = true
             st.unstarted = true
         } }
-        let _ = finish_with_del(move ctrl_after_start, dev_id, move dev_s, move state_s, move threads, req_ch, rsp_sinks, size_bytes, read_only, actual_max_buf)
-        release_channels(move req_ch, move rsp_sinks)
+        let _ = finish_with_del(move ctrl_after_start, dev_id, move dev_s, move state_s, move threads, move req_ch, move rsp_sinks, size_bytes, read_only, actual_max_buf)
         fail UblkErr { errno: start_errno }
     }
 
@@ -903,12 +986,12 @@ priv fn run_and_finish(
     let workers_gone = false
     while !stop_started && !workers_gone {
         let (abort, io_error, alive) = Shared.with_mutex(state_s) { st => (st.abort, st.io_error, st.alive) }
+        if io_error != 0 && worker_errno == 0 { worker_errno = io_error }
         if alive == 0 {
             workers_gone = true
         } else {
             let ext_stop = Shared.with(stop) { s => s.load(.Acquire) }
             if abort || io_error != 0 || ext_stop {
-                if io_error != 0 { worker_errno = io_error }
                 stop_started = true
             } else {
                 pump_work(req_ch, rsp_sinks, dev_size_bytes, read_only, max_io_buf_bytes)
@@ -916,6 +999,8 @@ priv fn run_and_finish(
         }
     }
     if workers_gone {
+        let final_io = Shared.with_mutex(state_s) { st => st.io_error }
+        if worker_errno == 0 && final_io != 0 { worker_errno = final_io }
         stop_errno = stop_dev_once(ctrl, dev_id)
         let del_errno = finish_device(move ctrl, dev_id, move dev_s, move state_s, move threads)
         release_channels(move req_ch, move rsp_sinks)
@@ -925,7 +1010,15 @@ priv fn run_and_finish(
     }
     // `STOP_DEV` blocks until in-flight block I/O completes; keep serving requests while it
     // runs on a helper thread, and let kernel abort CQEs drive clean worker shutdown.
-    let stop_thread = spawn_stop_dev(move ctrl, dev_id)
+    let stop_thread = match spawn_stop_dev(move ctrl, dev_id) {
+        .Ok(t) => t,
+        .Err((ctrl_left, spawn_errno)) => {
+            let del_errno = finish_with_del(move ctrl_left, dev_id, move dev_s, move state_s, move threads, move req_ch, move rsp_sinks, dev_size_bytes, read_only, max_io_buf_bytes)
+            if worker_errno != 0 { return worker_errno }
+            if spawn_errno != 0 { return spawn_errno }
+            return del_errno
+        }
+    }
     let stop_done = false
     while !stop_done {
         if std.sys.Thread.is_finished(stop_thread) {
@@ -939,8 +1032,9 @@ priv fn run_and_finish(
     if stop_errno != 0 {
         // `STOP_DEV` failed: use `DEL_DEV` on a helper thread to abort the queues, keep
         // answering I/O until workers exit, then close `Dev` so `DEL_DEV` can complete.
-        let del_errno = finish_with_del(move ctrl_after_stop, dev_id, move dev_s, move state_s, move threads, req_ch, rsp_sinks, dev_size_bytes, read_only, max_io_buf_bytes)
-        release_channels(move req_ch, move rsp_sinks)
+        let final_io = Shared.with_mutex(state_s) { st => st.io_error }
+        if worker_errno == 0 && final_io != 0 { worker_errno = final_io }
+        let del_errno = finish_with_del(move ctrl_after_stop, dev_id, move dev_s, move state_s, move threads, move req_ch, move rsp_sinks, dev_size_bytes, read_only, max_io_buf_bytes)
         if worker_errno != 0 { return worker_errno }
         if stop_errno != 0 { return stop_errno }
         return del_errno
