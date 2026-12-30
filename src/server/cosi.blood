@@ -472,40 +472,6 @@ priv fn cosi_ensure_bucket(cfg: CosiConfig, bucket_id: str) needs { base.Outboun
     fail csi.CosiErr { code: cosi_status_to_grpc(r.status), msg: "head bucket failed with status ${r.status}" }
 }
 
-priv fn cosi_grant_rollback(
-    cfg: CosiConfig,
-    created_user: bool,
-    user: str,
-    policy: str,
-    policy_put: bool,
-    new_key: Option<str>,
-    prev_policy: Option<str>,
-) needs { base.Outbound, std.sys.Clock } {
-    match new_key {
-        .Some(k) => cosi_iam_best_effort(cfg, "DeleteAccessKey", [("UserName", user.clone()), ("AccessKeyId", k.clone())]),
-        .None => (),
-    }
-    if created_user {
-        if policy_put {
-            cosi_iam_best_effort(cfg, "DeleteUserPolicy", [("UserName", user.clone()), ("PolicyName", policy.clone())])
-        }
-        cosi_iam_best_effort(cfg, "DeleteUser", [("UserName", user.clone())])
-        return
-    }
-    if !policy_put { return }
-    match prev_policy {
-        .Some(old_doc) => cosi_iam_best_effort(cfg, "PutUserPolicy", [
-            ("UserName", user.clone()),
-            ("PolicyName", policy.clone()),
-            ("PolicyDocument", old_doc.clone()),
-        ]),
-        .None => cosi_iam_best_effort(cfg, "DeleteUserPolicy", [
-            ("UserName", user.clone()),
-            ("PolicyName", policy.clone()),
-        ]),
-    }
-}
-
 priv fn cosi_grant_bucket_access_locked(
     cfg: CosiConfig,
     bucket_id: str,
@@ -522,34 +488,28 @@ priv fn cosi_grant_bucket_access_locked(
         if !(cu.status == 409 && code == "EntityAlreadyExists") {
             fail cosi_iam_failure("CreateUser", cu)
         }
-    }
-    let prev_policy: Option<str> = if created_user {
-        .None
-    } else {
-        let gp_res: Result<CosiReply, csi.CosiErr> = try {
-            Result.Ok(cosi_iam_call(cfg, "GetUserPolicy", [
-                ("UserName", user.clone()),
-                ("PolicyName", policy.clone()),
-            ])?)
-        } catch { e => Result.Err(e) }
-        let gp = match gp_res {
-            .Ok(r) => r,
-            .Err(e) => fail e,
-        }
-        if cosi_is_no_such_entity(gp) {
-            .None
-        } else if gp.status != 200 {
-            fail cosi_iam_failure("GetUserPolicy", gp)
-        } else {
-            let encoded = cosi_xml_between(gp.text.clone(), "<PolicyDocument>", "</PolicyDocument>")
-            let decoded = ""
-            try { std.enc.push_percent_decode(mut decoded, encoded)? } catch {
-                std.Malformed { .. } => fail csi.CosiErr {
-                    code: csi.GRPC_INTERNAL,
-                    msg: "GetUserPolicy returned an invalid policy document",
-                },
+        let lp = cosi_iam_call(cfg, "ListUserPolicies", [("UserName", user.clone())])?
+        if lp.status != 200 { fail cosi_iam_failure("ListUserPolicies", lp) }
+        let policies = cosi_xml_all(lp.text, "<member>", "</member>")
+        for p in policies {
+            if p != policy {
+                fail csi.CosiErr {
+                    code: csi.GRPC_FAILED_PRECONDITION,
+                    msg: "account has non-COSI or foreign policies; refusing to grant access",
+                }
             }
-            .Some(decoded)
+        }
+    }
+    let lk = cosi_iam_call(cfg, "ListAccessKeys", [("UserName", user.clone())])?
+    if lk.status != 200 { fail cosi_iam_failure("ListAccessKeys", lk) }
+    let prior_keys = cosi_xml_all(lk.text, "<AccessKeyId>", "</AccessKeyId>")
+    for i in 0..prior_keys.len() {
+        let dk = cosi_iam_call(cfg, "DeleteAccessKey", [
+            ("UserName", user.clone()),
+            ("AccessKeyId", prior_keys[i].clone()),
+        ])?
+        if dk.status != 200 && !cosi_is_no_such_entity(dk) {
+            fail cosi_iam_failure("DeleteAccessKey", dk)
         }
     }
     let doc = cosi_policy_doc(bucket_id, read_only)
@@ -563,71 +523,26 @@ priv fn cosi_grant_bucket_access_locked(
     let pp = match pp_res {
         .Ok(r) => r,
         .Err(e) => {
-            cosi_grant_rollback(cfg, created_user, user.clone(), policy.clone(), !created_user, .None, prev_policy)
+            if created_user {
+                cosi_iam_best_effort(cfg, "DeleteUser", [("UserName", user.clone())])
+            }
             fail e
         },
     }
     if pp.status != 200 {
-        cosi_grant_rollback(cfg, created_user, user.clone(), policy.clone(), !created_user, .None, prev_policy)
+        if created_user {
+            cosi_iam_best_effort(cfg, "DeleteUser", [("UserName", user.clone())])
+        }
         fail cosi_iam_failure("PutUserPolicy", pp)
     }
-    let lk_res: Result<CosiReply, csi.CosiErr> = try {
-        Result.Ok(cosi_iam_call(cfg, "ListAccessKeys", [("UserName", user.clone())])?)
-    } catch { e => Result.Err(e) }
-    let lk = match lk_res {
-        .Ok(r) => r,
-        .Err(e) => {
-            cosi_grant_rollback(cfg, created_user, user.clone(), policy.clone(), true, .None, prev_policy)
-            fail e
-        },
-    }
-    if lk.status != 200 {
-        cosi_grant_rollback(cfg, created_user, user.clone(), policy.clone(), true, .None, prev_policy)
-        fail cosi_iam_failure("ListAccessKeys", lk)
-    }
-    let prior_keys = cosi_xml_all(lk.text, "<AccessKeyId>", "</AccessKeyId>")
-    let ck_res: Result<CosiReply, csi.CosiErr> = try {
-        Result.Ok(cosi_iam_call(cfg, "CreateAccessKey", [("UserName", user.clone())])?)
-    } catch { e => Result.Err(e) }
-    let ck = match ck_res {
-        .Ok(r) => r,
-        .Err(e) => {
-            cosi_grant_rollback(cfg, created_user, user.clone(), policy.clone(), true, .None, prev_policy)
-            fail e
-        },
-    }
+    let ck = cosi_iam_call(cfg, "CreateAccessKey", [("UserName", user.clone())])?
     if ck.status != 200 {
-        cosi_grant_rollback(cfg, created_user, user.clone(), policy.clone(), true, .None, prev_policy)
         fail cosi_iam_failure("CreateAccessKey", ck)
     }
     let access_key_id = cosi_xml_between(ck.text.clone(), "<AccessKeyId>", "</AccessKeyId>")
     let access_secret_key = cosi_xml_between(ck.text.clone(), "<SecretAccessKey>", "</SecretAccessKey>")
     if access_key_id.is_empty() || access_secret_key.is_empty() {
-        let stray: Option<str> = if access_key_id.is_empty() { .None } else { .Some(access_key_id.clone()) }
-        cosi_grant_rollback(cfg, created_user, user.clone(), policy.clone(), true, stray, prev_policy)
         fail csi.CosiErr { code: csi.GRPC_INTERNAL, msg: "CreateAccessKey response is missing credentials" }
-    }
-    for i in 0..prior_keys.len() {
-        let old_key = prior_keys[i].clone()
-        if old_key != access_key_id {
-            let dk_res: Result<CosiReply, csi.CosiErr> = try {
-                Result.Ok(cosi_iam_call(cfg, "DeleteAccessKey", [
-                    ("UserName", user.clone()),
-                    ("AccessKeyId", old_key),
-                ])?)
-            } catch { e => Result.Err(e) }
-            let dk = match dk_res {
-                .Ok(r) => r,
-                .Err(e) => {
-                    cosi_grant_rollback(cfg, created_user, user.clone(), policy.clone(), true, .Some(access_key_id.clone()), prev_policy)
-                    fail e
-                },
-            }
-            if dk.status != 200 && !cosi_is_no_such_entity(dk) {
-                cosi_grant_rollback(cfg, created_user, user.clone(), policy.clone(), true, .Some(access_key_id.clone()), prev_policy)
-                fail cosi_iam_failure("DeleteAccessKey", dk)
-            }
-        }
     }
     csi.CosiAccessGrant {
         account_id: user,
@@ -710,19 +625,15 @@ priv fn cosi_revoke_bucket_access_locked(
     }
     if lp.status != 200 { fail cosi_iam_failure("ListUserPolicies", lp) }
     let policies = cosi_xml_all(lp.text, "<member>", "</member>")
-    let only_ours = true
+    let has_other = false
     for p in policies {
-        if p != policy { only_ours = false }
+        if p != policy { has_other = true }
     }
-    if !only_ours {
-        let dp = cosi_iam_call(cfg, "DeleteUserPolicy", [
-            ("UserName", account_id.clone()),
-            ("PolicyName", policy.clone()),
-        ])?
-        if dp.status != 200 && !cosi_is_no_such_entity(dp) {
-            fail cosi_iam_failure("DeleteUserPolicy", dp)
+    if has_other {
+        fail csi.CosiErr {
+            code: csi.GRPC_FAILED_PRECONDITION,
+            msg: "account has non-COSI or foreign policies; refusing to revoke",
         }
-        return
     }
     let list = cosi_iam_call(cfg, "ListAccessKeys", [("UserName", account_id.clone())])?
     if cosi_is_no_such_entity(list) {
