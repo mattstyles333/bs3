@@ -306,10 +306,6 @@ priv fn discard_conn_work(
     sem_release(slots, 1)
 }
 
-priv fn conn_has_inflight(slots: std.sync.Shared<std.sync.Semaphore>) -> bool {
-    std.sync.Shared.with(slots) { s => s.available_permits() < MAX_CONN_INFLIGHT }
-}
-
 /// Runs one validated request against the backend. Shared by the inline fast path and workers.
 priv fn conn_exec(req: NbdRequest, payload: [u8]) -> (u32, Vec<u8>) needs { BlockBackend } {
     let fua = (req.flags & CMD_FLAG_FUA) != 0
@@ -492,6 +488,7 @@ priv fn conn_reader(
     dead: std.sync.Shared<std.sync.Atomic<bool>>,
 ) needs { BlockBackend, NbdSys } {
     let hdr = std.bytes.Bytes.zeroed(REQUEST_HEADER_LEN)
+    let fast_payload = std.bytes.Bytes.new()
     let fast_mode = true
     let slow_streak: u64 = 0
     while !stopping(stop) && !std.tasks.scope_cancelled() {
@@ -508,31 +505,36 @@ priv fn conn_reader(
 
         // Low-latency fast path: while no requests are in flight and the backend stays fast,
         // execute inline on the reader thread with no channel/worker hop.
-        if fast_mode && !conn_has_inflight(slots) {
-            let payload = std.bytes.Bytes.new()
+        if fast_mode {
             if is_write && payload_len > 0 {
-                payload = std.bytes.Bytes.zeroed(payload_len)
-                if !recv_exact_len(sock, mut payload, payload_len, stop) { break }
+                if payload_len > fast_payload.len() {
+                    fast_payload.resize(payload_len, 0)
+                }
+                if !recv_exact_len(sock, mut fast_payload, payload_len, stop) { break }
             }
             let err = validate_conn_request(req, read_only, size_atomic)
             let code: u32 = err
             let read_data: Vec<u8> = []
             if err == 0 {
                 let t0 = std.perf.now_ns()
-                let (ec, data) = conn_exec(req, payload.view_range(0, payload_len))
+                let (ec, data) = conn_exec(req, fast_payload.view_range(0, payload_len))
                 code = ec
                 read_data = move data
                 let dt = std.perf.now_ns() - t0
                 if dt > FAST_PATH_NS {
                     slow_streak += 1
-                    if slow_streak >= 2 { fast_mode = false }
+                    if slow_streak >= 4 { fast_mode = false }
                 } else {
                     slow_streak = 0
                 }
             }
             let is_read = req.cmd == CMD_READ
             let send_data: [u8] = if is_read && code == 0 { read_data.view_of() } else { [] }
-            if !conn_send_reply(write_mu, dead, code, req.handle, send_data) { break }
+            let rc = NbdSys.sock_send_reply(sock.raw_fd(), code, req.handle, send_data, send_data.len())
+            if rc != 0 {
+                std.sync.Shared.with(dead) { d => d.store(true, .Release) }
+                break
+            }
             continue
         }
 
