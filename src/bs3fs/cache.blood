@@ -13,18 +13,33 @@ const PREFETCH: u64 = 4
 @derive(Copy, Eq, Hash)
 pub struct BlockKey { pub ino: u64, pub gen: u64, pub index: u64, pub small: bool }
 
-/// Read blocks, the oldest go first, bounded by their bytes.
-pub struct Blocks { map: Map<BlockKey, Vec<u8>>, order: std.VecDeque<BlockKey>, bytes: u64, max: u64 }
+struct BlockEntry { key: BlockKey, data: std.sync.Shared<Vec<u8>> }
 
-pub fn Blocks.new(cache_mb: u64) -> Blocks { Blocks { map: Map.new(), order: std.VecDeque.new<BlockKey>(), bytes: 0, max: cache_mb * 1_048_576 } }
+/// Read blocks, the oldest go first, bounded by their bytes. A reader takes a shared handle under
+/// the cache lock and copies the bytes outside it.
+pub struct Blocks { map: Map<BlockKey, u64>, slots: Vec<BlockEntry>, order: std.VecDeque<BlockKey>, bytes: u64, max: u64 }
 
-/// Appends at most `take` bytes of a block, from `skip` on. How many, or `.None` when it isn't here.
-pub fn Blocks.read_into(b: Blocks, key: BlockKey, skip: u64, take: u64, mut out: Vec<u8>) -> Option<u64> {
-    let .Some(data) = b.map.get_view(key) else { return .None }
-    if skip >= data.len() { return .Some(0) }
-    let n = std.num.min(data.len() - skip, take)
-    out.push_bytes(data[skip..skip + n])
-    .Some(n)
+pub fn Blocks.new(cache_mb: u64) -> Blocks { Blocks { map: Map.new(), slots: Vec.new_linear<BlockEntry>(), order: std.VecDeque.new<BlockKey>(), bytes: 0, max: cache_mb * 1_048_576 } }
+
+/// A shared handle to the block for `key`, without copying its bytes. The caller releases it.
+pub fn Blocks.share(b: Blocks, key: BlockKey) -> Option<std.sync.Shared<Vec<u8>>> {
+    let .Some(slot) = b.map.lookup(key) else { return .None }
+    let entries = b.slots.view_linear()
+    if slot >= entries.len() { return .None }
+    .Some(std.sync.Shared.share(entries[slot].data))
+}
+
+/// Appends at most `take` bytes of a shared block, from `skip` on, and releases the handle.
+pub fn copy_block(move data: std.sync.Shared<Vec<u8>>, skip: u64, take: u64, mut out: Vec<u8>) -> u64 {
+    let n = std.sync.Shared.with(data) { bytes =>
+        if skip >= bytes.len() { 0 } else {
+            let n = std.num.min(bytes.len() - skip, take)
+            out.push_bytes(bytes[skip..skip + n])
+            n
+        }
+    }
+    std.sync.Shared.release(move data)
+    n
 }
 
 pub fn Blocks.contains(b: Blocks, key: BlockKey) -> bool { b.map.contains(key) }
@@ -34,9 +49,32 @@ pub fn Blocks.put(mut b: Blocks, key: BlockKey, move data: Vec<u8>) {
     if n > b.max || b.map.contains(key) { return }
     while b.bytes + n > b.max {
         let .Some(oldest) = b.order.pop_front() else { break }
-        if b.map.remove(oldest) is .Some(old) { b.bytes -= old.len() }
+        if b.map.remove(oldest) is .Some(slot) { b.drop_slot(slot) }
     }
+    let slot = b.slots.len_linear()
+    b.slots.push_linear(BlockEntry { key, data: std.sync.Shared.new(move data) })
     b.bytes += n
     b.order.push_back(key)
-    b.map.insert(key, move data)
+    b.map.insert(key, slot)
+}
+
+/// Drops one slot, updating the moved entry's index and releasing its block.
+fn Blocks.drop_slot(mut b: Blocks, slot: u64) {
+    if slot >= b.slots.len_linear() { return }
+    let last = b.slots.len_linear() - 1
+    let removed = b.slots.swap_remove(slot) catch { std.NotFound { .. } => return }
+    if slot != last {
+        let moved = b.slots.view_linear()[slot].key
+        b.map.insert(moved, slot)
+    }
+    let BlockEntry { key: _, data } = move removed
+    let n = std.sync.Shared.with(data) { bytes => bytes.len() }
+    std.sync.Shared.release(move data)
+    b.bytes -= n
+}
+
+/// Releases every cached block.
+pub fn Blocks.close(move b: Blocks) {
+    let Blocks { map: _, slots, order: _, bytes: _, max: _ } = move b
+    slots.drain_with { move e => { let BlockEntry { key: _, data } = move e; std.sync.Shared.release(move data) } }
 }
