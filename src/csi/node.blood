@@ -1,0 +1,470 @@
+namespace csi
+
+priv const NODE_GRPC_OUT_OF_RANGE: u32 = 11
+priv const NODE_MIN_VOLUME_BYTES: i64 = 65_536
+priv const NODE_MAX_VOLUME_BYTES: i64 = 70_368_744_177_664
+priv const NODE_CAPACITY_ALIGN_BYTES: i64 = 4_096
+
+// Kubernetes CSI v1.9 `csi.v1.Node` gRPC service handlers.
+// Enforces the block-plan safety invariant: automated `NodeStageVolume` always
+// requests takeover waiting without force-fencing (`wait_takeover = !readonly`,
+// `force_fenced = false`) and never trusts volume/publish context to override it.
+
+/// CSI v1.9 Node RPC paths.
+pub const PATH_NODE_GET_CAPABILITIES: str = "/csi.v1.Node/NodeGetCapabilities"
+pub const PATH_NODE_GET_INFO: str = "/csi.v1.Node/NodeGetInfo"
+pub const PATH_NODE_STAGE_VOLUME: str = "/csi.v1.Node/NodeStageVolume"
+pub const PATH_NODE_UNSTAGE_VOLUME: str = "/csi.v1.Node/NodeUnstageVolume"
+pub const PATH_NODE_PUBLISH_VOLUME: str = "/csi.v1.Node/NodePublishVolume"
+pub const PATH_NODE_UNPUBLISH_VOLUME: str = "/csi.v1.Node/NodeUnpublishVolume"
+pub const PATH_NODE_EXPAND_VOLUME: str = "/csi.v1.Node/NodeExpandVolume"
+
+/// Configuration for the CSI `Node` service.
+pub struct NodeConfig {
+    pub node_id: str
+    pub max_volumes_per_node: i64
+}
+
+/// Structured gRPC error returned by a `NodeBackend`.
+pub struct NodeErr {
+    pub code: u32
+    pub msg: str
+}
+
+/// Safety-enforced volume staging request passed to `NodeBackend.stage_volume`.
+pub struct StageSpec {
+    pub volume_id: str
+    pub staging_target_path: str
+    pub readonly: bool
+    pub is_block: bool
+    pub fs_type: str
+    pub mount_flags: Vec<str>
+    pub wait_takeover: bool
+    pub force_fenced: bool
+    pub publish_context: Vec<(str, str)>
+    pub volume_context: Vec<(str, str)>
+}
+
+/// Volume publish request passed to `NodeBackend.publish_volume`.
+pub struct PublishSpec {
+    pub volume_id: str
+    pub staging_target_path: str
+    pub target_path: str
+    pub readonly: bool
+    pub is_block: bool
+    pub fs_type: str
+    pub mount_flags: Vec<str>
+    pub publish_context: Vec<(str, str)>
+    pub volume_context: Vec<(str, str)>
+}
+
+/// Backend boundary for node-side volume operations.
+pub shareable service NodeBackend {
+    fn stage_volume(spec: StageSpec) fails { NodeErr };
+    fn unstage_volume(volume_id: str, staging_target_path: str) fails { NodeErr };
+    fn publish_volume(spec: PublishSpec) fails { NodeErr };
+    fn unpublish_volume(volume_id: str, target_path: str) fails { NodeErr };
+    fn expand_volume(
+        volume_id: str,
+        volume_path: str,
+        staging_target_path: str,
+        required_bytes: i64,
+        limit_bytes: i64,
+        is_block: bool,
+    ) -> i64 fails { NodeErr };
+}
+
+/// Returns true when `s` contains a NUL, CR, or LF byte.
+priv fn node_has_control_byte(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 0 || b == 10 || b == 13 {
+            return true
+        }
+    }
+    false
+}
+
+/// Validates an absolute clean volume path (non-empty, starts with `/`, no NUL/CR/LF, no `..` component).
+pub fn validate_abs_path(p: str) -> bool {
+    if p.is_empty() {
+        return false
+    }
+    if p.byte(0) != '/' {
+        return false
+    }
+    if node_has_control_byte(p) {
+        return false
+    }
+    let parts = p.split("/")
+    for i in 0..parts.len() {
+        if parts[i] == ".." {
+            return false
+        }
+    }
+    true
+}
+
+/// Returns true when a non-empty filesystem type contains only `[a-zA-Z0-9._-]` and is not `.` or `..`.
+priv fn node_is_safe_fs_type(s: str) -> bool {
+    if s == "." || s == ".." {
+        return false
+    }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let is_alpha = (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+        let is_digit = b >= 48 && b <= 57
+        let is_punct = b == 46 || b == 95 || b == 45
+        if !is_alpha && !is_digit && !is_punct {
+            return false
+        }
+    }
+    true
+}
+
+/// Validates a CSI `VolumeCapability` and returns `(is_readonly, is_block, fs_type, mount_flags)`.
+pub fn validate_node_capability(cap: VolumeCapability) -> Result<(bool, bool, str, Vec<str>), str> {
+    let is_readonly = match cap.access_mode {
+        ACCESS_MODE_SINGLE_NODE_WRITER => false,
+        ACCESS_MODE_SINGLE_NODE_SINGLE_WRITER => false,
+        ACCESS_MODE_SINGLE_NODE_READER_ONLY => true,
+        ACCESS_MODE_MULTI_NODE_READER_ONLY => true,
+        _ => return .Err("unsupported volume access mode"),
+    }
+    match cap.access_type {
+        .None => .Err("missing volume access type"),
+        .Block => {
+            let flags: Vec<str> = []
+            .Ok((is_readonly, true, "", move flags))
+        }
+        .Mount { mount } => {
+            if node_has_control_byte(mount.fs_type) {
+                return .Err("mount fs_type contains a control character")
+            }
+            if !mount.fs_type.is_empty() && !node_is_safe_fs_type(mount.fs_type) {
+                return .Err("mount fs_type contains invalid characters")
+            }
+            let flags: Vec<str> = Vec.with_capacity(mount.mount_flags.len())
+            for i in 0..mount.mount_flags.len() {
+                let flag = mount.mount_flags[i]
+                if node_has_control_byte(flag) {
+                    return .Err("mount flag contains a control character")
+                }
+                flags.push(flag.clone())
+            }
+            let fs_type = if mount.fs_type.is_empty() {
+                "ext4"
+            } else {
+                mount.fs_type.clone()
+            }
+            .Ok((is_readonly, false, fs_type, move flags))
+        }
+    }
+}
+
+/// Validates an empty protobuf request or one containing only well-formed unknown fields.
+priv fn node_validate_empty_request(req: [u8]) -> bool {
+    let r = PbReader.from_slice(req)
+    while !r.is_eof() {
+        match try r.read_tag() {
+            .Ok((_, wire)) => {
+                let skipped = try r.skip_field(wire)
+                if skipped is .Err(_) {
+                    return false
+                }
+            }
+            .Err(_) => return false,
+        }
+    }
+    true
+}
+
+/// Clones a protobuf string map slice into an owned vector.
+priv fn node_clone_map(xs: [(str, str)]) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = Vec.with_capacity(xs.len())
+    for i in 0..xs.len() {
+        out.push((xs[i].0.clone(), xs[i].1.clone()))
+    }
+    out
+}
+
+priv fn node_get_capabilities(req: [u8]) -> GrpcReply {
+    if !node_validate_empty_request(req) {
+        return GrpcReply.err(GRPC_INVALID_ARGUMENT, "invalid NodeGetCapabilitiesRequest protobuf")
+    }
+    let capabilities: Vec<i32> = [NODE_CAP_STAGE_UNSTAGE_VOLUME, NODE_CAP_EXPAND_VOLUME]
+    let body = encode_node_get_capabilities_response(NodeGetCapabilitiesResponse {
+        capabilities: move capabilities,
+    })
+    GrpcReply.ok(move body)
+}
+
+priv fn node_get_info(cfg: NodeConfig, req: [u8]) -> GrpcReply {
+    if !node_validate_empty_request(req) {
+        return GrpcReply.err(GRPC_INVALID_ARGUMENT, "invalid NodeGetInfoRequest protobuf")
+    }
+    if cfg.node_id.is_empty() {
+        return GrpcReply.err(GRPC_INTERNAL, "node_id is not configured")
+    }
+    if cfg.max_volumes_per_node < 0 {
+        return GrpcReply.err(GRPC_INTERNAL, "max_volumes_per_node must be non-negative")
+    }
+    let body = encode_node_get_info_response(NodeGetInfoResponse {
+        node_id: cfg.node_id.clone(),
+        max_volumes_per_node: cfg.max_volumes_per_node,
+    })
+    GrpcReply.ok(move body)
+}
+
+priv fn node_stage_volume(req: [u8]) -> GrpcReply needs { NodeBackend } {
+    let decoded = try decode_node_stage_volume_request(req)
+    let r = match decoded {
+        .Ok(v) => v,
+        .Err(_) => return GrpcReply.err(GRPC_INVALID_ARGUMENT, "invalid NodeStageVolumeRequest protobuf"),
+    }
+    if r.volume_id.is_empty() {
+        return GrpcReply.err(GRPC_INVALID_ARGUMENT, "volume_id is required")
+    }
+    if !validate_abs_path(r.staging_target_path) {
+        return GrpcReply.err(GRPC_INVALID_ARGUMENT, "staging_target_path must be an absolute clean path")
+    }
+    let cap = match r.volume_capability {
+        .Some(c) => c,
+        .None => return GrpcReply.err(GRPC_INVALID_ARGUMENT, "volume_capability is required"),
+    }
+    let validated = match validate_node_capability(cap) {
+        .Ok(v) => v,
+        .Err(msg) => return GrpcReply.err(GRPC_INVALID_ARGUMENT, msg),
+    }
+    let is_readonly = validated.0
+    let is_block = validated.1
+    let fs_type = validated.2
+    let mount_flags = validated.3
+    let spec = StageSpec {
+        volume_id: r.volume_id.clone(),
+        staging_target_path: r.staging_target_path.clone(),
+        readonly: is_readonly,
+        is_block: is_block,
+        fs_type: fs_type.clone(),
+        mount_flags: mount_flags.clone(),
+        wait_takeover: !is_readonly,
+        force_fenced: false,
+        publish_context: node_clone_map(r.publish_context),
+        volume_context: node_clone_map(r.volume_context),
+    }
+    try {
+        NodeBackend.stage_volume(spec)?
+        GrpcReply.ok([])
+    } catch {
+        NodeErr { code, msg } => GrpcReply.err(code, msg),
+    }
+}
+
+priv fn node_unstage_volume(req: [u8]) -> GrpcReply needs { NodeBackend } {
+    let decoded = try decode_node_unstage_volume_request(req)
+    let r = match decoded {
+        .Ok(v) => v,
+        .Err(_) => return GrpcReply.err(GRPC_INVALID_ARGUMENT, "invalid NodeUnstageVolumeRequest protobuf"),
+    }
+    if r.volume_id.is_empty() {
+        return GrpcReply.err(GRPC_INVALID_ARGUMENT, "volume_id is required")
+    }
+    if !validate_abs_path(r.staging_target_path) {
+        return GrpcReply.err(GRPC_INVALID_ARGUMENT, "staging_target_path must be an absolute clean path")
+    }
+    try {
+        NodeBackend.unstage_volume(r.volume_id, r.staging_target_path)?
+        GrpcReply.ok([])
+    } catch {
+        NodeErr { code, msg } => {
+            if code == GRPC_NOT_FOUND {
+                GrpcReply.ok([])
+            } else {
+                GrpcReply.err(code, msg)
+            }
+        }
+    }
+}
+
+priv fn node_publish_volume(req: [u8]) -> GrpcReply needs { NodeBackend } {
+    let decoded = try decode_node_publish_volume_request(req)
+    let r = match decoded {
+        .Ok(v) => v,
+        .Err(_) => return GrpcReply.err(GRPC_INVALID_ARGUMENT, "invalid NodePublishVolumeRequest protobuf"),
+    }
+    if r.volume_id.is_empty() {
+        return GrpcReply.err(GRPC_INVALID_ARGUMENT, "volume_id is required")
+    }
+    if !validate_abs_path(r.staging_target_path) {
+        return GrpcReply.err(GRPC_INVALID_ARGUMENT, "staging_target_path must be an absolute clean path")
+    }
+    if !validate_abs_path(r.target_path) {
+        return GrpcReply.err(GRPC_INVALID_ARGUMENT, "target_path must be an absolute clean path")
+    }
+    let cap = match r.volume_capability {
+        .Some(c) => c,
+        .None => return GrpcReply.err(GRPC_INVALID_ARGUMENT, "volume_capability is required"),
+    }
+    let validated = match validate_node_capability(cap) {
+        .Ok(v) => v,
+        .Err(msg) => return GrpcReply.err(GRPC_INVALID_ARGUMENT, msg),
+    }
+    let cap_is_readonly = validated.0
+    let is_block = validated.1
+    let fs_type = validated.2
+    let mount_flags = validated.3
+    if cap_is_readonly && !r.readonly {
+        return GrpcReply.err(GRPC_INVALID_ARGUMENT, "read-only volume capability requires readonly=true")
+    }
+    let effective_readonly = r.readonly || cap_is_readonly
+    let spec = PublishSpec {
+        volume_id: r.volume_id.clone(),
+        staging_target_path: r.staging_target_path.clone(),
+        target_path: r.target_path.clone(),
+        readonly: effective_readonly,
+        is_block: is_block,
+        fs_type: fs_type.clone(),
+        mount_flags: mount_flags.clone(),
+        publish_context: node_clone_map(r.publish_context),
+        volume_context: node_clone_map(r.volume_context),
+    }
+    try {
+        NodeBackend.publish_volume(spec)?
+        GrpcReply.ok([])
+    } catch {
+        NodeErr { code, msg } => GrpcReply.err(code, msg),
+    }
+}
+
+priv fn node_unpublish_volume(req: [u8]) -> GrpcReply needs { NodeBackend } {
+    let decoded = try decode_node_unpublish_volume_request(req)
+    let r = match decoded {
+        .Ok(v) => v,
+        .Err(_) => return GrpcReply.err(GRPC_INVALID_ARGUMENT, "invalid NodeUnpublishVolumeRequest protobuf"),
+    }
+    if r.volume_id.is_empty() {
+        return GrpcReply.err(GRPC_INVALID_ARGUMENT, "volume_id is required")
+    }
+    if !validate_abs_path(r.target_path) {
+        return GrpcReply.err(GRPC_INVALID_ARGUMENT, "target_path must be an absolute clean path")
+    }
+    try {
+        NodeBackend.unpublish_volume(r.volume_id, r.target_path)?
+        GrpcReply.ok([])
+    } catch {
+        NodeErr { code, msg } => {
+            if code == GRPC_NOT_FOUND {
+                GrpcReply.ok([])
+            } else {
+                GrpcReply.err(code, msg)
+            }
+        }
+    }
+}
+
+priv fn node_expand_volume(req: [u8]) -> GrpcReply needs { NodeBackend } {
+    let decoded = try decode_node_expand_volume_request(req)
+    let r = match decoded {
+        .Ok(v) => v,
+        .Err(_) => return GrpcReply.err(GRPC_INVALID_ARGUMENT, "invalid NodeExpandVolumeRequest protobuf"),
+    }
+    if r.volume_id.is_empty() {
+        return GrpcReply.err(GRPC_INVALID_ARGUMENT, "volume_id is required")
+    }
+    if !validate_abs_path(r.volume_path) {
+        return GrpcReply.err(GRPC_INVALID_ARGUMENT, "volume_path must be an absolute clean path")
+    }
+    if !r.staging_target_path.is_empty() && !validate_abs_path(r.staging_target_path) {
+        return GrpcReply.err(GRPC_INVALID_ARGUMENT, "staging_target_path must be an absolute clean path")
+    }
+    let required_bytes: i64 = 0
+    let limit_bytes: i64 = 0
+    if r.capacity_range is .Some(cr) {
+        if cr.required_bytes < 0 || cr.limit_bytes < 0 {
+            return GrpcReply.err(GRPC_INVALID_ARGUMENT, "capacity_range bytes must be non-negative")
+        }
+        if cr.required_bytes > 0 && cr.limit_bytes > 0 && cr.required_bytes > cr.limit_bytes {
+            return GrpcReply.err(GRPC_INVALID_ARGUMENT, "capacity_range required_bytes exceeds limit_bytes")
+        }
+        if cr.required_bytes > NODE_MAX_VOLUME_BYTES {
+            return GrpcReply.err(NODE_GRPC_OUT_OF_RANGE, "required_bytes exceeds maximum volume size")
+        }
+        limit_bytes = cr.limit_bytes
+        if cr.required_bytes > 0 {
+            let rem = cr.required_bytes % NODE_CAPACITY_ALIGN_BYTES
+            let aligned = if rem == 0 {
+                cr.required_bytes
+            } else {
+                cr.required_bytes + (NODE_CAPACITY_ALIGN_BYTES - rem)
+            }
+            if aligned > NODE_MAX_VOLUME_BYTES {
+                return GrpcReply.err(NODE_GRPC_OUT_OF_RANGE, "aligned required_bytes exceeds maximum volume size")
+            }
+            if cr.limit_bytes > 0 && aligned > cr.limit_bytes {
+                return GrpcReply.err(NODE_GRPC_OUT_OF_RANGE, "aligned required_bytes exceeds limit_bytes")
+            }
+            required_bytes = aligned
+        } else if cr.limit_bytes > 0 && cr.limit_bytes < NODE_MIN_VOLUME_BYTES {
+            return GrpcReply.err(NODE_GRPC_OUT_OF_RANGE, "limit_bytes below minimum volume size")
+        }
+    }
+    let is_block = if r.volume_capability is .Some(cap) {
+        match validate_node_capability(cap) {
+            .Ok(v) => v.1,
+            .Err(msg) => return GrpcReply.err(GRPC_INVALID_ARGUMENT, msg),
+        }
+    } else {
+        false
+    }
+    try {
+        let cap_bytes = NodeBackend.expand_volume(
+            r.volume_id,
+            r.volume_path,
+            r.staging_target_path,
+            required_bytes,
+            limit_bytes,
+            is_block,
+        )?
+        let body = encode_node_expand_volume_response(NodeExpandVolumeResponse {
+            capacity_bytes: cap_bytes,
+        })
+        GrpcReply.ok(move body)
+    } catch {
+        NodeErr { code, msg } => GrpcReply.err(code, msg),
+    }
+}
+
+/// Routes `/csi.v1.Node/*` RPCs using the supplied `cfg`.
+/// Returns `.None` for non-Node paths so Controller and Identity routers can compose cleanly.
+pub fn handle_node(cfg: NodeConfig, path: str, req: [u8]) -> Option<GrpcReply> needs { NodeBackend } {
+    if path == PATH_NODE_GET_CAPABILITIES {
+        .Some(node_get_capabilities(req))
+    } else if path == PATH_NODE_GET_INFO {
+        .Some(node_get_info(cfg, req))
+    } else if path == PATH_NODE_STAGE_VOLUME {
+        .Some(node_stage_volume(req))
+    } else if path == PATH_NODE_UNSTAGE_VOLUME {
+        .Some(node_unstage_volume(req))
+    } else if path == PATH_NODE_PUBLISH_VOLUME {
+        .Some(node_publish_volume(req))
+    } else if path == PATH_NODE_UNPUBLISH_VOLUME {
+        .Some(node_unpublish_volume(req))
+    } else if path == PATH_NODE_EXPAND_VOLUME {
+        .Some(node_expand_volume(req))
+    } else {
+        .None
+    }
+}
+
+/// `GrpcHandler` composing `csi.v1.Identity` and `csi.v1.Node`, returning `UNIMPLEMENTED` for unknown paths.
+pub layer NodeService(id_cfg: IdentityConfig, node_cfg: NodeConfig): GrpcHandler needs { NodeBackend } {
+    fn handle(path: str, req: [u8]) -> GrpcReply {
+        match handle_identity(id_cfg, id_cfg.ready, path, req) {
+            .Some(reply) => reply,
+            .None => match handle_node(node_cfg, path, req) {
+                .Some(reply) => reply,
+                .None => GrpcReply.err(GRPC_UNIMPLEMENTED, "unimplemented method: $path"),
+            },
+        }
+    }
+}
