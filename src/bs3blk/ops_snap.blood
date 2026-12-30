@@ -103,14 +103,13 @@ priv fn snap_best_effort_unregister(
     ticket: FenceTicket,
     deadline_ms: u64,
 ) -> () needs { base.Outbound, bs3blk.BootClock, std.sys.Clock, std.sys.Random } {
-    let _ = try {
-        let now = boottime_ms()?
-        let rem = if deadline_ms > now { deadline_ms - now } else { HEAD_HTTP_TIMEOUT_MS }
-        let cleanup_ms = std.num.min(rem, HEAD_HTTP_TIMEOUT_MS)
-        fence_unregister(store, ticket, cleanup_ms)?
-    } catch {
-        // bandage-ignore-next-line empty-catch-swallow -- best-effort cleanup intentionally ignores fence errors
-        BlkErr { .. } => (),
+    let now = boottime_ms() catch {
+        BlkErr { .. } => return (),
+    }
+    let rem = if deadline_ms > now { deadline_ms - now } else { HEAD_HTTP_TIMEOUT_MS }
+    let cleanup_ms = std.num.min(rem, HEAD_HTTP_TIMEOUT_MS)
+    let _ = try { fence_unregister(store, ticket, cleanup_ms)?; true } catch {
+        BlkErr { .. } => false,
     }
 }
 
@@ -789,7 +788,7 @@ priv fn snap_tombstone_staging_fail(
         cur_ticket = snap_set_committing(
             store,
             cur_ticket,
-            head_key.clone(),
+            head_key,
             "if_match",
             cur_etag.clone(),
             tomb_cid.clone(),
@@ -797,7 +796,7 @@ priv fn snap_tombstone_staging_fail(
         )?
         let outcome = cas_put_if_match(
             store,
-            head_key.clone(),
+            head_key,
             cur_etag.clone(),
             body,
             tomb_cid,
@@ -813,7 +812,7 @@ priv fn snap_tombstone_staging_fail(
             .Conflict => {
                 // Re-read the head: a reconciler may have bumped the ETag while
                 // the head is still `"staging"` (retry) or already tombstoned.
-                let got = try { snap_get(store, head_key.clone(), deadline_ms)? } catch {
+                let got = try { snap_get(store, head_key, deadline_ms)? } catch {
                     BlkErr { errno, msg } => fail BlkErr { errno, msg },
                 }
                 let (fresh_head, fresh_etag) = match got {
@@ -848,10 +847,9 @@ priv fn snap_tombstone_staging_fail(
                 cur_etag = fresh_etag
                 manifest_backoff(deadline_ms, 10)?
             },
-            .Rejected { errno, msg, .. } => {
+            .Rejected { msg, .. } => {
                 // Retain the fence: an earlier timed-out PUT may still be in flight.
-                let final_errno = if errno == 0 { EIO } else { errno }
-                fail BlkErr { errno: final_errno, msg }
+                fail BlkErr { errno: EIO, msg }
             },
             .Uncertain { msg } => {
                 fail BlkErr { errno: EIO, msg: "conditional write outcome uncertain: $msg" }
