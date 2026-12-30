@@ -535,7 +535,7 @@ priv fn parse_opts(args: [str]) -> BlockOpts fails { BadUsage } {
             if v.trim().is_empty() {
                 fail BadUsage { why: "--target-prefix must not be empty" }
             }
-            o.target_prefix = .Some(v.trim().clone())
+            o.target_prefix = .Some(v.clone())
         } else if name == "target-region" {
             if v.trim().is_empty() {
                 fail BadUsage { why: "--target-region must not be empty" }
@@ -730,16 +730,16 @@ priv fn target_store_cfg(
     let server = try { bs3blk.normalize_server_url(server_raw, o.plain_http)? } catch {
         bs3blk.BlkErr { msg, .. } => fail BadUsage { why: msg },
     }
-    let target_pair: Option<(str, str)> = .None
-    for (a, s) in [
-        ("BS3_TARGET_ACCESS_KEY", "BS3_TARGET_SECRET_KEY"),
-        ("S0_TARGET_ACCESS_KEY", "S0_TARGET_SECRET_KEY"),
+    let target_pair: Option<(str, str, str)> = .None
+    for (a, s, st) in [
+        ("BS3_TARGET_ACCESS_KEY", "BS3_TARGET_SECRET_KEY", "BS3_TARGET_SESSION_TOKEN"),
+        ("S0_TARGET_ACCESS_KEY", "S0_TARGET_SECRET_KEY", "S0_TARGET_SESSION_TOKEN"),
     ] {
         let av = std.sys.Env.var_non_empty(a)
         let sv = std.sys.Env.var_non_empty(s)
         if av.is_none() && sv.is_none() { continue }
         if av is .Some(x) && sv is .Some(y) {
-            if target_pair.is_none() { target_pair = .Some((x.clone(), y.clone())) }
+            if target_pair.is_none() { target_pair = .Some((x.clone(), y.clone(), st.clone())) }
         } else {
             fail BadUsage { why: "set both $a and $s" }
         }
@@ -750,7 +750,7 @@ priv fn target_store_cfg(
     if target_pair is .Some(pair) {
         access = pair.0.clone()
         secret = pair.1.clone()
-        session_token = env_or(["BS3_TARGET_SESSION_TOKEN", "S0_TARGET_SESSION_TOKEN"], "")
+        session_token = env_or([pair.2.clone()], "")
     } else if server == src_cfg.server {
         access = src_cfg.access.clone()
         secret = src_cfg.secret.clone()
@@ -1296,8 +1296,9 @@ priv fn backups_json(backups: [bs3blk.BackupManifest]) -> str {
         for j in 0..m.wal_tail.len() {
             if j > 0 { out.push_byte(',') }
             out.push_byte('{')
-            json_u64(mut out, false, "seq", m.wal_tail[j].seq)
-            json_u64(mut out, true, "uid", m.wal_tail[j].uid)
+            let uh = bs3blk.u64_to_hex16(m.wal_tail[j].uid)
+            json_u64(mut out, false, "s", m.wal_tail[j].seq)
+            json_str(mut out, true, "u", uh)
             out.push_byte('}')
         }
         out.push_byte(']')
@@ -2346,7 +2347,7 @@ priv fn dispatch(o: BlockOpts) -> u8 needs { bs3blk.BlkSlots, std.sys.Host, base
         vol = t.vol.clone()
     } else if cmd == "snapshot" {
         if w.len() < 2 {
-            fail BadUsage { why: "usage: bs3 block snapshot <create|list|rm> ..." }
+            fail BadUsage { why: "usage: bs3 block snapshot <create|list|rm|prune> ..." }
         }
         let sub = w[1].clone()
         if sub == "create" {
@@ -2899,9 +2900,9 @@ usage: bs3 block snapshot prune <bucket>/<vol> [--keep-last N] [--keep-hourly N]
 Prune active snapshots under a retention policy. At least one keep count must be positive.
 
   --keep-last N        keep the newest N snapshots
-  --keep-hourly N      keep the newest snapshot from each of the last N UTC hours
-  --keep-daily N       keep the newest snapshot from each of the last N UTC days
-  --keep-weekly N      keep the newest snapshot from each of the last N ISO weeks
+  --keep-hourly N      keep the newest snapshot from each of the last N distinct populated UTC hours
+  --keep-daily N       keep the newest snapshot from each of the last N distinct populated UTC days
+  --keep-weekly N      keep the newest snapshot from each of the last N distinct populated ISO weeks
   --dry-run            report what would be deleted without deleting
   --json               print the prune summary as JSON
 """
@@ -2928,7 +2929,7 @@ Incrementally back up an immutable snapshot to a target bucket/prefix.
   --target-bucket B    destination bucket for the backup (required)
   --target-server URL  destination server URL (default: BS3_TARGET_URL, S0_TARGET_URL or --server)
   --target-prefix P    destination key prefix (default: _bs3blk/)
-  --target-region R    destination signing region (default: BS3_TARGET_REGION or source region)
+  --target-region R    destination signing region (default: BS3_TARGET_REGION, S0_TARGET_REGION or source region)
   --json               print BackupStats as JSON
 Target credentials come from BS3_TARGET_ACCESS_KEY/BS3_TARGET_SECRET_KEY (or S0_TARGET_*),
 falling back to the source credentials when the target server equals the source server.
@@ -2969,7 +2970,7 @@ Restore a backup into a new active destination volume.
 
   --target-server URL  destination server URL (default: BS3_TARGET_URL, S0_TARGET_URL or --server)
   --target-prefix P    destination key prefix (default: _bs3blk/)
-  --target-region R    destination signing region (default: BS3_TARGET_REGION or source region)
+  --target-region R    destination signing region (default: BS3_TARGET_REGION, S0_TARGET_REGION or source region)
   --json               print RestoreStats as JSON
 Target credentials come from BS3_TARGET_ACCESS_KEY/BS3_TARGET_SECRET_KEY (or S0_TARGET_*),
 falling back to the source credentials when the target server equals the source server.
