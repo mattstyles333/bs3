@@ -25,6 +25,20 @@ pub fn main() -> u8 needs { std.sys.Host, std.os.Libc } {
             }
         }
     }
+    if !args.is_empty() && args[0] == "cosi" {
+        let pool = bs3blk.BoundedPool.new()
+        defer bs3blk.BoundedPool.close(move pool)
+        return provide { tls.awslc.Sys, bs3blk.BootClock, bs3blk.BlkSlots, std.tasks.PoolTasks, std.sys.Threads.Live, PooledOutbound, csi.UnixSock } {
+            if !bs3blk.BoundedPool.box_handle(pool) {
+                std.sys.Stdio.eprintln("bs3: cannot register outbound pool")
+                1
+            } else {
+                let code = run_cosi(args)
+                bs3blk.BoundedPool.unbox_close()
+                code
+            }
+        }
+    }
     if !args.is_empty() && args[0] == "mount" { return provide { tls.awslc.Sys, tls.awslc.Live, fuse.Scm, std.tasks.PoolTasks } { run_mount(args) } }
     if args.is_empty() || args[0] != "server" {
         return provide { tls.awslc.Sys, tls.awslc.Live, http.DnsLookup, http.ClientFetch(cli.DIRECT), cli.Outbound.Direct } { cli.run_command(args) }
