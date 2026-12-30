@@ -174,7 +174,7 @@ priv fn send_object(mut a: S3, mut o: Op, move x: base.Object, latest: bool, now
     let status: u32 = if failing != 0 { failing } else { 200 }
     let sums_wanted = if auth.seen(o.r.head, "x-amz-checksum-mode") is .Some(v) { v == "ENABLED" } else { false }
     if o.r.arg("partNumber") is .Some(_) {
-        if o.r.head.header("range").is_some() { fail refuse("InvalidRequest", "Cannot specify both Range header and partNumber query parameter") }
+        if o.r.head.has_header("range") { fail refuse("InvalidRequest", "Cannot specify both Range header and partNumber query parameter") }
         let n = part_number(o)?.to_u64()
         if x.parts.is_empty() {
             if n > 1 { fail refuse("InvalidPart", "The requested partnumber is not satisfiable") }
@@ -195,7 +195,7 @@ priv fn send_object(mut a: S3, mut o: Op, move x: base.Object, latest: bool, now
             status = 206
             h.push(("x-amz-mp-parts-count", "${x.parts.len()}"))
         }
-    } else if failing == 0 && o.r.head.header("range") is .Some(t) && same_version(o.r.head, x) {
+    } else if failing == 0 && o.r.head.header_view("range") is .Some(t) && same_version(o.r.head, x) {
         match range(t, x.size) {
             .Whole => {}
             .Part { from: f, len: n } => { from = f; len = n; status = 206 }
@@ -231,7 +231,7 @@ priv fn part_sums(x: base.Object, i: u64, mut h: Vec<(str, str)>) {
 }
 
 priv fn same_version(h: base.Head, x: base.Object) -> bool {
-    let .Some(t) = h.header("if-range") else { return true }
+    let .Some(t) = h.header_view("if-range") else { return true }
     if parse_date(t) is .Some(d) { return d / 1000 == x.modified_ms / 1000 }
     !t.starts_with("W/") && bare_tag(t) == x.etag
 }

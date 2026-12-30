@@ -2,8 +2,10 @@ namespace auth
 
 /// What one gateway remembers between requests, to save repeated work: which credentials have signed correctly, and the
 /// rules of the policies it has read. Forgetting any of it changes no answer, but a new directory needs a new one.
-pub struct Memo { known: Map<str, Known>, user_rules: Map<Vec<u8>, Option<Rules>>, bucket_rules: Map<Vec<u8>, Option<Rules>>, canon: std.bytes.Bytes, text: std.bytes.Bytes }
-pub fn Memo.new() -> Memo { Memo { known: Map.new(), user_rules: Map.new(), bucket_rules: Map.new(), canon: std.bytes.Bytes.new(), text: std.bytes.Bytes.new() } }
+pub struct Memo { known: Map<str, Known>, user_rules: Map<Vec<u8>, Option<Rules>>, bucket_rules: Map<Vec<u8>, Option<Rules>>, canon: std.bytes.Bytes, text: std.bytes.Bytes,
+    q_text: str, q_args: Vec<(str, str)>, q_ok: bool }
+pub fn Memo.new() -> Memo { Memo { known: Map.new(), user_rules: Map.new(), bucket_rules: Map.new(), canon: std.bytes.Bytes.new(), text: std.bytes.Bytes.new(),
+    q_text: "", q_args: [], q_ok: false } }
 
 priv struct Known { key: std.crypto.HmacSha256, holder: Holder, who: base.Identity }
 
@@ -26,7 +28,7 @@ pub fn Memo.authenticate_body(mut m: Memo, dir: Directory, h: base.Head, body: [
         let payload = if (seen(h, "x-amz-content-sha256") ?? "").is_empty() { std.enc.hex_str(std.crypto.sha256(body)) } else { "" }
         let who = judge_head(mut m, dir, h, payload, now)?
         let out: Vec<u8> = []
-        let b = open_body(dir, h, who)?
+        let b = open_body(dir, h, who, .Some(m))?
         feed_body(mut b, body, mut out)?
         let _ = finish_body(move b)?
         who
@@ -45,7 +47,20 @@ priv fn judge_head(mut m: Memo, dir: Directory, h: base.Head, payload: str, now:
         if !a.contains("Credential=root/") { fail base.s3("InvalidAccessKeyId") }
         return base.Identity { user: ROOT, access: ROOT, root: true, policies: [], session_policy: [] }
     }
-    let args = query_args(h.query)?
+    let cached = m.q_ok && m.q_text == h.query
+    let args: Vec<(str, str)> = if cached { std.mem.take(mut m.q_args) } else { query_args(h.query)? }
+    let out: Result<base.Identity, base.Fault> = try judge_args(mut m, dir, h, args, payload, now)
+    if cached {
+        m.q_args = args
+    } else if !h.query.is_empty() {
+        m.q_text = h.query.clone()
+        m.q_args = args.clone()
+        m.q_ok = true
+    }
+    match out { .Ok(who) => who, .Err(f) => fail f }
+}
+
+priv fn judge_args(mut m: Memo, dir: Directory, h: base.Head, args: [(str, str)], payload: str, now: base.Now) -> base.Identity fails { base.Fault } {
     let .Some(c) = read_claim(h, args)? else { return base.Identity.nobody() }
     if c.service != "s3" && (h.method != "POST" || h.path != "/") { fail bad("AuthorizationHeaderMalformed", "The service in the Credential must be s3") }
     if c.payload.is_empty() && payload.is_empty() { fail bad("InvalidRequest", "Missing required header for this request: x-amz-content-sha256") }

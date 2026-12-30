@@ -89,9 +89,32 @@ priv fn all_token(d: [u8]) -> bool {
     d.len() > 0
 }
 
+priv fn eq_ci(d: [u8], s: str) -> bool {
+    if d.len() != s.len() { return false }
+    for i in 0..d.len() {
+        let b = d[i]
+        let low = if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+        if low != s.byte(i) { return false }
+    }
+    true
+}
+
+/// Common header names, lower case, kept as literals so parsing them needs no heap buffer.
+priv const KNOWN_NAMES: [str; 41] = [
+    "host", "date", "range", "expect", "via", "te", "connection", "authorization", "content-type", "content-md5",
+    "content-length", "user-agent", "accept-encoding", "transfer-encoding", "content-encoding", "cache-control",
+    "x-amz-date", "x-amz-acl", "x-amz-tagging", "x-amz-copy-source", "x-amz-content-sha256", "x-amz-security-token",
+    "x-amz-storage-class", "x-amz-decoded-content-length", "x-amz-metadata-directive", "x-amz-copy-source-range",
+    "x-amz-checksum-mode", "x-amz-checksum-algorithm", "x-amz-checksum-type", "x-amz-checksum-crc32",
+    "x-amz-checksum-crc32c", "x-amz-checksum-crc64nvme", "x-amz-checksum-sha1", "x-amz-checksum-sha256",
+    "x-amz-checksum-sha512", "x-amz-sdk-checksum-algorithm", "x-amz-trailer", "x-amz-expected-bucket-owner",
+    "x-amz-request-payer", "x-amz-server-side-encryption", "x-amz-website-redirect-location",
+]
+
 /// A header name in lower case, or a failure if it isn't a token.
 priv fn lower_token(d: [u8]) -> str fails { Refusal } {
     if d.len() == 0 { fail Refusal.Malformed }
+    for n in KNOWN_NAMES { if n.len() == d.len() && eq_ci(d, n) { return n.clone() } }
     let out = std.bytes.Bytes.with_capacity(d.len())
     for b in d {
         if !is_token(b) { fail Refusal.Malformed }
@@ -151,7 +174,16 @@ priv fn host_ok(h: str) -> bool {
 }
 
 priv fn lists(list: str, want: str) -> bool {
-    for x in list.split(",") { if std.text.eq_ignore_ascii_case(x.trim(), want) { return true } }
+    let at: u64 = 0
+    while at <= list.len() {
+        let end = std.text.find_byte_in(list, at, list.len(), ',')
+        let a = at
+        let b = end
+        while a < b && (list.byte(a) == ' ' || list.byte(a) == '\t') { a += 1 }
+        while b > a && (list.byte(b - 1) == ' ' || list.byte(b - 1) == '\t') { b -= 1 }
+        if b - a == want.len() && std.text.eq_ignore_ascii_case(list[a..b], want) { return true }
+        at = end + 1
+    }
     false
 }
 
@@ -172,7 +204,7 @@ pub fn read_head(d: [u8], from: Origin) -> Request fails { Refusal } {
     let target = line[a + 1..b]
     for x in target { if x <= 32 || x == 127 || x == '#' { fail Refusal.Malformed } }
 
-    let headers: Vec<(str, str)> = []
+    let headers: Vec<(str, str)> = Vec.with_capacity(16)
     let host: Option<u64> = .None
     let length: Option<u64> = .None
     let coding: Option<str> = .None
@@ -203,7 +235,16 @@ pub fn read_head(d: [u8], from: Origin) -> Request fails { Refusal } {
             "transfer-encoding" => { coding = .Some(value.clone()) }
             "expect" => { expect = .Some(value.clone()) }
             "connection" => {
-                for x in value.split(",") { let y = x.trim(); if !y.is_empty() && !all_token(y) { fail Refusal.Malformed } }
+                let cat: u64 = 0
+                while cat <= value.len() {
+                    let end = std.text.find_byte_in(value, cat, value.len(), ',')
+                    let a = cat
+                    let b = end
+                    while a < b && (value.byte(a) == ' ' || value.byte(a) == '\t') { a += 1 }
+                    while b > a && (value.byte(b - 1) == ' ' || value.byte(b - 1) == '\t') { b -= 1 }
+                    if b > a && !all_token(value[a..b]) { fail Refusal.Malformed }
+                    cat = end + 1
+                }
                 close = close || lists(value, "close")
                 stay = stay || lists(value, "keep-alive")
             }
@@ -266,9 +307,14 @@ priv fn forwarded(ip: std.sys.IpAddr, headers: [(str, str)]) -> (std.sys.IpAddr,
     (peer, tls)
 }
 
-priv fn last(list: str) -> str {
-    let parts = list.split(",")
-    parts[parts.len() - 1].trim().clone()
+priv fn last(list: str) -> view str from { list } {
+    let at = std.bytes.rfind_byte(list, ',') ?? 0
+    let from = if at == 0 && !list.starts_with(",") { 0 } else { at + 1 }
+    let a = from
+    let b = list.len()
+    while a < b && (list.byte(a) == ' ' || list.byte(a) == '\t') { a += 1 }
+    while b > a && (list.byte(b - 1) == ' ' || list.byte(b - 1) == '\t') { b -= 1 }
+    list[a..b]
 }
 
 pub fn parse_ip(s: str) -> Option<std.sys.IpAddr> {

@@ -6,6 +6,7 @@ priv const OTHERS: u64 = (1 << 63) + (1 << 61) + (1 << 60)
 priv const LISTENER: u64 = MINE | 0xffff
 pub const CONNS_MAX: u64 = 65535
 priv const TURN: u64 = 64
+priv const POOL_MAX: u64 = 16
 
 pub shareable service Peers { fn of(fd: std.os.Fd) -> Option<std.sys.IpAddr>; }
 pub layer Peers.Live: Peers needs { std.os.Libc } {
@@ -52,7 +53,7 @@ pub struct Web {
     conns: Vec<Conn>
     free: Vec<u64>
     noted: Vec<u64>
-    scratch: std.bytes.Bytes
+    pool: Vec<Vec<u8>>
     date: [u8; 37]
     date_s: u64
     sweep: u64
@@ -65,7 +66,7 @@ pub fn Web.new(move cfg: Config) -> Web fails { std.Malformed } {
     let trusted: Vec<Net> = []
     for p in cfg.proxies { trusted.push(parse_net(p)?) }
     cfg.max_conns = std.num.clamp(cfg.max_conns, 1, CONNS_MAX)
-    Web { cfg: move cfg, trusted: move trusted, listener: -1, conns: [], free: [], noted: [], scratch: std.bytes.Bytes.new(),
+    Web { cfg: move cfg, trusted: move trusted, listener: -1, conns: [], free: [], noted: [], pool: [],
         date: http.date_header(std.time.Timestamp { ns: 0 }), date_s: 0, sweep: 0, sweep_from: 0, next_out: 0, left: 0 }
 }
 
@@ -271,6 +272,20 @@ priv fn write(fd: i32, tx: std.VecDeque<Seg>) -> Did needs { std.sys.Net } {
     r
 }
 
+priv fn Web.take_buf(mut w: Web, want: u64) -> Vec<u8> {
+    let b: Vec<u8> = try { w.pool.pop()? } catch { std.NotFound { .. } => Vec.with_capacity(std.num.min(want, READ_MAX)) }
+    b.clear()
+    if b.cap() < std.num.min(want, READ_MAX) { return Vec.with_capacity(std.num.min(want, READ_MAX)) }
+    b
+}
+
+priv fn Web.keep_buf(mut w: Web, move b: Vec<u8>) {
+    if w.pool.len() >= POOL_MAX || b.cap() > READ_MAX { return }
+    let kept = b
+    kept.clear()
+    w.pool.push(move kept)
+}
+
 priv fn Web.turn(mut w: Web, mut poll: std.sys.Poller, i: u64, mut out: base.Out) needs { std.sys.Net, std.sys.Poll } {
     let fd = w.conns[i].fd
     let lingered = w.conns[i].flow.stage == Stage.Linger
@@ -289,18 +304,29 @@ priv fn Web.turn(mut w: Web, mut poll: std.sys.Poller, i: u64, mut out: base.Out
             }
             continue
         }
-        w.scratch.clear()
-        match recv(fd, mut w.scratch, want) {
+        // A whole chunk of a plain body goes straight on with its buffer; anything else is copied into `rx`
+        // and the receive buffer goes back to the bounded pool.
+        let whole = w.conns[i].flow.whole(want)
+        let raw = w.take_buf(want)
+        let got = std.bytes.Bytes.from_vec(move raw)
+        match recv(fd, mut got, want) {
             .Moved(n) => {
                 // Less than asked for means the socket is empty, which saves asking again. If the end came
                 // along with the bytes, `ready` keeps `ending`.
                 if n < want && !w.conns[i].ending { w.conns[i].readable = false }
-                // The receive buffer stays, so that it is not asked of the system again for every read.
-                w.conns[i].flow.feed_view(w.scratch.view_of())
+                if whole {
+                    match w.conns[i].flow.feed_owned(std.bytes.Bytes.into_vec(move got)) {
+                        .Some(back) => w.keep_buf(move back),
+                        .None => {}
+                    }
+                } else {
+                    w.conns[i].flow.feed_view(got.view_of())
+                    w.keep_buf(std.bytes.Bytes.into_vec(move got))
+                }
             }
-            .Blocked => { w.conns[i].readable = false }
-            .Ended => { w.conns[i].readable = false; w.conns[i].flow.ended() }
-            .Broke => w.conns[i].flow.cut(),
+            .Blocked => { w.conns[i].readable = false; w.keep_buf(std.bytes.Bytes.into_vec(move got)) }
+            .Ended => { w.conns[i].readable = false; w.conns[i].flow.ended(); w.keep_buf(std.bytes.Bytes.into_vec(move got)) }
+            .Broke => { w.conns[i].flow.cut(); w.keep_buf(std.bytes.Bytes.into_vec(move got)) }
         }
     }
     let to = base.at_lane(out.me.node, .S3, w.cfg.lane)
