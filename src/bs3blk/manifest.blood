@@ -1,0 +1,833 @@
+namespace bs3blk
+
+/// Result of `truncate_root`: the new immutable root key and updated chunk sequence.
+@derive(Eq, Show)
+pub struct TruncateResult {
+    pub root_key: str
+    pub next_chunk_seq: u64
+}
+
+priv fn manifest_timeout_deadline(timeout_ms: u64) -> u64 needs { bs3blk.BootClock } fails { BlkErr } {
+    if timeout_ms == 0 {
+        fail BlkErr { errno: EINVAL, msg: "timeout_ms must be positive" }
+    }
+    let now = boottime_ms()?
+    if timeout_ms > std.u64.MAX - now {
+        fail BlkErr { errno: EINVAL, msg: "timeout overflow" }
+    }
+    now + timeout_ms
+}
+
+priv fn manifest_remaining(deadline_ms: u64) -> u64 needs { bs3blk.BootClock } fails { BlkErr } {
+    let now = boottime_ms()?
+    if now >= deadline_ms {
+        fail BlkErr { errno: EIO, msg: "operation deadline exceeded" }
+    }
+    deadline_ms - now
+}
+
+priv fn manifest_backoff(deadline_ms: u64, cap_ms: u64) needs { bs3blk.BootClock, std.sys.Clock } fails { BlkErr } {
+    let rem = manifest_remaining(deadline_ms)?
+    let wait_ms = std.num.min(cap_ms, rem)
+    if wait_ms > 0 {
+        std.sys.Clock.sleep(std.time.millis(wait_ms.to_i64()))
+    }
+}
+
+priv fn manifest_validate_tail(tail: [WalRef], errno: i32) fails { BlkErr } {
+    if tail.len() > MAX_WAL_TAIL {
+        fail BlkErr { errno, msg: "wal_tail exceeds MAX_WAL_TAIL" }
+    }
+    let prev: u64 = 0
+    let i: u64 = 0
+    while i < tail.len() {
+        let s = tail[i].seq
+        if s == 0 {
+            fail BlkErr { errno, msg: "wal_tail seq must be > 0" }
+        }
+        if i > 0 && s <= prev {
+            fail BlkErr { errno, msg: "wal_tail seq must be strictly increasing" }
+        }
+        prev = s
+        i += 1
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Strict verified loaders (fail closed with EIO).
+// ---------------------------------------------------------------------------
+
+priv fn load_root_until(
+    store: Store,
+    rel_key: str,
+    expected_size_bytes: u64,
+    expected_chunk_bytes: u32,
+    deadline_ms: u64,
+) -> RootMap needs { base.Outbound, bs3blk.BootClock, std.sys.Clock } fails { BlkErr } {
+    let max_chunks = validate_volume_size_eio(expected_size_bytes, expected_chunk_bytes)?
+    validate_rel_key(rel_key)?
+    let rem = manifest_remaining(deadline_ms)?
+    let got = try { store.get(rel_key, rem)? } catch {
+        BlkErr { msg, .. } => fail BlkErr { errno: EIO, msg },
+    }
+    let after = boottime_ms()?
+    if after > deadline_ms {
+        fail BlkErr { errno: EIO, msg: "root load past deadline" }
+    }
+    let body = match got {
+        .Found { body, etag: _ } => body,
+        .NotFound => fail BlkErr { errno: EIO, msg: "root object not found" },
+    }
+    let root = try { decode_root_map(body.view_of(), expected_size_bytes, expected_chunk_bytes)? } catch {
+        BlkErr { msg, .. } => fail BlkErr { errno: EIO, msg },
+    }
+    let ri: u64 = 0
+    while ri < root.entries.len() {
+        let sref = root.entries[ri]
+        if sref.shard_idx.to_u64() * SHARD_CHUNKS >= max_chunks {
+            fail BlkErr { errno: EIO, msg: "root shard_idx exceeds volume capacity" }
+        }
+        ri += 1
+    }
+    root
+}
+
+/// Loads and verifies a `.root` manifest; any absence, corruption, or mismatch fails `EIO`.
+pub fn load_root(
+    store: Store,
+    rel_key: str,
+    expected_size_bytes: u64,
+    expected_chunk_bytes: u32,
+    timeout_ms: u64,
+) -> RootMap needs { base.Outbound, bs3blk.BootClock, std.sys.Clock } fails { BlkErr } {
+    let deadline_ms = manifest_timeout_deadline(timeout_ms)?
+    load_root_until(store, rel_key, expected_size_bytes, expected_chunk_bytes, deadline_ms)?
+}
+
+priv fn load_shard_until(
+    store: Store,
+    sref: ShardRef,
+    expected_chunk_bytes: u32,
+    deadline_ms: u64,
+) -> ShardPage needs { base.Outbound, bs3blk.BootClock, std.sys.Clock } fails { BlkErr } {
+    if sref.owner.is_zero() || sref.uid == 0 || sref.shard_idx.to_u64() >= MAX_SHARDS || !valid_chunk_bytes(expected_chunk_bytes) {
+        fail BlkErr { errno: EIO, msg: "invalid shard reference or geometry" }
+    }
+    let key = sref.key("")
+    let rem = manifest_remaining(deadline_ms)?
+    let got = try { store.get(key, rem)? } catch {
+        BlkErr { msg, .. } => fail BlkErr { errno: EIO, msg },
+    }
+    let after = boottime_ms()?
+    if after > deadline_ms {
+        fail BlkErr { errno: EIO, msg: "shard load past deadline" }
+    }
+    let body = match got {
+        .Found { body, etag: _ } => body,
+        .NotFound => fail BlkErr { errno: EIO, msg: "shard object not found" },
+    }
+    try { decode_shard_page(body.view_of(), sref.shard_idx, expected_chunk_bytes)? } catch {
+        BlkErr { msg, .. } => fail BlkErr { errno: EIO, msg },
+    }
+}
+
+/// Loads and verifies a `.shd` shard page; any absence, corruption, or mismatch fails `EIO`.
+pub fn load_shard(
+    store: Store,
+    sref: ShardRef,
+    expected_chunk_bytes: u32,
+    timeout_ms: u64,
+) -> ShardPage needs { base.Outbound, bs3blk.BootClock, std.sys.Clock } fails { BlkErr } {
+    let deadline_ms = manifest_timeout_deadline(timeout_ms)?
+    load_shard_until(store, sref, expected_chunk_bytes, deadline_ms)?
+}
+
+priv fn load_wal_until(
+    store: Store,
+    vol_uuid: Uuid128,
+    wal_epoch: u64,
+    wref: WalRef,
+    max_chunks: u64,
+    deadline_ms: u64,
+) -> WalDelta needs { base.Outbound, bs3blk.BootClock, std.sys.Clock } fails { BlkErr } {
+    if vol_uuid.is_zero() || wref.seq == 0 || wref.uid == 0 || max_chunks == 0 || max_chunks > MAX_CHUNKS {
+        fail BlkErr { errno: EIO, msg: "invalid wal reference or bounds" }
+    }
+    let key = wref.key("", vol_uuid, wal_epoch)
+    let rem = manifest_remaining(deadline_ms)?
+    let got = try { store.get(key, rem)? } catch {
+        BlkErr { msg, .. } => fail BlkErr { errno: EIO, msg },
+    }
+    let after = boottime_ms()?
+    if after > deadline_ms {
+        fail BlkErr { errno: EIO, msg: "wal load past deadline" }
+    }
+    let body = match got {
+        .Found { body, etag: _ } => body,
+        .NotFound => fail BlkErr { errno: EIO, msg: "wal object not found" },
+    }
+    try { decode_wal_delta(body.view_of(), vol_uuid, wal_epoch, wref.seq, max_chunks)? } catch {
+        BlkErr { msg, .. } => fail BlkErr { errno: EIO, msg },
+    }
+}
+
+/// Loads and verifies a `.wal` delta; any absence, corruption, or mismatch fails `EIO`.
+pub fn load_wal(
+    store: Store,
+    vol_uuid: Uuid128,
+    wal_epoch: u64,
+    wref: WalRef,
+    max_chunks: u64,
+    timeout_ms: u64,
+) -> WalDelta needs { base.Outbound, bs3blk.BootClock, std.sys.Clock } fails { BlkErr } {
+    let deadline_ms = manifest_timeout_deadline(timeout_ms)?
+    load_wal_until(store, vol_uuid, wal_epoch, wref, max_chunks, deadline_ms)?
+}
+
+priv fn load_chunk_until(
+    store: Store,
+    cid: ChunkId,
+    expected_chunk_bytes: u32,
+    deadline_ms: u64,
+) -> Vec<u8> needs { base.Outbound, bs3blk.BootClock, std.sys.Clock } fails { BlkErr } {
+    if cid.is_zero() || cid.owner.is_zero() || cid.uid == 0 || !valid_chunk_bytes(expected_chunk_bytes) {
+        fail BlkErr { errno: EIO, msg: "invalid chunk reference or geometry" }
+    }
+    let key = cid.key("")
+    let rem = manifest_remaining(deadline_ms)?
+    let got = try { store.get(key, rem)? } catch {
+        BlkErr { msg, .. } => fail BlkErr { errno: EIO, msg },
+    }
+    let after = boottime_ms()?
+    if after > deadline_ms {
+        fail BlkErr { errno: EIO, msg: "chunk load past deadline" }
+    }
+    let body = match got {
+        .Found { body, etag: _ } => body,
+        .NotFound => fail BlkErr { errno: EIO, msg: "chunk object not found" },
+    }
+    if body.len() != expected_chunk_bytes.to_u64() {
+        fail BlkErr { errno: EIO, msg: "chunk object length mismatch" }
+    }
+    body
+}
+
+/// Loads a committed chunk payload, validating its identity and exact length (`EIO` on mismatch).
+pub fn load_chunk(
+    store: Store,
+    cid: ChunkId,
+    expected_chunk_bytes: u32,
+    timeout_ms: u64,
+) -> Vec<u8> needs { base.Outbound, bs3blk.BootClock, std.sys.Clock } fails { BlkErr } {
+    let deadline_ms = manifest_timeout_deadline(timeout_ms)?
+    load_chunk_until(store, cid, expected_chunk_bytes, deadline_ms)?
+}
+
+// ---------------------------------------------------------------------------
+// Immutable unique-<uid> uploaders (`If-None-Match: *`, fresh CSPRNG uid per attempt).
+// ---------------------------------------------------------------------------
+
+priv fn put_chunk_until(
+    store: Store,
+    owner: Uuid128,
+    epoch: u64,
+    seq: u64,
+    data: [u8],
+    expected_chunk_bytes: u32,
+    deadline_ms: u64,
+) -> ChunkId needs { base.Outbound, bs3blk.BootClock, std.sys.Clock, std.sys.Random } fails { BlkErr } {
+    if owner.is_zero() {
+        fail BlkErr { errno: EINVAL, msg: "chunk owner must be non-zero" }
+    }
+    if !valid_chunk_bytes(expected_chunk_bytes) {
+        fail BlkErr { errno: EINVAL, msg: "invalid chunk_bytes" }
+    }
+    if data.len() != expected_chunk_bytes.to_u64() {
+        fail BlkErr { errno: EINVAL, msg: "chunk data length mismatch" }
+    }
+    loop {
+        let rem = manifest_remaining(deadline_ms)?
+        let uid = rand_u64_nonzero()
+        let cid = ChunkId { owner, epoch, seq, uid }
+        let key = cid.key("")
+        let payload = data.to_vec()
+        let outcome = store.put_if_none_match(key, payload, rem)?
+        match outcome {
+            .Created { etag: _ } => {
+                let after = boottime_ms()?
+                if after > deadline_ms {
+                    fail BlkErr { errno: EIO, msg: "chunk upload past deadline" }
+                }
+                return cid
+            }
+            .Rejected { errno, msg, .. } => fail BlkErr { errno, msg },
+            .PreconditionFailed => manifest_backoff(deadline_ms, 10)?,
+            .Uncertain { .. } => manifest_backoff(deadline_ms, 50)?,
+        }
+    }
+}
+
+/// Uploads an immutable chunk at a fresh unique-`<uid>` key, returning its `ChunkId`.
+pub fn put_immutable_chunk(
+    store: Store,
+    owner: Uuid128,
+    epoch: u64,
+    seq: u64,
+    data: [u8],
+    expected_chunk_bytes: u32,
+    timeout_ms: u64,
+) -> ChunkId needs { base.Outbound, bs3blk.BootClock, std.sys.Clock, std.sys.Random } fails { BlkErr } {
+    let deadline_ms = manifest_timeout_deadline(timeout_ms)?
+    put_chunk_until(store, owner, epoch, seq, data, expected_chunk_bytes, deadline_ms)?
+}
+
+priv fn put_wal_until(
+    store: Store,
+    vol_uuid: Uuid128,
+    wal_epoch: u64,
+    wal_seq: u64,
+    entries: Vec<WalEntry>,
+    max_chunks: u64,
+    deadline_ms: u64,
+) -> WalRef needs { base.Outbound, bs3blk.BootClock, std.sys.Clock, std.sys.Random } fails { BlkErr } {
+    if vol_uuid.is_zero() {
+        fail BlkErr { errno: EINVAL, msg: "wal vol_uuid must be non-zero" }
+    }
+    if wal_seq == 0 {
+        fail BlkErr { errno: EINVAL, msg: "wal_seq must be positive" }
+    }
+    if max_chunks == 0 || max_chunks > MAX_CHUNKS {
+        fail BlkErr { errno: EINVAL, msg: "invalid max_chunks" }
+    }
+    let delta = WalDelta { vol_uuid, epoch: wal_epoch, wal_seq, entries: entries.clone() }
+    let encoded = encode_wal_delta(delta, max_chunks)?
+    loop {
+        let rem = manifest_remaining(deadline_ms)?
+        let uid = rand_u64_nonzero()
+        let wref = WalRef { seq: wal_seq, uid }
+        let key = wref.key("", vol_uuid, wal_epoch)
+        let payload = encoded.clone()
+        let outcome = store.put_if_none_match(key, payload, rem)?
+        match outcome {
+            .Created { etag: _ } => {
+                let after = boottime_ms()?
+                if after > deadline_ms {
+                    fail BlkErr { errno: EIO, msg: "wal upload past deadline" }
+                }
+                return wref
+            }
+            .Rejected { errno, msg, .. } => fail BlkErr { errno, msg },
+            .PreconditionFailed => manifest_backoff(deadline_ms, 10)?,
+            .Uncertain { .. } => manifest_backoff(deadline_ms, 50)?,
+        }
+    }
+}
+
+/// Uploads an immutable WAL delta at a fresh unique-`<uid>` key, returning its `WalRef`.
+pub fn put_immutable_wal(
+    store: Store,
+    vol_uuid: Uuid128,
+    wal_epoch: u64,
+    wal_seq: u64,
+    entries: Vec<WalEntry>,
+    max_chunks: u64,
+    timeout_ms: u64,
+) -> WalRef needs { base.Outbound, bs3blk.BootClock, std.sys.Clock, std.sys.Random } fails { BlkErr } {
+    let deadline_ms = manifest_timeout_deadline(timeout_ms)?
+    put_wal_until(store, vol_uuid, wal_epoch, wal_seq, entries, max_chunks, deadline_ms)?
+}
+
+priv fn put_shard_until(
+    store: Store,
+    owner: Uuid128,
+    epoch: u64,
+    rev: u64,
+    page: ShardPage,
+    deadline_ms: u64,
+) -> ShardRef needs { base.Outbound, bs3blk.BootClock, std.sys.Clock, std.sys.Random } fails { BlkErr } {
+    if owner.is_zero() {
+        fail BlkErr { errno: EINVAL, msg: "shard owner must be non-zero" }
+    }
+    let encoded = encode_shard_page(page)?
+    loop {
+        let rem = manifest_remaining(deadline_ms)?
+        let uid = rand_u64_nonzero()
+        let sref = ShardRef { shard_idx: page.shard_idx, owner, epoch, rev, uid }
+        let key = sref.key("")
+        let payload = encoded.clone()
+        let outcome = store.put_if_none_match(key, payload, rem)?
+        match outcome {
+            .Created { etag: _ } => {
+                let after = boottime_ms()?
+                if after > deadline_ms {
+                    fail BlkErr { errno: EIO, msg: "shard upload past deadline" }
+                }
+                return sref
+            }
+            .Rejected { errno, msg, .. } => fail BlkErr { errno, msg },
+            .PreconditionFailed => manifest_backoff(deadline_ms, 10)?,
+            .Uncertain { .. } => manifest_backoff(deadline_ms, 50)?,
+        }
+    }
+}
+
+/// Uploads an immutable shard page at a fresh unique-`<uid>` key, returning its `ShardRef`.
+pub fn put_immutable_shard(
+    store: Store,
+    owner: Uuid128,
+    epoch: u64,
+    rev: u64,
+    page: ShardPage,
+    timeout_ms: u64,
+) -> ShardRef needs { base.Outbound, bs3blk.BootClock, std.sys.Clock, std.sys.Random } fails { BlkErr } {
+    let deadline_ms = manifest_timeout_deadline(timeout_ms)?
+    put_shard_until(store, owner, epoch, rev, page, deadline_ms)?
+}
+
+priv fn put_root_until(
+    store: Store,
+    owner: Uuid128,
+    epoch: u64,
+    rev: u64,
+    root: RootMap,
+    deadline_ms: u64,
+) -> str needs { base.Outbound, bs3blk.BootClock, std.sys.Clock, std.sys.Random } fails { BlkErr } {
+    if owner.is_zero() {
+        fail BlkErr { errno: EINVAL, msg: "root owner must be non-zero" }
+    }
+    let encoded = encode_root_map(root)?
+    loop {
+        let rem = manifest_remaining(deadline_ms)?
+        let uid = rand_u64_nonzero()
+        let key = root_map_key("", owner, epoch, rev, uid)
+        let payload = encoded.clone()
+        let outcome = store.put_if_none_match(key, payload, rem)?
+        match outcome {
+            .Created { etag: _ } => {
+                let after = boottime_ms()?
+                if after > deadline_ms {
+                    fail BlkErr { errno: EIO, msg: "root upload past deadline" }
+                }
+                return key
+            }
+            .Rejected { errno, msg, .. } => fail BlkErr { errno, msg },
+            .PreconditionFailed => manifest_backoff(deadline_ms, 10)?,
+            .Uncertain { .. } => manifest_backoff(deadline_ms, 50)?,
+        }
+    }
+}
+
+/// Uploads an immutable root manifest at a fresh unique-`<uid>` key, returning its relative key.
+pub fn put_immutable_root(
+    store: Store,
+    owner: Uuid128,
+    epoch: u64,
+    rev: u64,
+    root: RootMap,
+    timeout_ms: u64,
+) -> str needs { base.Outbound, bs3blk.BootClock, std.sys.Clock, std.sys.Random } fails { BlkErr } {
+    let deadline_ms = manifest_timeout_deadline(timeout_ms)?
+    put_root_until(store, owner, epoch, rev, root, deadline_ms)?
+}
+
+/// Uploads an empty root manifest at `epoch = 0, rev = 0` for a new volume.
+pub fn put_empty_root(
+    store: Store,
+    owner: Uuid128,
+    size_bytes: u64,
+    chunk_bytes: u32,
+    timeout_ms: u64,
+) -> str needs { base.Outbound, bs3blk.BootClock, std.sys.Clock, std.sys.Random } fails { BlkErr } {
+    let _ = validate_volume_size(size_bytes, chunk_bytes)?
+    let deadline_ms = manifest_timeout_deadline(timeout_ms)?
+    let root = RootMap { size_bytes, chunk_bytes, entries: [] }
+    put_root_until(store, owner, 0, 0, root, deadline_ms)?
+}
+
+// ---------------------------------------------------------------------------
+// Manifest folding, grow, and aligned-safe truncation helpers.
+// ---------------------------------------------------------------------------
+
+priv fn manifest_root_refs(root: RootMap, max_shard: u32) -> Map<u32, ShardRef> {
+    let refs: Map<u32, ShardRef> = Map.new()
+    let i: u64 = 0
+    while i < root.entries.len() {
+        let e = root.entries[i]
+        if e.shard_idx <= max_shard {
+            refs.insert(e.shard_idx, e)
+        }
+        i += 1
+    }
+    refs
+}
+
+priv fn manifest_page_map_until(
+    store: Store,
+    sref: Option<ShardRef>,
+    chunk_bytes: u32,
+    max_chunks: u64,
+    deadline_ms: u64,
+) -> Map<u64, ChunkId> needs { base.Outbound, bs3blk.BootClock, std.sys.Clock } fails { BlkErr } {
+    let m: Map<u64, ChunkId> = Map.new()
+    if sref is .Some(r) {
+        let page = load_shard_until(store, r, chunk_bytes, deadline_ms)?
+        let lo = r.shard_idx.to_u64() * SHARD_CHUNKS
+        let i: u64 = 0
+        while i < page.entries.len() {
+            let e = page.entries[i]
+            if e.chunk_idx < lo || e.chunk_idx >= max_chunks {
+                fail BlkErr { errno: EIO, msg: "shard entry chunk_idx exceeds volume capacity" }
+            }
+            if e.chunk_id.is_zero() {
+                fail BlkErr { errno: EIO, msg: "shard entry has zero chunk_id" }
+            }
+            m.insert(e.chunk_idx, e.chunk_id)
+            i += 1
+        }
+    }
+    m
+}
+
+priv fn manifest_apply_wal_entries(
+    mut map: Map<u64, ChunkId>,
+    list: Vec<WalEntry>,
+    limit: u64,
+) -> bool {
+    let applied = false
+    let i: u64 = 0
+    while i < list.len() {
+        let e = list[i]
+        if e.chunk_idx < limit {
+            applied = true
+            if e.chunk_id.is_zero() {
+                let _ = map.remove(e.chunk_idx)
+            } else {
+                map.insert(e.chunk_idx, e.chunk_id)
+            }
+        }
+        i += 1
+    }
+    applied
+}
+
+priv fn manifest_sorted_entries(m: Map<u64, ChunkId>) -> Vec<ShardEntry> {
+    let keys: Vec<u64> = []
+    for k in m.keys_view() {
+        keys.push(k)
+    }
+    keys.sort()
+    let out: Vec<ShardEntry> = []
+    for k in keys {
+        if m.lookup(k) is .Some(cid) {
+            out.push(ShardEntry { chunk_idx: k, chunk_id: cid })
+        }
+    }
+    out
+}
+
+priv fn manifest_sorted_refs(m: Map<u32, ShardRef>) -> Vec<ShardRef> {
+    let keys: Vec<u32> = []
+    for k in m.keys_view() {
+        keys.push(k)
+    }
+    keys.sort()
+    let out: Vec<ShardRef> = []
+    for k in keys {
+        if m.lookup(k) is .Some(r) {
+            out.push(r)
+        }
+    }
+    out
+}
+
+priv fn fold_wals_until(
+    store: Store,
+    owner: Uuid128,
+    new_epoch: u64,
+    new_rev: u64,
+    base_root_key: str,
+    vol_uuid: Uuid128,
+    size_bytes: u64,
+    chunk_bytes: u32,
+    wal_epoch: u64,
+    wal_tail: Vec<WalRef>,
+    deadline_ms: u64,
+) -> str needs { base.Outbound, bs3blk.BootClock, std.sys.Clock, std.sys.Random } fails { BlkErr } {
+    let max_chunks = validate_volume_size_eio(size_bytes, chunk_bytes)?
+    manifest_validate_tail(wal_tail.view_of(), EIO)?
+    if wal_tail.is_empty() {
+        validate_rel_key(base_root_key)?
+        return base_root_key.clone()
+    }
+    let base_root = load_root_until(store, base_root_key, size_bytes, chunk_bytes, deadline_ms)?
+    let deltas: Map<u32, Vec<WalEntry>> = Map.new()
+    let wi: u64 = 0
+    while wi < wal_tail.len() {
+        let wref = wal_tail[wi]
+        let delta = load_wal_until(store, vol_uuid, wal_epoch, wref, max_chunks, deadline_ms)?
+        let entries = delta.entries
+        let i: u64 = 0
+        while i < entries.len() {
+            let e = entries[i]
+            if e.chunk_idx >= max_chunks {
+                fail BlkErr { errno: EIO, msg: "WAL chunk_idx out of bounds" }
+            }
+            let sh = (e.chunk_idx / SHARD_CHUNKS).to_u32()
+            let idx = deltas.ensure(sh, Vec.new())
+            deltas.with_value_mut(idx, { mut list => list.push(e) })
+            i += 1
+        }
+        wi += 1
+    }
+    let touched: Vec<u32> = []
+    for sh in deltas.keys_view() {
+        touched.push(sh)
+    }
+    touched.sort()
+    let refs = manifest_root_refs(base_root, (MAX_SHARDS - 1).to_u32())
+    let ti: u64 = 0
+    while ti < touched.len() {
+        let sh = touched[ti]
+        let list: Vec<WalEntry> = deltas.lookup(sh) ?? Vec.new()
+        let page_map = manifest_page_map_until(store, refs.lookup(sh), chunk_bytes, max_chunks, deadline_ms)?
+        let _ = manifest_apply_wal_entries(mut page_map, list, max_chunks)
+        let entries = manifest_sorted_entries(page_map)
+        if entries.is_empty() {
+            let _ = refs.remove(sh)
+        } else {
+            let page = ShardPage { shard_idx: sh, chunk_bytes, entries }
+            let new_ref = put_shard_until(store, owner, new_epoch, new_rev, page, deadline_ms)?
+            refs.insert(sh, new_ref)
+        }
+        ti += 1
+    }
+    let root = RootMap { size_bytes, chunk_bytes, entries: manifest_sorted_refs(refs) }
+    put_root_until(store, owner, new_epoch, new_rev, root, deadline_ms)?
+}
+
+/// Folds committed WAL tail deltas into immutable shards and returns the new `.root` key.
+pub fn fold_wals_to_root(
+    store: Store,
+    owner: Uuid128,
+    new_epoch: u64,
+    new_rev: u64,
+    base_root_key: str,
+    vol_uuid: Uuid128,
+    size_bytes: u64,
+    chunk_bytes: u32,
+    wal_epoch: u64,
+    wal_tail: Vec<WalRef>,
+    timeout_ms: u64,
+) -> str needs { base.Outbound, bs3blk.BootClock, std.sys.Clock, std.sys.Random } fails { BlkErr } {
+    let deadline_ms = manifest_timeout_deadline(timeout_ms)?
+    fold_wals_until(
+        store,
+        owner,
+        new_epoch,
+        new_rev,
+        base_root_key,
+        vol_uuid,
+        size_bytes,
+        chunk_bytes,
+        wal_epoch,
+        wal_tail,
+        deadline_ms,
+    )?
+}
+
+/// Grows a volume manifest, returning the new immutable `.root` key.
+pub fn grow_root(
+    store: Store,
+    owner: Uuid128,
+    new_epoch: u64,
+    new_rev: u64,
+    base_root_key: str,
+    old_size_bytes: u64,
+    new_size_bytes: u64,
+    chunk_bytes: u32,
+    timeout_ms: u64,
+) -> str needs { base.Outbound, bs3blk.BootClock, std.sys.Clock, std.sys.Random } fails { BlkErr } {
+    let deadline_ms = manifest_timeout_deadline(timeout_ms)?
+    if old_size_bytes >= new_size_bytes {
+        fail BlkErr { errno: EINVAL, msg: "grow requires new_size_bytes > old_size_bytes" }
+    }
+    let _ = validate_volume_size(new_size_bytes, chunk_bytes)?
+    let base_root = load_root_until(store, base_root_key, old_size_bytes, chunk_bytes, deadline_ms)?
+    let root = RootMap {
+        size_bytes: new_size_bytes,
+        chunk_bytes: base_root.chunk_bytes,
+        entries: base_root.entries,
+    }
+    put_root_until(store, owner, new_epoch, new_rev, root, deadline_ms)?
+}
+
+/// Shrinks a volume manifest, folding WAL deltas and zeroing only an unaligned tail chunk.
+pub fn truncate_root(
+    store: Store,
+    owner: Uuid128,
+    new_epoch: u64,
+    new_rev: u64,
+    base_root_key: str,
+    vol_uuid: Uuid128,
+    old_size_bytes: u64,
+    new_size_bytes: u64,
+    chunk_bytes: u32,
+    wal_epoch: u64,
+    wal_tail: Vec<WalRef>,
+    next_chunk_seq: u64,
+    timeout_ms: u64,
+) -> TruncateResult needs { base.Outbound, bs3blk.BootClock, std.sys.Clock, std.sys.Random } fails { BlkErr } {
+    let old_chunks = validate_volume_size(old_size_bytes, chunk_bytes)?
+    let new_chunks = validate_volume_size(new_size_bytes, chunk_bytes)?
+    if new_size_bytes >= old_size_bytes {
+        fail BlkErr { errno: EINVAL, msg: "truncate requires new_size_bytes < old_size_bytes" }
+    }
+    let deadline_ms = manifest_timeout_deadline(timeout_ms)?
+    manifest_validate_tail(wal_tail.view_of(), EIO)?
+    let base_root = load_root_until(store, base_root_key, old_size_bytes, chunk_bytes, deadline_ms)?
+    let boundary_shard = ((new_chunks - 1) / SHARD_CHUNKS).to_u32()
+    let out_next_chunk_seq = next_chunk_seq
+    let deltas: Map<u32, Vec<WalEntry>> = Map.new()
+    let wi: u64 = 0
+    while wi < wal_tail.len() {
+        let wref = wal_tail[wi]
+        let delta = load_wal_until(store, vol_uuid, wal_epoch, wref, old_chunks, deadline_ms)?
+        let entries = delta.entries
+        let i: u64 = 0
+        while i < entries.len() {
+            let e = entries[i]
+            if e.chunk_idx >= old_chunks {
+                fail BlkErr { errno: EIO, msg: "WAL chunk_idx out of bounds" }
+            }
+            let sh = (e.chunk_idx / SHARD_CHUNKS).to_u32()
+            if sh <= boundary_shard {
+                let idx = deltas.ensure(sh, Vec.new())
+                deltas.with_value_mut(idx, { mut list => list.push(e) })
+            }
+            i += 1
+        }
+        wi += 1
+    }
+    let refs = manifest_root_refs(base_root, boundary_shard)
+    let touched: Vec<u32> = []
+    for sh in deltas.keys_view() {
+        touched.push(sh)
+    }
+    touched.sort()
+
+    // Shards strictly below the boundary: fold WAL deltas; untouched shards keep their refs.
+    let ti: u64 = 0
+    while ti < touched.len() {
+        let sh = touched[ti]
+        if sh < boundary_shard {
+            let list: Vec<WalEntry> = deltas.lookup(sh) ?? Vec.new()
+            let page_map = manifest_page_map_until(store, refs.lookup(sh), chunk_bytes, old_chunks, deadline_ms)?
+            let _ = manifest_apply_wal_entries(mut page_map, list, new_chunks)
+            let entries = manifest_sorted_entries(page_map)
+            if entries.is_empty() {
+                let _ = refs.remove(sh)
+            } else {
+                let page = ShardPage { shard_idx: sh, chunk_bytes, entries }
+                let new_ref = put_shard_until(store, owner, new_epoch, new_rev, page, deadline_ms)?
+                refs.insert(sh, new_ref)
+            }
+        }
+        ti += 1
+    }
+
+    // Boundary shard: apply WAL deltas, strip chunks >= new_chunks, and clear an unaligned tail.
+    let boundary_ref = refs.lookup(boundary_shard)
+    let boundary_had_ref = boundary_ref.is_some()
+    let boundary_list: Vec<WalEntry> = deltas.lookup(boundary_shard) ?? Vec.new()
+    let boundary_touched = false
+    let bi: u64 = 0
+    while bi < boundary_list.len() {
+        if boundary_list[bi].chunk_idx < new_chunks {
+            boundary_touched = true
+            break
+        }
+        bi += 1
+    }
+    if boundary_had_ref || boundary_touched {
+        let page_map = manifest_page_map_until(store, boundary_ref, chunk_bytes, old_chunks, deadline_ms)?
+        let modified = false
+
+        let keys: Vec<u64> = []
+        for k in page_map.keys_view() {
+            keys.push(k)
+        }
+        let ki: u64 = 0
+        while ki < keys.len() {
+            let k = keys[ki]
+            if k >= new_chunks {
+                let _ = page_map.remove(k)
+                modified = true
+            }
+            ki += 1
+        }
+        if manifest_apply_wal_entries(mut page_map, boundary_list, new_chunks) {
+            modified = true
+        }
+
+        let tail_off = new_size_bytes % chunk_bytes.to_u64()
+        if tail_off != 0 {
+            let last_idx = new_chunks - 1
+            if page_map.lookup(last_idx) is .Some(cid) {
+                let buf = load_chunk_until(store, cid, chunk_bytes, deadline_ms)?
+                let total = chunk_bytes.to_u64()
+                let zi = tail_off
+                while zi < total {
+                    buf[zi] = 0
+                    zi += 1
+                }
+                let all_zero = true
+                let fi: u64 = 0
+                while fi < total {
+                    if buf[fi] != 0 {
+                        all_zero = false
+                        break
+                    }
+                    fi += 1
+                }
+                if all_zero {
+                    let _ = page_map.remove(last_idx)
+                } else {
+                    if out_next_chunk_seq == std.u64.MAX {
+                        fail BlkErr { errno: EIO, msg: "next_chunk_seq overflow" }
+                    }
+                    let new_cid = put_chunk_until(
+                        store,
+                        owner,
+                        new_epoch,
+                        out_next_chunk_seq,
+                        buf.view_of(),
+                        chunk_bytes,
+                        deadline_ms,
+                    )?
+                    out_next_chunk_seq += 1
+                    page_map.insert(last_idx, new_cid)
+                }
+                modified = true
+            }
+        }
+
+        if modified || !boundary_had_ref {
+            let entries = manifest_sorted_entries(page_map)
+            if entries.is_empty() {
+                let _ = refs.remove(boundary_shard)
+            } else {
+                let page = ShardPage { shard_idx: boundary_shard, chunk_bytes, entries }
+                let new_ref = put_shard_until(store, owner, new_epoch, new_rev, page, deadline_ms)?
+                refs.insert(boundary_shard, new_ref)
+            }
+        }
+    }
+
+    let root = RootMap {
+        size_bytes: new_size_bytes,
+        chunk_bytes,
+        entries: manifest_sorted_refs(refs),
+    }
+    let root_key = put_root_until(store, owner, new_epoch, new_rev, root, deadline_ms)?
+    TruncateResult { root_key, next_chunk_seq: out_next_chunk_seq }
+}
