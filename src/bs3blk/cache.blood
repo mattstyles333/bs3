@@ -1,0 +1,268 @@
+namespace bs3blk
+
+/// Counters and occupancy for the in-memory `ChunkId` read cache.
+@derive(Copy, Eq, Show)
+pub struct RamCacheStats {
+    pub hits: u64
+    pub misses: u64
+    pub puts: u64
+    pub evictions: u64
+    pub entries: u64
+    pub used_bytes: u64
+    pub max_bytes: u64
+}
+
+/// One entry in the O(1) LRU doubly-linked list and its backing slab slot.
+priv struct RamCacheNode {
+    cid: ChunkId
+    data: Vec<u8>
+    prev: Option<u64>
+    next: Option<u64>
+}
+
+/// Mutex-protected cache state: slab nodes, LRU links, index, and counters.
+priv struct RamCacheState {
+    max_bytes: u64
+    nodes: Vec<Option<RamCacheNode>>
+    free_slots: Vec<u64>
+    head: Option<u64>
+    tail: Option<u64>
+    index: Map<str, u64>
+    used_bytes: u64
+    hits: u64
+    misses: u64
+    puts: u64
+    evictions: u64
+}
+
+/// Thread-safe `ChunkId`-keyed byte-bounded LRU read cache.
+///
+/// Sharing increments the internal atomic reference count; every handle must be
+/// closed explicitly with `RamCache.close`. A `max_bytes` of `0` is a disabled
+/// cache whose reads miss and whose puts are refused.
+pub struct RamCache {
+    state: std.sync.Shared<std.sync.Mutex<RamCacheState>>
+}
+
+/// Creates a cache bounded to `max_bytes` payload bytes (`0` disables caching).
+pub fn RamCache.new(max_bytes: u64) -> RamCache {
+    let state = RamCacheState {
+        max_bytes,
+        nodes: [],
+        free_slots: [],
+        head: .None,
+        tail: .None,
+        index: Map.new(),
+        used_bytes: 0,
+        hits: 0,
+        misses: 0,
+        puts: 0,
+        evictions: 0,
+    }
+    RamCache { state: std.sync.Shared.new_mutex<RamCacheState>(move state) }
+}
+
+/// Returns another handle to the same shared cache; the original remains usable.
+pub fn RamCache.clone_handle(c: RamCache) -> RamCache {
+    RamCache { state: std.sync.Shared.share(c.state) }
+}
+
+/// Releases one handle to the cache, dropping shared state at the last handle.
+pub fn RamCache.close(move c: RamCache) {
+    let RamCache { state } = move c
+    std.sync.Shared.release_mutex(move state)
+}
+
+/// True iff the length is a supported immutable chunk length.
+priv fn ram_cache_valid_len(len: u64) -> bool {
+    if len > std.u32.MAX.to_u64() { return false }
+    valid_chunk_bytes(len.to_u32())
+}
+
+/// Takes the node out of slab slot `slot`, returning `.None` if the slot is empty.
+priv fn ram_list_unlink(mut s: RamCacheState, slot: u64) -> Option<RamCacheNode> {
+    let .Some(node) = std.mem.replace(mut s.nodes[slot], .None) else { return .None }
+    let prev = node.prev
+    let next = node.next
+    if prev is .Some(p) {
+        let .Some(pn) = std.mem.replace(mut s.nodes[p], .None) else { return .None }
+        pn.next = next
+        s.nodes[p] = .Some(move pn)
+    } else {
+        s.head = next
+    }
+    if next is .Some(q) {
+        let .Some(qn) = std.mem.replace(mut s.nodes[q], .None) else { return .None }
+        qn.prev = prev
+        s.nodes[q] = .Some(move qn)
+    } else {
+        s.tail = prev
+    }
+    node.prev = .None
+    node.next = .None
+    .Some(move node)
+}
+
+/// Inserts `node` at the MRU head of slab slot `slot` (which must be empty/off-list).
+priv fn ram_list_push_head(mut s: RamCacheState, slot: u64, move node: RamCacheNode) {
+    let old_head = s.head
+    node.prev = .None
+    node.next = old_head
+    s.nodes[slot] = .Some(move node)
+    if old_head is .Some(h) {
+        let .Some(hn) = std.mem.replace(mut s.nodes[h], .None) else { return }
+        hn.prev = .Some(slot)
+        s.nodes[h] = .Some(move hn)
+    } else {
+        s.tail = .Some(slot)
+    }
+    s.head = .Some(slot)
+}
+
+/// Moves already-linked slab slot `slot` to the MRU head in O(1).
+priv fn ram_list_move_to_head(mut s: RamCacheState, slot: u64) {
+    if s.head == .Some(slot) { return }
+    let .Some(node) = ram_list_unlink(mut s, slot) else { return }
+    ram_list_push_head(mut s, slot, move node)
+}
+
+/// Allocates a slab slot from the free list, growing the slab when empty.
+priv fn ram_slot_alloc(mut s: RamCacheState) -> u64 {
+    match try s.free_slots.pop() {
+        .Ok(slot) => slot,
+        .Err(_) => {
+            let slot = s.nodes.len()
+            s.nodes.push(.None)
+            slot
+        },
+    }
+}
+
+/// Evicts the LRU tail entry, returning `false` if the list was empty.
+priv fn ram_list_evict_tail(mut s: RamCacheState) -> bool {
+    let .Some(slot) = s.tail else { return false }
+    let .Some(node) = ram_list_unlink(mut s, slot) else { return false }
+    let key = node.cid.key("")
+    let _ = s.index.remove(key)
+    let len = node.data.len()
+    if s.used_bytes >= len { s.used_bytes -= len } else { s.used_bytes = 0 }
+    s.free_slots.push(slot)
+    s.evictions += 1
+    true
+}
+
+/// Locked read: validates inputs, hits move to MRU and clone bytes; misses count.
+priv fn ram_cache_get_locked(mut s: RamCacheState, cid: ChunkId, expected_chunk_bytes: u32) -> Option<Vec<u8>> {
+    if cid.is_zero() || !valid_chunk_bytes(expected_chunk_bytes) {
+        s.misses += 1
+        return .None
+    }
+    let key = cid.key("")
+    let .Some(slot) = s.index.lookup(key) else {
+        s.misses += 1
+        return .None
+    }
+    let wanted = expected_chunk_bytes.to_u64()
+    let found: Option<Vec<u8>> = if s.nodes[slot] is .Some(n) {
+        if n.data.len() == wanted { .Some(n.data.clone()) } else { .None }
+    } else {
+        .None
+    }
+    let .Some(data) = found else {
+        s.misses += 1
+        return .None
+    }
+    ram_list_move_to_head(mut s, slot)
+    s.hits += 1
+    .Some(move data)
+}
+
+/// Locked put: validates inputs, ignores duplicates' payload, evicts LRU tails.
+priv fn ram_cache_put_locked(mut s: RamCacheState, cid: ChunkId, move data: Vec<u8>) -> bool {
+    if cid.is_zero() || !ram_cache_valid_len(data.len()) { return false }
+    let len = data.len()
+    if s.max_bytes == 0 || len > s.max_bytes { return false }
+    let key = cid.key("")
+    if s.index.lookup(key) is .Some(slot) {
+        ram_list_move_to_head(mut s, slot)
+        return true
+    }
+    while len > s.max_bytes - s.used_bytes {
+        if !ram_list_evict_tail(mut s) { return false }
+    }
+    let slot = ram_slot_alloc(mut s)
+    let node = RamCacheNode { cid, data: move data, prev: .None, next: .None }
+    ram_list_push_head(mut s, slot, move node)
+    s.index.insert(move key, slot)
+    s.used_bytes += len
+    s.puts += 1
+    true
+}
+
+/// Locked membership check; does not touch LRU order or counters.
+priv fn ram_cache_contains_locked(s: RamCacheState, cid: ChunkId) -> bool {
+    if cid.is_zero() { return false }
+    let key = cid.key("")
+    s.index.contains(key)
+}
+
+/// Locked removal: unlinks in O(1), clears the slab slot, frees it for reuse.
+priv fn ram_cache_remove_locked(mut s: RamCacheState, cid: ChunkId) -> bool {
+    if cid.is_zero() { return false }
+    let key = cid.key("")
+    let .Some(slot) = s.index.lookup(key) else { return false }
+    let _ = s.index.remove(key)
+    let .Some(node) = ram_list_unlink(mut s, slot) else { return false }
+    let len = node.data.len()
+    if s.used_bytes >= len { s.used_bytes -= len } else { s.used_bytes = 0 }
+    s.free_slots.push(slot)
+    true
+}
+
+/// Locked clear: drops all entries and resets byte usage; counters stay.
+priv fn ram_cache_clear_locked(mut s: RamCacheState) {
+    s.nodes.clear()
+    s.free_slots.clear()
+    s.index.clear()
+    s.head = .None
+    s.tail = .None
+    s.used_bytes = 0
+}
+
+/// Looks up `cid`, moving a hit to MRU and returning a copy of its bytes.
+pub fn RamCache.get(c: RamCache, cid: ChunkId, expected_chunk_bytes: u32) -> Option<Vec<u8>> {
+    std.sync.Shared.with_mutex(c.state) { mut s => ram_cache_get_locked(mut s, cid, expected_chunk_bytes) }
+}
+
+/// Inserts immutable chunk bytes, evicting LRU entries to stay within `max_bytes`.
+pub fn RamCache.put(c: RamCache, cid: ChunkId, move data: Vec<u8>) -> bool {
+    std.sync.Shared.with_mutex(c.state) { mut s => ram_cache_put_locked(mut s, cid, move data) }
+}
+
+/// True iff `cid` is cached; does not alter LRU order or hit/miss counters.
+pub fn RamCache.contains(c: RamCache, cid: ChunkId) -> bool {
+    std.sync.Shared.with_mutex(c.state) { mut s => ram_cache_contains_locked(s, cid) }
+}
+
+/// Removes `cid` if present, subtracting its bytes from usage.
+pub fn RamCache.remove(c: RamCache, cid: ChunkId) -> bool {
+    std.sync.Shared.with_mutex(c.state) { mut s => ram_cache_remove_locked(mut s, cid) }
+}
+
+/// Removes all cached entries and resets `used_bytes` to zero.
+pub fn RamCache.clear(c: RamCache) {
+    std.sync.Shared.with_mutex(c.state) { mut s => ram_cache_clear_locked(mut s) }
+}
+
+/// Returns a point-in-time snapshot of counters and occupancy.
+pub fn RamCache.stats(c: RamCache) -> RamCacheStats {
+    std.sync.Shared.with_mutex(c.state) { mut s => RamCacheStats {
+        hits: s.hits,
+        misses: s.misses,
+        puts: s.puts,
+        evictions: s.evictions,
+        entries: s.index.len(),
+        used_bytes: s.used_bytes,
+        max_bytes: s.max_bytes,
+    } }
+}
