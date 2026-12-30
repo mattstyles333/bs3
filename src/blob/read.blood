@@ -54,13 +54,8 @@ priv enum Pull {
     Tick
 }
 
-priv fn sound(b: base.BlobRef) -> bool {
-    let copies = if b.code is .Copies { n } { n >= 1 && n <= 64 } else { true }
-    copies && b.len <= base.BLOB_MAX && b.unit % 16384 == 0
-}
-
 priv fn start_read(mut a: Blob, name: Name, class: base.Class, blob: base.BlobRef, off: u64, len: u64, room: u64, now: base.Now, mut out: base.Out) {
-    if !sound(blob) { say(name, .Failed { fault: .Damaged }, mut out); return }
+    if !base.sound_blob(blob) { say(name, .Failed { fault: .Damaged }, mut out); return }
     if off > blob.len || len > blob.len - off { say(name, .Failed { fault: base.s3("InvalidRange") }, mut out); return }
     if len == 0 { say(name, .Data { data: [], last: true }, mut out); return }
     let t = next(mut a)

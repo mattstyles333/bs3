@@ -3,11 +3,6 @@ namespace s3
 priv const DAYS: [str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
 priv const MONTHS: [str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
 
-priv fn push2(mut s: str, n: u64) {
-    if n < 10 { s.push("0") }
-    std.text.push_u64(mut s, n)
-}
-
 priv fn civil(day: u64) -> (u64, u64, u64) {
     let z = day + 719468
     let era = z / 146097
@@ -33,25 +28,19 @@ pub fn http_date(ms: u64) -> str {
     let out = std.bytes.Bytes.with_capacity(29)
     out.push_str(DAYS[(s / 86400 + 3) % 7])
     out.push_str(", ")
-    two(mut out, d)
+    base.two_digits(mut out, d)
     out.push_byte(' ')
     out.push_str(MONTHS[m - 1])
     out.push_byte(' ')
     out.push_u64(y)
     out.push_byte(' ')
-    two(mut out, s / 3600 % 24)
+    base.two_digits(mut out, s / 3600 % 24)
     out.push_byte(':')
-    two(mut out, s / 60 % 60)
+    base.two_digits(mut out, s / 60 % 60)
     out.push_byte(':')
-    two(mut out, s % 60)
+    base.two_digits(mut out, s % 60)
     out.push_str(" GMT")
     (move out).into_str_lossy()
-}
-
-/// Two digits of a number below 100.
-priv fn two(mut o: std.bytes.Bytes, n: u64) {
-    o.push_byte('0' + (n / 10).to_u8())
-    o.push_byte('0' + (n % 10).to_u8())
 }
 
 priv fn number(s: str) -> Option<u64> {

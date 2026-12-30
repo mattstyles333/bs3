@@ -348,7 +348,7 @@ priv fn strike(s: Shared<Mutex<Fate>>, disk: str, path: str) -> bool {
 priv fn path_of(s: Shared<Mutex<Fate>>, fd: i32) -> str { Shared.with_mutex<Fate, str>(s) { mut m => m.paths.lookup(fd) ?? "" } }
 
 /// Reads don't fail, because `open` takes a bad sector for damage.
-priv layer std.sys.Fs.Failing(move s: Shared<Mutex<Fate>>, move disk: str): std.sys.Fs needs { std.sys.Fs } {
+priv layer std.sys.Fs.Failing(move s: Shared<Mutex<Fate>>, disk: str): std.sys.Fs needs { std.sys.Fs } {
     fn exists(path: str) -> bool fails { std.sys.IoError } { if strike(s, disk, path) { fail eio(path) }; std.sys.Fs.exists(path)? }
     fn make_dir_all(path: str) fails { std.sys.IoError } { if strike(s, disk, path) { fail eio(path) }; std.sys.Fs.make_dir_all(path)? }
     fn sync_dir_os(dir: std.path.OsPath) fails { std.sys.IoError } { if strike(s, disk, dir.to_str() ?? "") { fail eio(dir.to_str() ?? "") }; std.sys.Fs.sync_dir_os(dir)? }
@@ -382,7 +382,7 @@ priv fn fail_each(disk: str, dir: str) -> (u64, u64) needs { std.sim.Disk, std.s
                 std.sys.Fs.write("/a/log/log-9", [1, 2, 3])?
             }
             let s: Shared<Mutex<Fate>> = Shared.new_mutex<Fate>(Fate { left: calls[used] + 1, hit: false, paths: Map.new() })
-            let r = provide { std.sys.Fs.Failing(Shared.share(s), disk.clone()) } { try open("/a/log", "/b/note", 2) }
+            let r = provide { std.sys.Fs.Failing(Shared.share(s), disk) } { try open("/a/log", "/b/note", 2) }
             let hit = Shared.with_mutex<Fate, bool>(s) { mut m => m.hit }
             Shared.release_mutex(move s)
             if !hit { assert r.is_ok(); break }
@@ -515,7 +515,7 @@ test "the answer tells which of the two disks failed" {
         provide { std.sim.Disk.Quick(), std.sys.SimFs } {
             let (w, _) = open("/log", "/note", 2)?
             let _ = std.sim.Disk.run(.Cut { at, before: true })?
-            let r = w.save([save(.None, [first.clone()], false, 1)])
+            let r = w.save([save(.None, [first], false, 1)])
             match r[0] {
                 .Broken { why } => { assert why.contains("/log"); seen.push("l") }
                 .NoteBroken { why } => { assert why.contains("/note"); seen.push("n") }

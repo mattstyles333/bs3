@@ -317,7 +317,7 @@ priv fn list(m: Meta, q: base.ListReq) -> base.MetaRsp {
     }
     let page = base.Page { rows: [], prefixes: [], more: false, next: [], next_id: "" }
     // Page.next_id is `ID@POS`, so that a listing goes on even if that version was deleted meanwhile.
-    let from = (try { std.num.parse_u64(q.after_id[(q.after_id.find("@")? + 1)..])? } catch { _ => 0 })
+    let from = (try { std.num.parse_u64(q.after_id[(q.after_id.find("@")? + 1)..])? } catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0, std.NotFound { .. } => 0 })
     let inside = q.after_id.is_empty()
     for r in all {
         match std.bytes.cmp(r.key, q.after) {

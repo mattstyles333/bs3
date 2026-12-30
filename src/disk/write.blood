@@ -167,7 +167,6 @@ priv struct Todo {
     own: Vec<u32> = []
 }
 
-priv fn is_read(r: base.DiskReq) -> bool { r is .Read { .. } | .Head { .. } | .Holds { .. } | .Stat | .Check { .. } }
 priv fn ids_of(r: base.DiskReq) -> Vec<base.BlobId> {
     match r {
         .Put { head, .. } => [head.blob.id],
@@ -192,11 +191,11 @@ priv fn size_of(r: base.DiskReq, large: u64) -> u64 {
 priv fn serve(mut w: Writer, c: Cell, reqs: Vec<base.DiskReq>, from: u64, to: u64, mut out: Vec<base.DiskRsp>) needs { std.sys.Fs } {
     let i = from
     while i < to {
-        if is_read(reqs[i]) { out.push(read(c, reqs[i])); i += 1; continue }
+        if base.only_reads(reqs[i]) { out.push(read(c, reqs[i])); i += 1; continue }
         let seen: Set<base.BlobId> = Set.new()
         let size: u64 = 0
         let j = i
-        while j < to && !is_read(reqs[j]) {
+        while j < to && !base.only_reads(reqs[j]) {
             let ids = ids_of(reqs[j])
             size += size_of(reqs[j], w.cfg.large)
             if j > i && (size > w.site.segment / 4 || ids.any({ x => seen.contains(x) })) { break }

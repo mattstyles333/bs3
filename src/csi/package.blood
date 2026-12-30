@@ -13,7 +13,4 @@ Package {
         ]
         linux: Link { c_sources: ["c/unix_sock.c"] }
     }
-    deps: [
-        Dep { name: "base" }
-    ]
 }

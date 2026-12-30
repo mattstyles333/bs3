@@ -168,6 +168,6 @@ pub fn Name.pos(n: Name) -> u64 { if n.rest.len() == 8 { std.u64.MAX - std.bytes
 pub fn vid_at(pos: u64) -> str { "v$pos" }
 pub fn pos_of(vid: str) -> Option<u64> {
     if !vid.starts_with("v") || vid.len() < 2 || vid.len() > 21 { return .None }
-    let n = std.num.parse_u64(vid[1..]) catch { _ => return .None }
+    let n = std.num.parse_u64(vid[1..]) catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
     if vid_at(n) == vid { .Some(n) } else { .None }
 }

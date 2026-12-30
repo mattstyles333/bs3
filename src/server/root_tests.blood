@@ -8,7 +8,7 @@ const DICE: [u8; 32] = [5; 32]
 priv layer Offline: base.Outbound { fn call(c: base.HttpCall) -> base.HttpReply fails { base.Unreachable } { let _ = c.head.method; fail base.Unreachable { why: "offline" } } }
 priv fn ring_from(text: str) -> crypt.Ring {
     if text.is_empty() { return crypt.Ring.none() }
-    provide { Offline } { try { crypt.load(text, .None)? } catch { _ => crypt.Ring.none() } }
+    provide { Offline } { crypt.load(text, .None) ?? crypt.Ring.none() }
 }
 
 priv fn root_of(ring: crypt.Ring, secret: str, lost_keys: bool) -> Root {

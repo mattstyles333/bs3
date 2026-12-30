@@ -92,15 +92,6 @@ pub fn frame(bytes: [u8], at: u64, mark: u32, ver: u8) -> Option<(u64, u32)> {
 /// How long the frame at the start of `bytes` says it is, or what it takes to know that.
 pub fn frame_len(bytes: [u8]) -> u64 { if bytes.len() < 8 { 8 } else { 8 + std.bytes.load_u32_le(bytes, 0).to_u64() } }
 
-priv fn unpack<T: bind.Pack>(bytes: [u8]) -> Option<T> {
-    try {
-        let r = bind.reader_with_limit(bytes, bytes.len())?
-        let x: T = bind.Pack.unpack(bytes, mut r)?
-        bind.finished(bytes, r)?
-        Option<T>.Some(x)
-    } catch { bind.TooLarge { .. } => .None, std.Malformed { .. } => .None }
-}
-
 priv fn version(bytes: [u8], magic: [u8]) -> u8 fails { Newer } {
     if bytes.len() < 8 || !bytes[0..7].eq(magic[0..7]) { return 0 }
     if bytes[7] > magic[7] { fail Newer {} }
@@ -114,13 +105,13 @@ pub fn get_top(bytes: [u8]) -> Option<Top> fails { Newer } {
     let ver = version(bytes, MAGIC)?
     if ver == 0 { return .None }
     let .Some((body, mark)) = frame(bytes, 8, 0, ver) else { return .None }
-    let .Some(head) = unpack<Head>(bytes[16..body]) else { return .None }
+    let .Some(head) = base.unpack_pack<Head>(bytes[16..body]) else { return .None }
     .Some(Top { head, body, mark, ver })
 }
 
 pub fn get_rec(bytes: [u8], at: u64, mark: u32, ver: u8) -> Option<(Rec, u64, u32)> {
     let .Some((end, crc)) = frame(bytes, at, mark, ver) else { return .None }
-    let .Some(r) = unpack<Rec>(bytes[at + 8..end]) else { return .None }
+    let .Some(r) = base.unpack_pack<Rec>(bytes[at + 8..end]) else { return .None }
     .Some((r, end, crc))
 }
 
@@ -145,7 +136,7 @@ pub fn get_slip(bytes: [u8]) -> Option<Slip> fails { Newer } {
         let ver = version(own, NOTE_MAGIC)?
         if ver == 0 { continue }
         let .Some((end, _)) = frame(own, 8, 0, ver) else { continue }
-        let .Some(s) = unpack<Slip>(own[16..end]) else { continue }
+        let .Some(s) = base.unpack_pack<Slip>(own[16..end]) else { continue }
         // The slot is part of the claim: a note that landed in the other slot is a misplaced write.
         if s.seq % 2 != i { continue }
         if best is .Some(b) && b.seq > s.seq { continue }

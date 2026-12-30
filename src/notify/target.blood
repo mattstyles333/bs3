@@ -50,7 +50,7 @@ pub fn seal(ring: crypt.Ring, name: str, t: Target, seed: [u8]) -> Vec<u8> requi
 pub fn open(ring: crypt.Ring, name: str, body: [u8]) -> Option<Target> {
     let .Ok(plain) = crypt.open_doc(ring, SPACE, name, body) else { return .None }
     let text = std.text.from_utf8_slice(plain) ?? (return .None)
-    let t = try { std.json.decode<Target>(text)? } catch { _ => return .None }
+    let t = try { std.json.decode<Target>(text)? } catch { std.json.Bad { .. } => return .None }
     if wrong(t).is_some() { return .None }
     .Some(move t)
 }

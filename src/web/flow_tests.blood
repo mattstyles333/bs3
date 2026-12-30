@@ -380,9 +380,10 @@ priv fn same_reading(mistake: bool) -> verify.Proof<()> {
             d = move x
         }
         let s = Scan {}
-        let mine: Option<(Request, u64)> = try {
-            match head_end(d, mut s)? { .Some(end) => .Some((read_head(d.view_of()[0..end], local())?, end)), .None => .None }
-        } catch { _ => .None }
+        let mine: Option<(Request, u64)> = match try {
+            let out: Option<(Request, u64)> = match head_end(d, mut s)? { .Some(end) => .Some((read_head(d.view_of()[0..end], local())?, end)), .None => .None }
+            out
+        } { .Ok(v) => v, .Err(_) => .None }
         match mine {
             .None => true,
             .Some((q, _)) if q.old && q.head.header("host").is_none() => true,

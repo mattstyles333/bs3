@@ -185,7 +185,7 @@ pub fn Parts.write_log(mut p: Parts, mail: Vec<base.Mail>) -> Vec<base.Mail> nee
     out
 }
 
-priv fn only_reads(r: base.DiskReq) -> bool { r is .Read { .. } | .Head { .. } | .Holds { .. } | .Stat | .Check { .. } }
+priv fn only_reads(r: base.DiskReq) -> bool { base.only_reads(r) }
 
 pub fn use_disk(c: disk.Cell, mail: Vec<base.Mail>) -> Vec<base.Mail> needs { std.sys.Fs } {
     let reqs: Vec<base.DiskReq> = []

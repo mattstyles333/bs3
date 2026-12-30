@@ -78,8 +78,6 @@ pub fn Xml.new() -> Xml {
     out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
     Xml { out: move out }
 }
-/// `s` is XML already.
-pub fn Xml.raw(mut x: Xml, s: str) { x.out.push_str(s) }
 pub fn Xml.open(mut x: Xml, tag: str) {
     x.out.push_byte('<')
     x.out.push_str(tag)

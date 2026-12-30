@@ -269,21 +269,6 @@ fn test_s3cmd(c: ClientTest) needs { std.sys.Host } fails { Failure } {
     let _ = run_prog(c, mut6, [], true)?;
 }
 
-struct PartArg {
-    url: str,
-    key: Key,
-    bucket: str,
-    upload: str,
-    number: u64,
-    data: Vec<u8>,
-}
-
-fn upload_part_run(move a: PartArg) -> (u64, u32, str) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
-    let api = api_of(a.url.clone(), a.key.clone())
-    let r = api.upload_part(a.bucket.clone(), "big", a.upload.clone(), a.number, a.data)
-    (a.number, r.status, etag(r))
-}
-
 fn test_multipart_transfers(c: ClientTest) needs { std.sys.Host, std.sys.Threads } fails { Failure } {
     let tree = make_tree(c.home.clone())?
     let api = api_of(c.url.clone(), c.key.clone())

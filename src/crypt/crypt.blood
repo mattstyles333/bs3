@@ -205,19 +205,19 @@ priv fn Opener.chunk(mut o: Opener, sealed: [u8], mut out: Vec<u8>) -> bool {
     if lo == 0 && hi == n {
         let b = std.bytes.Bytes.from_vec(std.mem.take(mut out))
         let at = b.len()
-        let ok = try { o.keys[0].open(nonce, [], sealed, mut b)?; true } catch { _ => false }
+        let ok = match try { o.keys[0].open(nonce, [], sealed, mut b)?; true } { .Ok(ok) => ok, .Err(_) => false }
         out = std.bytes.Bytes.into_vec(move b)
         return ok && out.len() == at + n
     }
     o.clear.clear()
-    let ok = try { o.keys[0].open(nonce, [], sealed, mut o.clear)?; true } catch { _ => false }
+    let ok = match try { o.keys[0].open(nonce, [], sealed, mut o.clear)?; true } { .Ok(ok) => ok, .Err(_) => false }
     if !ok || o.clear.len() != n { return false }
     out.push_bytes(o.clear.view_of()[lo..hi])
     true
 }
 
 pub fn headers(envelope: [u8]) -> Vec<(str, str)> {
-    let e = try { read(envelope)? } catch { _ => return [] }
+    let e = match try { read(envelope)? } { .Ok(e) => e, .Err(_) => return [] }
     match e.kind {
         .Plain => [],
         .Server => [(SSE, "AES256")],
@@ -229,5 +229,5 @@ pub fn headers(envelope: [u8]) -> Vec<(str, str)> {
 /// With a customer's or a named key, the MD5 of the plain bytes would tell anyone who can list the bucket something
 /// about the data.
 pub fn plain_etag(envelope: [u8]) -> bool {
-    try { read(envelope)?.kind is .Plain | .Server } catch { _ => false }
+    match try { read(envelope)? } { .Ok(e) => e.kind is .Plain | .Server, .Err(_) => false }
 }

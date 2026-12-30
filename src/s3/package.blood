@@ -14,7 +14,6 @@ Package {
         Dep { name: "iam" }
         Dep { name: "lifecycle" }
         Dep { name: "console" }
-        Dep { name: "xml", source: .Blood }
     ]
     test_deps: [
         Dep { name: "fake" }

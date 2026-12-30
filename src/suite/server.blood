@@ -316,10 +316,6 @@ fn start_server(binary: str, log: str, options: Vec<str>) -> Server needs { std.
     Server { url, port, root, log: log.clone(), procs, proxy: .None }
 }
 
-pub fn Server.wait_for(binary: str, log: str, options: Vec<str>) -> Option<Server> needs { std.sys.Host } {
-    match try Server.start(binary, log, options) { .Ok(s) => .Some(s), .Err(_) => .None }
-}
-
 pub fn Cluster.start(binary: str, log: str, folder: str, options: Vec<str>) -> Server needs { std.sys.Host, std.sys.Threads } fails { Failure } {
     start_cluster(binary, log, folder, options)?
 }

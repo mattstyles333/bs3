@@ -43,7 +43,7 @@ priv fn get_u32(b: [u8], at: u64) -> u32 requires at + 4 <= b.len() {
 
 priv fn derive(salt: [u8], secret: [u8], info: [u8], len: u64) -> Vec<u8> requires len <= 64 ensures { r => r.len() == len } {
     let prk = std.crypto.hkdf_sha256_extract(salt, secret)
-    try { std.crypto.hkdf_sha256_expand(prk, info, len)? } catch { _ => [] }
+    match try { std.crypto.hkdf_sha256_expand(prk, info, len)? } { .Ok(v) => v, .Err(_) => [] }
 }
 priv fn body_key(data_key: [u8; 32]) -> [u8; 32] { first32(derive([], data_key, b"s0 body v1", 32)) }
 priv fn part_key(data_key: [u8; 32], number: u32, salt: [u8; 16]) -> [u8; 32] {

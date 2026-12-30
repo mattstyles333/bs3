@@ -4,6 +4,5 @@ Package {
     deps: [
         Dep { name: "base" }
         Dep { name: "coding" }
-        Dep { name: "place" }
     ]
 }

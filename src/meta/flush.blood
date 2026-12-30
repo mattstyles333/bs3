@@ -815,7 +815,7 @@ priv fn on_put(mut p: Put, r: base.BlobRsp, now: base.Now) {
 }
 
 priv fn on_stored(mut a: Meta, mut j: Job, i: u64) {
-    let p0 = j.puts.remove(i) catch { _ => return }
+    let p0 = match try { j.puts.remove(i)? } { .Ok(p) => p, .Err(_) => return }
     let p = move p0
     let .Some(blob) = p.stored else { return }
     match p.kind {

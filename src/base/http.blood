@@ -18,6 +18,12 @@ pub fn Head.header(h: Head, name: str) -> Option<str> {
     .None
 }
 
+/// Two decimal digits of a number below 100.
+pub fn two_digits(mut out: std.bytes.Bytes, n: u64) {
+    out.push_byte('0' + (n / 10).to_u8())
+    out.push_byte('0' + (n % 10).to_u8())
+}
+
 @derive(std.Draw, bind.Pack)
 pub enum HttpEv {
     Head { head: Head }

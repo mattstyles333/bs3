@@ -3,7 +3,7 @@ namespace server
 pub const BATCH_BYTES: u64 = 8388608
 pub const BATCH_COUNT: u64 = 256
 
-pub fn only_reads(r: base.DiskReq) -> bool { r is .Read { .. } | .Head { .. } | .Holds { .. } | .Stat | .Check { .. } }
+pub fn only_reads(r: base.DiskReq) -> bool { base.only_reads(r) }
 
 priv fn weight(r: base.DiskReq) -> u64 {
     match r {

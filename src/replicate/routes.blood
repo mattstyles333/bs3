@@ -49,11 +49,6 @@ pub const BS3_MARK: str = "x-amz-meta-bs3-source"
 @derive(Copy, Eq, Show)
 pub struct Hlc { pub ms: u64, pub seq: u32 }
 
-/// Each call gives a later time than all calls before it.
-pub fn Hlc.tick(mut c: Hlc, wall_ms: u64) -> Hlc {
-    if wall_ms > c.ms { c.ms = wall_ms; c.seq = 0 } else { bump(mut c, c.seq) }
-    c
-}
 /// Later than this clock and than `remote`, which another site's clock gave.
 pub fn Hlc.observe(mut c: Hlc, wall_ms: u64, remote: Hlc) -> Hlc {
     let ms = std.num.max(wall_ms, std.num.max(c.ms, remote.ms))

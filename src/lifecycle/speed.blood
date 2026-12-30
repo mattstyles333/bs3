@@ -5,7 +5,7 @@ priv fn clock() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() }
 
 priv const N: u64 = 200_000
 
-priv fn page(b: base.Bucket, q: base.ListReq, mut rows: u64) -> base.MetaRsp {
+priv fn page(q: base.ListReq, mut rows: u64) -> base.MetaRsp {
     let out: Vec<base.ListRow> = []
     let i = if q.after.is_empty() { 0 } else { std.bytes.load_u64_be(q.after, q.after.len() - 8) + 1 }
     let first = if q.prefix.is_empty() { 0 } else { N / 10 * 3 }
@@ -50,7 +50,7 @@ priv fn run(name: str, prefix: str) needs { std.sys.Clock, std.sys.Stdio } {
                 .MetaReq { r } => .MetaRsp { r: match move r {
                     .ListBuckets { .. } => base.MetaRsp.Buckets { buckets: [b.clone()], more: false },
                     .GetBucket { .. } => base.MetaRsp.Bucket { bucket: b.clone() },
-                    .List { q, .. } => page(b, q, mut rows),
+                    .List { q, .. } => page(q, mut rows),
                     _ => { gone += 1; base.MetaRsp.Done { vid: "", pos: 1, obj: .None } }
                 } },
                 _ => continue,

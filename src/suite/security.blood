@@ -59,11 +59,6 @@ const SNEAKY: [str; 6] = ["../{b}/victim", "x/../../{b}/victim", "..%2f{b}%2fvic
 
 fn has_secret(body: [u8]) -> bool { std.text.from_utf8_lossy(body).contains("SECRET") }
 
-fn obj(got: Answer, expected: Vec<u8>, why: str) fails { Failure } {
-    if got.status != 200 { fail Failure { why: "${why}: status ${got.status} ${Answer.text(got)}" } }
-    if got.body != expected { fail Failure { why: "${why}: body mismatch" } }
-}
-
 fn test_copy_source_traversal(w: World) needs { std.sys.Host } fails { Failure } {
     let mine = w.bucket(["own"])?
     let theirs = w.bucket(["victim"])?

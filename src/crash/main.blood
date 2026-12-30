@@ -18,7 +18,6 @@ fn shape(name: str) -> sim.Plan {
     }
 }
 
-fn number(a: Vec<str>, i: u64, or: u64) -> u64 { if i < a.len() { std.num.parse_u64(a[i]) ?? or } else { or } }
 fn say(s: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out("$s\n") }
 
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
@@ -29,28 +28,28 @@ fn work(a: Vec<str>) -> u8 needs { std.sys.Stdio, sim.Rack, sim.Cables, Rig, std
     if a.len() < 3 { say("crash cuts|again|all SHAPE SEED [WORKER OF]"); return 2 }
     let how = a[0].clone()
     let p = shape(a[1])
-    let seed = number(a, 2, 1)
-    let (me, of) = (number(a, 3, 0), number(a, 4, 1))
+    let seed = sim.number(a, 2, 1)
+    let (me, of) = (sim.number(a, 3, 0), sim.number(a, 4, 1))
     Rig.set(Setup {})
     let w = sim.run(p, seed)
     if !w.bad.is_empty() { say("without a fault: ${w.bad}"); return 1 }
     let (_, all) = Rig.count()
     say("$all changes, ${w.count}")
     if how == "show" {
-        Rig.set(Setup { cut: number(a, 3, 1), before: number(a, 4, 0) > 0, pieces: number(a, 5, 1) > 0, again: number(a, 6, 0), all: number(a, 7, 0) > 0 })
+        Rig.set(Setup { cut: sim.number(a, 3, 1), before: sim.number(a, 4, 0) > 0, pieces: sim.number(a, 5, 1) > 0, again: sim.number(a, 6, 0), all: sim.number(a, 7, 0) > 0 })
         say(sim.run(sim.Plan { talk: true, ..p }, seed).bad)
         return 0
     }
     if how == "faults" { return faults(p, seed, me, of) }
     if how == "stuck" { return stuck(p, seed, me, of) }
     if how == "show-fault" {
-        Rig.set(Setup { machine: number(a, 3, 0), fault: FAULTS[number(a, 4, 0) % FAULTS.len()], under: a[5].clone(), nth: number(a, 6, 1), pieces: false })
-        let w = sim.run(sim.Plan { talk: true, ill: .Some(number(a, 3, 0).to_u32()), ..p }, seed)
+        Rig.set(Setup { machine: sim.number(a, 3, 0), fault: FAULTS[sim.number(a, 4, 0) % FAULTS.len()], under: a[5].clone(), nth: sim.number(a, 6, 1), pieces: false })
+        let w = sim.run(sim.Plan { talk: true, ill: .Some(sim.number(a, 3, 0).to_u32()), ..p }, seed)
         say("${w.bad} ${w.count}")
         return 0
     }
     if how == "show-stuck" {
-        let w = sim.run(sim.Plan { talk: true, ill: .Some(number(a, 3, 0).to_u32()), stuck: .Some((number(a, 4, 0), number(a, 5, 0))), ..p }, seed)
+        let w = sim.run(sim.Plan { talk: true, ill: .Some(sim.number(a, 3, 0).to_u32()), stuck: .Some((sim.number(a, 4, 0), sim.number(a, 5, 0))), ..p }, seed)
         say("${w.bad} ${w.count}")
         return 0
     }

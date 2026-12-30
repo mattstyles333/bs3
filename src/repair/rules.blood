@@ -24,10 +24,7 @@ pub fn margin(need: u64, nodes: [u32]) -> Option<u32>
     .Some(m)
 }
 
-pub fn sane(b: base.BlobRef) -> bool {
-    let copies = if b.code is .Copies { n } { n >= 1 && n <= 64 } else { true }
-    copies && b.len <= base.BLOB_MAX && b.unit % 16384 == 0
-}
+pub fn sane(b: base.BlobRef) -> bool { base.sound_blob(b) }
 
 /// A group of copies can have grown since the blob was written, and then the blob gets more copies too.
 pub fn shards_of(b: base.BlobRef, g: base.Group) -> Option<u64> {

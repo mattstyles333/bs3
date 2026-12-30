@@ -117,10 +117,10 @@ pub fn Server.hear(mut s: Server, d: [u8], step: u64) {
 pub fn signed(d: [u8], who: As) -> Vec<u8> {
     if who == As.Nobody { return base.copy_of(d) }
     let scan = web.Scan {}
-    let got = try {
+    let got = match try {
         let end = web.head_end(d, mut scan)? ?? (fail web.Refusal.Malformed)
         (web.read_head(d[..end], web.Origin { ip: .V4(std.sys.Ipv4Addr.from_bits(0x0a000001)), proxied: false })?, end)
-    } catch { _ => return base.copy_of(d) }
+    } { .Ok(g) => g, .Err(_) => return base.copy_of(d) }
     let h = got.0.head.clone()
     let hash = h.header("x-amz-content-sha256") ?? "UNSIGNED-PAYLOAD"
     if h.path == "/" && h.method == "POST" { hash = std.enc.hex_str(std.crypto.sha256(d[got.1..])) }
@@ -181,10 +181,10 @@ priv fn refused(d: [u8]) -> bool { holds(d, "HTTP/1.1 4") || holds(d, "HTTP/1.1 
 pub fn heads(d: [u8]) {
     let scan = web.Scan {}
     let end: u64 = 0
-    let q = try {
+    let q = match try {
         end = web.head_end(d, mut scan)? ?? (fail web.Refusal.Malformed)
         web.read_head(d[..end], web.Origin { ip: .V4(std.sys.Ipv4Addr.from_bits(0x0a000001)), proxied: false })?
-    } catch { _ => return }
+    } { .Ok(q) => q, .Err(_) => return }
     if q.old && q.head.header("host").is_none() || !(q.head.method is "GET" | "HEAD" | "PUT" | "POST" | "DELETE" | "OPTIONS") { return }
     // We take more signs in a target than the other does, so it gets a plain one.
     let line = std.bytes.find(d, 0, d.len(), "\r\n")

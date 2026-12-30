@@ -330,7 +330,7 @@ priv fn versions(s: State, mut c: Cache, bucket: u64, q: base.ListReq, from: Vec
     let below: Option<u64> = .None
     if !q.after_id.is_empty() && !from.is_empty() {
         let at = std.bytes.rfind_byte(std.bytes.of_str(q.after_id), 64)
-        if at is .Some(i) { below = try { .Some(std.num.parse_u64(q.after_id[i + 1..])?) } catch { _ => .None } }
+        if at is .Some(i) { below = try { .Some(std.num.parse_u64(q.after_id[i + 1..])?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None } }
         if below.is_none() {
             let top = newest(s, mut c, bucket, from)?
             let v = version(s, mut c, bucket, from, top, .Some(q.after_id.clone()))?

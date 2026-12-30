@@ -1,0 +1,76 @@
+# Bandage settings for bs3.
+#
+# In-flight block/CSI library packages are consumed outside this workspace by
+# upcoming `bs3 block` work; keep their public APIs even while closed-world.
+public_packages = ["bs3blk", "nbd", "ublk", "csi"]
+
+# The parallel `bench block` PR is rewriting `src/bench`; check it after it lands.
+ignore = ["src/bench/**"]
+
+# Package layers from the top down: each may use only the packages after it.
+# Computed from the workspace dependency graph (including test_deps).
+layers = [
+    "ublk",
+    "tools",
+    "suite",
+    "speed",
+    "nbd",
+    "fuzz",
+    "csi",
+    "crash_suite",
+    "crash",
+    "sim",
+    "server",
+    "fuse",
+    "replicate",
+    "migrate",
+    "notify",
+    "s3",
+    "iam",
+    "fsapi",
+    "web",
+    "gc",
+    "lifecycle",
+    "listing",
+    "meta",
+    "table",
+    "disk",
+    "wal",
+    "crypt",
+    "wire",
+    "control",
+    "restore",
+    "repair",
+    "raft",
+    "observe",
+    "console",
+    "cli",
+    "bs3fs",
+    "bs3blk",
+    "bucket",
+    "blob",
+    "proof",
+    "fake",
+    "place",
+    "bench",
+    "auth",
+    "coding",
+    "base",
+]
+
+[rules]
+missing-suppression-reason = "warn"
+
+# Upstream s0 tests call asserting helpers defined in other files.
+assertless-test = "advice"
+
+# Upstream s0 enums are decoded from disk and wire, so variants are built
+# indirectly or only in tests.
+unbuilt-variant = "advice"
+
+# Upstream s0 keeps test helpers beside production packages (`fake`, `proof`).
+test-only-definition = "advice"
+
+# Upstream s0 request handlers and codecs repeat short validation blocks; keep
+# duplication visible as advice instead of blocking on the legacy backlog.
+code-duplication = "advice"
