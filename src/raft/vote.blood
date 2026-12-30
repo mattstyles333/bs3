@@ -35,7 +35,7 @@ priv fn may_stand(r: Raft) -> bool {
     if r.doubt || r.broken { return false }
     let .Some(v) = voters(r) else { return false }
     if has(v, r.me.id) { return true }
-    if r.log.voters(r.log.last().index) is .Some((i, _)) { i > r.commit } else { false }
+    if voters_index(r.log, r.log.last().index) is .Some(i) { i > r.commit } else { false }
 }
 
 priv fn ask(mut r: Raft, mut out: base.Out) {

@@ -57,15 +57,19 @@ pub struct Stripe {
     pub off: u64
     pub size: u64
     pub real: u64
+    /// Copies only.
     flat: Vec<u8>
-    parity: Vec<u8>
+    /// Erasure data shards, kept for parity rebuilds and retries.
+    data: Vec<Vec<u8>>
+    /// Erasure parity shards, moved to their disk on first request.
+    parity: Vec<Vec<u8>>
 }
 
-pub struct Sums { pub own: Vec<Vec<u32>>, pub all: Vec<u32>, pub crc: u32 }
+pub struct Sums { pub own: Vec<Vec<u32>>, pub all: Vec<u32>, pub crc: u32, scratch: Vec<u8> }
 pub fn Sums.new(shards: u64) -> Sums {
     let own: Vec<Vec<u32>> = []
     for _ in 0..shards { own.push([]) }
-    Sums { own: move own, all: [], crc: 0 }
+    Sums { own: move own, all: [], crc: 0, scratch: [] }
 }
 
 pub const PIECE: u64 = 262144
@@ -84,37 +88,99 @@ priv fn part_size(code: base.Code, unit: u32, len: u64) -> u64 {
 
 /// `None` if the parity doesn't give the data back. Then this machine's memory or processor can't be trusted, and
 /// nothing may be confirmed.
-/// `known` are the sums of the blocks of `flat`, if whoever sent it has them. Only a single shard can go by them.
+/// `known` are the sums of the blocks of the first `len` bytes of `flat`, if whoever sent them has them.
 pub fn Stripe.make(code: base.Code, unit: u32, off: u64, move flat: Vec<u8>, len: u64, known: Vec<u32>, mut sums: Sums) -> Option<Stripe>
     requires len > 0 && len <= flat.len() && flat.len() == code.data() * part_size(code, unit, len) && sums.own.len() == code.total()
 {
     let k = code.data()
     let size = flat.len() / k
-    for s in 0..k {
-        let own = if k == 1 && known.len() == (size + base.BLOCK - 1) / base.BLOCK { known.clone() } else { coding.block_sums(flat.view_of()[s * size..(s + 1) * size], base.BLOCK) }
-        let at: u64 = 0
-        while at < size {
-            let real = some_of(len, s * size + at, std.num.min(WIDE, size - at))
-            if real == 0 { break }
-            let done = real / base.BLOCK * base.BLOCK
-            let sum = coding.crc32_of_blocks(0, own[at / base.BLOCK..(at + done) / base.BLOCK], done)
-            if done < real { sum = coding.crc32(sum, flat.view_of()[s * size + at + done..s * size + at + real]) }
-            sums.all.push(sum)
-            sums.crc = if real == WIDE { coding.crc32_join_wide(sums.crc, sum) }
-                else { coding.crc_join(coding.CRC32, sums.crc.to_u64(), sum.to_u64(), real).to_u32() }
-            at += WIDE
+    if k == 1 {
+        let ok = known.len() == (size + base.BLOCK - 1) / base.BLOCK
+        let own = if ok { known.clone() } else { coding.block_sums(flat.view_of(), base.BLOCK) }
+        count_shard(flat.view_of(), move own, 0, size, len, mut sums)
+        if code is .Copies { .. } {
+            let all_own = sums.own[0].clone()
+            for i in 1..code.total() { sums.own[i] = all_own.clone() }
+            return .Some(Stripe { off, size, real: len, flat: move flat, data: [], parity: [] })
         }
-        sums.own[s].append_copy(own)
     }
-    if code is .Copies { .. } {
-        let own = sums.own[0].clone()
-        for i in 1..code.total() { sums.own[i] = own.clone() }
-        return .Some(Stripe { off, size, real: len, flat: move flat, parity: [] })
+    let shards: Vec<Vec<u8>> = []
+    for s in 0..k { shards.push(part_of(flat.view_of(), s * size, (s + 1) * size)) }
+    from_shards(code, off, move shards, len, known, mut sums)
+}
+
+/// Block checksums of one shard, reusing the caller's verified ones at matching 4 KiB boundaries.
+priv fn own_sums(shard: [u8], global: u64, len: u64, known: [u32]) -> Vec<u32>
+    requires shard.len() > 0
+{
+    let size = shard.len()
+    let nb = (size + base.BLOCK - 1) / base.BLOCK
+    let known_ok = known.len() == (len + base.BLOCK - 1) / base.BLOCK && size % base.BLOCK == 0
+    let out = Vec.with_capacity<u32>(nb)
+    let zero: u32 = 0
+    let zero_done = false
+    for b in 0..nb {
+        let at = b * base.BLOCK
+        let blen = std.num.min(base.BLOCK, size - at)
+        let goff = global + at
+        if known_ok && goff + blen <= len {
+            out.push(known[goff / base.BLOCK])
+        } else if goff >= len {
+            if !zero_done {
+                zero = coding.crc32(0, ZEROS[0..base.BLOCK])
+                zero_done = true
+            }
+            if blen == base.BLOCK { out.push(zero) } else { out.push(coding.crc32(0, ZEROS[0..blen])) }
+        } else {
+            out.push(coding.crc32(0, shard[at..at + blen]))
+        }
     }
-    let parity = coding.parity(code, flat, size)
-    if !parity_right(code, flat, parity, size) { return .None }
-    for p in 0..4 { sums.own[k + p].append_copy(coding.block_sums(parity.view_of()[p * size..(p + 1) * size], base.BLOCK)) }
-    .Some(Stripe { off, size, real: len, flat: move flat, parity: move parity })
+    out
+}
+
+priv fn count_shard(shard: [u8], move own: Vec<u32>, s: u64, size: u64, len: u64, mut sums: Sums) {
+    let at: u64 = 0
+    while at < size {
+        let real = some_of(len, s * size + at, std.num.min(WIDE, size - at))
+        if real == 0 { break }
+        let done = real / base.BLOCK * base.BLOCK
+        let sum = coding.crc32_of_blocks(0, own.view_of()[at / base.BLOCK..(at + done) / base.BLOCK], done)
+        let v = if done < real { coding.crc32(sum, shard[at + done..at + real]) } else { sum }
+        sums.all.push(v)
+        sums.crc = if real == WIDE { coding.crc32_join_wide(sums.crc, v) }
+            else { coding.crc_join(coding.CRC32, sums.crc.to_u64(), v.to_u64(), real).to_u32() }
+        at += WIDE
+    }
+    sums.own[s].append_move(own)
+}
+
+/// Encodes and checks parity directly into per-shard buffers, with shares of the log entry kept as data shards.
+priv fn from_shards(code: base.Code, off: u64, move data: Vec<Vec<u8>>, len: u64, known: Vec<u32>, mut sums: Sums) -> Option<Stripe> {
+    let k = code.data()
+    let size = data[0].len()
+    let known_ok = known.len() == (len + base.BLOCK - 1) / base.BLOCK
+    for s in 0..k {
+        let own = if known_ok { own_sums(data[s].view_of(), s * size, len, known.view_of()) } else { own_sums(data[s].view_of(), s * size, len, []) }
+        count_shard(data[s].view_of(), move own, s, size, len, mut sums)
+    }
+    let parity = coding.parity_parts(code, data.view_of(), size)
+    if sums.scratch.len() != size { sums.scratch.resize_u8(size, 0) }
+    if !coding.first_comes_back_parts(code, data.view_of(), parity.view_of(), size, mut sums.scratch) { return .None }
+    for p in 0..4 {
+        let own = coding.block_sums(parity[p].view_of(), base.BLOCK)
+        sums.own[k + p].append_move(move own)
+    }
+    .Some(Stripe { off, size, real: len, flat: [], data: move data, parity: move parity })
+}
+
+/// Moves an unused parity shard to its disk, or rebuilds it if a retry needs it again.
+priv fn take_shard(mut s: Stripe, code: base.Code, i: u64) -> Vec<u8> {
+    let k = code.data()
+    if k == 1 { return s.flat.clone() }
+    if i < k { return s.data[i].clone() }
+    let p = i - k
+    if !s.parity[p].is_empty() { return std.mem.replace(mut s.parity[p], []) }
+    coding.parity_one(code, s.data, p, s.size)
 }
 
 /// Every parity shard has a factor other than 0 in the first data shard, so one that is wrong always shows.
@@ -129,7 +195,10 @@ pub fn Stripe.shard(s: Stripe, code: base.Code, i: u64) -> Vec<u8>
 {
     let k = code.data()
     if k == 1 { return s.flat.clone() }
-    if i < k { part_of(s.flat, i * s.size, (i + 1) * s.size) } else { part_of(s.parity, (i - k) * s.size, (i - k + 1) * s.size) }
+    if i < k { return s.data[i].clone() }
+    let p = i - k
+    if !s.parity[p].is_empty() { return s.parity[p].clone() }
+    coding.parity_one(code, s.data, p, s.size)
 }
 
 pub fn enough(code: base.Code, nodes: [u32], synced: [bool], m: u32) -> bool
