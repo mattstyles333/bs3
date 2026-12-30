@@ -1418,7 +1418,7 @@ priv layer PinnedLookup(ip: str): http.HostLookup {
     }
 }
 
-priv fn call_https(c: base.HttpCall, deadline_ms: u64) -> base.HttpReply needs { bs3blk.BootClock, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, PoolState } fails { base.Unreachable } {
+priv fn call_https(c: base.HttpCall, deadline_ms: u64) -> base.HttpReply needs { bs3blk.BootClock, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, tls.Tls, PoolState } fails { base.Unreachable } {
     let t = try { target(c.url)? } catch {
         Broken { why, .. } => fail base.Unreachable { why },
     }
@@ -1487,7 +1487,7 @@ priv fn call_https(c: base.HttpCall, deadline_ms: u64) -> base.HttpReply needs {
 /// What `bs3blk` talks through: a bounded-deadline keep-alive pool for `http://`,
 /// and `http.Client.Reactor` (no idle pooling) with the same total `CLOCK_BOOTTIME` budget for `https://`.
 /// Exiting the provider scope closes every idle connection and joins DNS helper threads.
-priv layer OutboundClient: base.Outbound needs { bs3blk.BootClock, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, PoolState } {
+priv layer OutboundClient: base.Outbound needs { bs3blk.BootClock, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, tls.Tls, PoolState } {
     fn call(c: base.HttpCall) -> base.HttpReply fails { base.Unreachable } {
         if c.timeout_ms == 0 { fail base.Unreachable { why: "timeout_ms must be positive" } }
         let now = try { boottime_ms()? } catch {
