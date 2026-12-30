@@ -4,7 +4,6 @@ Package {
     entry: "bench.main"
     ffi: Ffi { symbols: ["posix_fadvise"] }
     deps: [
-        Dep { name: "base" }
         Dep { name: "coding" }
         Dep { name: "nbd", allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Env, .Stdio, .Tty] }
     ]

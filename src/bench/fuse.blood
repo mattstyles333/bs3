@@ -195,7 +195,7 @@ pub fn fuse_main(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.C
     while rep < repeats {
         let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => [] }
         if entries.is_empty() && phase_errors == 0 {
-            let exists = file_exists(dir)
+            let exists = std.sys.Fs.exists(dir) catch { std.sys.IoError { .. } => false }
             if !exists { phase_errors = 1 }
         }
         entries_total += entries.len()
