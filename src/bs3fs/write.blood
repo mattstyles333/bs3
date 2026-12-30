@@ -78,7 +78,12 @@ fn Vfs.send_part(v: Vfs, mut s: Stage, n: u64) needs { base.Outbound, std.sys.Cl
     let rest: Vec<u8> = Vec.with_capacity(cap)
     if !whole { rest.push_bytes(s.tail[n..s.tail.len()]) }
     let body = std.mem.replace(mut s.tail, move rest)
-    if !whole { body.resize_u8(n, 0) }
+    let body = if body.cap() > 2 * n {
+        base.copy_of(body[0..n])
+    } else {
+        if !whole { body.resize_u8(n, 0) }
+        body
+    }
     // The part's bytes stay counted until its worker has sent them.
     let moved = std.num.min(s.charged, n)
     s.charged -= moved
@@ -97,7 +102,9 @@ fn Vfs.send_part(v: Vfs, mut s: Stage, n: u64) needs { base.Outbound, std.sys.Cl
 fn Vfs.commit(v: Vfs, mut s: Stage, last: bool) -> (str, bool) needs { base.Outbound, std.sys.Clock } fails { FsErr } {
     if s.failed != 0 { fail FsErr { errno: s.failed } }
     if s.id.is_empty() && s.tail.len() <= PART {
-        let body = if last { std.mem.replace(mut s.tail, []) } else { s.tail.clone() }
+        let n = s.tail.len()
+        let raw = if last { std.mem.replace(mut s.tail, []) } else { s.tail.clone() }
+        let body = if raw.cap() > 2 * n { base.copy_of(raw[0..n]) } else { raw }
         let etag = v.backend.put(s.key, move body)?
         s.dirty = false
         return (etag, !last)
