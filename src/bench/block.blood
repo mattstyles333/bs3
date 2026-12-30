@@ -167,13 +167,6 @@ priv fn chunk_for(ws: u64) -> u64 {
     if ws >= BLK_PATTERN_LEN { BLK_PATTERN_LEN } else { ws }
 }
 
-priv fn quantile_us_ns(v: [u64], p: f64) -> f64 {
-    if v.is_empty() { return 0.0 }
-    let idx = (p * v.len().to_f64()).to_u64()
-    let at = if idx >= v.len() { v.len() - 1 } else { idx }
-    v[at].to_f64() / 1000.0
-}
-
 priv struct Accum {
     ops: u64
     bytes: u64
@@ -219,10 +212,10 @@ priv fn emit_phase(label: str, mode: str, p: Phase, cfg: PhaseCfg, qd_out: u64, 
     let el = rep.seconds
     let mb_per_s = if el > 0.0 { rep.bytes.to_f64() / 1e6 / el } else { 0.0 }
     let ops_per_s = if el > 0.0 { rep.ops.to_f64() / el } else { 0.0 }
-    let p50 = quantile_us_ns(sorted.view_of(), 0.5)
-    let p95 = quantile_us_ns(sorted.view_of(), 0.95)
-    let p99 = quantile_us_ns(sorted.view_of(), 0.99)
-    let p999 = quantile_us_ns(sorted.view_of(), 0.999)
+    let p50 = quantile_ms_sorted(sorted.view_of(), 0.5)
+    let p95 = quantile_ms_sorted(sorted.view_of(), 0.95)
+    let p99 = quantile_ms_sorted(sorted.view_of(), 0.99)
+    let p999 = quantile_ms_sorted(sorted.view_of(), 0.999)
     let j = Json.new()
     j.open()
     j.str("label", label)

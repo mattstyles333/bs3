@@ -10,13 +10,6 @@ pub struct SlowCfg {
     pid_text: str
 }
 
-priv fn slow_quantile_ms(sorted_us: [u64], q: f64) -> f64 {
-    if sorted_us.is_empty() { return 0.0 }
-    let idx = (q * sorted_us.len().to_f64()).to_u64()
-    let at = if idx >= sorted_us.len() { sorted_us.len() - 1 } else { idx }
-    sorted_us[at].to_f64() / 1000.0
-}
-
 priv fn slow_read_phase(cfg: SlowCfg, small: [u8], begin_ns: u64, stop_at_ns: u64, done: view std.sync.Shared<std.sync.Atomic<u64>>, failures: view std.sync.Shared<std.sync.Atomic<u64>>, noted: view std.sync.Shared<std.sync.Atomic<u64>>, peak: view std.sync.Shared<std.sync.Atomic<u64>>) -> Vec<u64> needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Clock } {
     let lags: Vec<u64> = []
     let cl = Client.new(S3Auth { host: cfg.addr.clone(), access: cfg.access.clone(), secret: cfg.secret.clone(), aws_region: "us-east-1" }) catch {
@@ -305,11 +298,11 @@ pub fn slow_main(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.
     let uploads_failed_n = std.sync.Shared.with(uploads_failed) { s => s.load(.SeqCst) }
     let j = Json.new()
     j.open()
-    j.f64("alone_p50_ms", slow_quantile_ms(alone_sorted, 0.5), 6)
-    j.f64("alone_p99_ms", slow_quantile_ms(alone_sorted, 0.99), 6)
+    j.f64("alone_p50_ms", quantile_ms_sorted(alone_sorted, 0.5), 6)
+    j.f64("alone_p99_ms", quantile_ms_sorted(alone_sorted, 0.99), 6)
     j.str("label", label)
-    j.f64("p50_ms", slow_quantile_ms(during_sorted, 0.5), 6)
-    j.f64("p99_ms", slow_quantile_ms(during_sorted, 0.99), 6)
+    j.f64("p50_ms", quantile_ms_sorted(during_sorted, 0.5), 6)
+    j.f64("p99_ms", quantile_ms_sorted(during_sorted, 0.99), 6)
     j.u64("reads_failed", reads_failed_n)
     j.f64("rss_before_mb", rss_before, 6)
     j.f64("rss_peak_mb", peak_n.to_f64() / 1000.0, 6)
