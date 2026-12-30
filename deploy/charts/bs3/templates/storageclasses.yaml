@@ -1,0 +1,49 @@
+{{- if .Values.csi.enabled }}
+{{- $name := include "bs3.name" . }}
+{{- if .Values.csi.storageClasses.block.enabled }}
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: {{ .Values.csi.storageClasses.block.name }}
+  labels:
+    {{- include "bs3.labels" . | nindent 4 }}
+    app: {{ $name }}-csi
+  annotations:
+    storageclass.kubernetes.io/is-default-class: {{ .Values.csi.storageClasses.block.isDefault | quote }}
+provisioner: {{ .Values.csi.driverName }}
+allowVolumeExpansion: {{ .Values.csi.storageClasses.block.allowVolumeExpansion }}
+reclaimPolicy: {{ .Values.csi.storageClasses.block.reclaimPolicy }}
+volumeBindingMode: {{ .Values.csi.storageClasses.block.volumeBindingMode }}
+parameters:
+  chunkKb: {{ .Values.csi.storageClasses.block.chunkKb | quote }}
+  csi.storage.k8s.io/fstype: {{ .Values.csi.storageClasses.block.fsType | quote }}
+{{- end }}
+{{- if .Values.csi.storageClasses.fs.enabled }}
+---
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: {{ .Values.csi.storageClasses.fs.name }}
+  labels:
+    {{- include "bs3.labels" . | nindent 4 }}
+    app: {{ $name }}-csi
+provisioner: {{ .Values.csi.driverName }}
+allowVolumeExpansion: {{ .Values.csi.storageClasses.fs.allowVolumeExpansion }}
+reclaimPolicy: {{ .Values.csi.storageClasses.fs.reclaimPolicy }}
+volumeBindingMode: {{ .Values.csi.storageClasses.fs.volumeBindingMode }}
+parameters:
+  mode: {{ .Values.csi.storageClasses.fs.mode | quote }}
+{{- end }}
+{{- if .Values.csi.storageClasses.snapshotClass.enabled }}
+---
+apiVersion: snapshot.storage.k8s.io/v1
+kind: VolumeSnapshotClass
+metadata:
+  name: {{ .Values.csi.storageClasses.snapshotClass.name }}
+  labels:
+    {{- include "bs3.labels" . | nindent 4 }}
+    app: {{ $name }}-csi
+driver: {{ .Values.csi.driverName }}
+deletionPolicy: {{ .Values.csi.storageClasses.snapshotClass.deletionPolicy }}
+{{- end }}
+{{- end }}

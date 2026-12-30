@@ -1,0 +1,233 @@
+{{- $name := include "bs3.name" . }}
+{{- $fullname := include "bs3.fullname" . }}
+{{- $prefix := .Values.csi.prefix }}
+{{- $hasSecret := or .Values.maintenance.existingSecret .Values.csi.existingSecret }}
+{{- $maint := eq (include "bs3.maintenanceEnabled" .) "true" }}
+{{- if and $maint .Values.maintenance.gc.enabled }}
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: {{ $fullname }}-block-gc
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "bs3.labels" . | nindent 4 }}
+    app: {{ $name }}
+    app.kubernetes.io/component: maintenance
+spec:
+  schedule: {{ .Values.maintenance.gc.schedule | quote }}
+  concurrencyPolicy: Forbid
+  suspend: {{ .Values.maintenance.gc.suspend }}
+  startingDeadlineSeconds: {{ .Values.maintenance.gc.startingDeadlineSeconds }}
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    metadata:
+      labels:
+        {{- include "bs3.selectorLabels" . | nindent 8 }}
+        app: {{ $name }}
+        app.kubernetes.io/component: maintenance
+    spec:
+      backoffLimit: {{ .Values.maintenance.gc.backoffLimit }}
+      template:
+        metadata:
+          labels:
+            {{- include "bs3.selectorLabels" . | nindent 12 }}
+            app: {{ $name }}
+            app.kubernetes.io/component: maintenance
+        spec:
+          {{- include "bs3.imagePullSecrets" . | nindent 10 }}
+          automountServiceAccountToken: false
+          restartPolicy: OnFailure
+          enableServiceLinks: false
+          terminationGracePeriodSeconds: 30
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 10001
+            runAsGroup: 10001
+            fsGroup: 10001
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+            - name: block-gc
+              image: {{ include "bs3.image" . }}
+              imagePullPolicy: {{ .Values.image.pullPolicy }}
+              command:
+                - bs3
+                - block
+                - gc
+                # Use the BS3_BUCKET env var so csi.existingSecret bucket overrides work.
+                - "$(BS3_BUCKET)"
+                - --reconcile-stale
+                - --plain-http
+                {{- if not $hasSecret }}
+                - --prefix
+                - {{ $prefix | quote }}
+                {{- end }}
+              env:
+                {{- include "bs3.maintenanceEnv" . | nindent 16 }}
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop: [ALL]
+              resources:
+                {{- toYaml .Values.maintenance.gc.resources | nindent 16 }}
+{{- end }}
+{{- if and $maint .Values.maintenance.snapshotPrune.enabled }}
+{{- $sp := .Values.maintenance.snapshotPrune }}
+{{- if $sp.volumes }}
+{{- range $vol := $sp.volumes }}
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: {{ $fullname }}-snapshot-prune-{{ include "bs3.sanitizeName" $vol }}
+  namespace: {{ $.Release.Namespace }}
+  labels:
+    {{- include "bs3.labels" $ | nindent 4 }}
+    app: {{ $name }}
+    app.kubernetes.io/component: maintenance
+spec:
+  schedule: {{ $sp.schedule | quote }}
+  concurrencyPolicy: Forbid
+  suspend: {{ $sp.suspend }}
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    metadata:
+      labels:
+        {{- include "bs3.selectorLabels" $ | nindent 8 }}
+        app: {{ $name }}
+        app.kubernetes.io/component: maintenance
+    spec:
+      backoffLimit: 2
+      template:
+        metadata:
+          labels:
+            {{- include "bs3.selectorLabels" $ | nindent 12 }}
+            app: {{ $name }}
+            app.kubernetes.io/component: maintenance
+        spec:
+          {{- include "bs3.imagePullSecrets" $ | nindent 10 }}
+          automountServiceAccountToken: false
+          restartPolicy: OnFailure
+          enableServiceLinks: false
+          terminationGracePeriodSeconds: 30
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 10001
+            runAsGroup: 10001
+            fsGroup: 10001
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+            - name: snapshot-prune
+              image: {{ include "bs3.image" $ }}
+              imagePullPolicy: {{ $.Values.image.pullPolicy }}
+              command:
+                - bs3
+                - block
+                - snapshot
+                - prune
+                - "$(BS3_BUCKET)/{{ $vol }}"
+                - --keep-last
+                - {{ $sp.keepLast | quote }}
+                - --keep-hourly
+                - {{ $sp.keepHourly | quote }}
+                - --keep-daily
+                - {{ $sp.keepDaily | quote }}
+                - --keep-weekly
+                - {{ $sp.keepWeekly | quote }}
+                - --plain-http
+                {{- if not $hasSecret }}
+                - --prefix
+                - {{ $prefix | quote }}
+                {{- end }}
+              env:
+                {{- include "bs3.maintenanceEnv" $ | nindent 16 }}
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop: [ALL]
+              resources:
+                {{- toYaml $sp.resources | nindent 16 }}
+{{- end }}
+{{- else }}
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: {{ $fullname }}-snapshot-prune
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "bs3.labels" . | nindent 4 }}
+    app: {{ $name }}
+    app.kubernetes.io/component: maintenance
+spec:
+  schedule: {{ $sp.schedule | quote }}
+  concurrencyPolicy: Forbid
+  suspend: {{ $sp.suspend }}
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    metadata:
+      labels:
+        {{- include "bs3.selectorLabels" . | nindent 8 }}
+        app: {{ $name }}
+        app.kubernetes.io/component: maintenance
+    spec:
+      backoffLimit: 2
+      template:
+        metadata:
+          labels:
+            {{- include "bs3.selectorLabels" . | nindent 12 }}
+            app: {{ $name }}
+            app.kubernetes.io/component: maintenance
+        spec:
+          {{- include "bs3.imagePullSecrets" . | nindent 10 }}
+          automountServiceAccountToken: false
+          restartPolicy: OnFailure
+          enableServiceLinks: false
+          terminationGracePeriodSeconds: 30
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 10001
+            runAsGroup: 10001
+            fsGroup: 10001
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+            - name: snapshot-prune
+              image: {{ include "bs3.image" . }}
+              imagePullPolicy: {{ .Values.image.pullPolicy }}
+              command:
+                - bs3
+                - block
+                - snapshot
+                - prune
+                - "$(BS3_BUCKET)"
+                - --keep-last
+                - {{ $sp.keepLast | quote }}
+                - --keep-hourly
+                - {{ $sp.keepHourly | quote }}
+                - --keep-daily
+                - {{ $sp.keepDaily | quote }}
+                - --keep-weekly
+                - {{ $sp.keepWeekly | quote }}
+                - --plain-http
+                {{- if not $hasSecret }}
+                - --prefix
+                - {{ $prefix | quote }}
+                {{- end }}
+              env:
+                {{- include "bs3.maintenanceEnv" . | nindent 16 }}
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop: [ALL]
+              resources:
+                {{- toYaml $sp.resources | nindent 16 }}
+{{- end }}
+{{- end }}
