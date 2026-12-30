@@ -1,0 +1,386 @@
+namespace bs3blk
+
+const ROOT_HEADER_BYTES: u64 = 32
+const SHARD_HEADER_BYTES: u64 = 32
+const WAL_HEADER_BYTES: u64 = 48
+const ENTRY_BYTES: u64 = 48
+const CRC_BYTES: u64 = 4
+
+/// `BS3BRUT1` as little-endian u64: B(42) S(53) 3(33) B(42) R(52) U(55) T(54) 1(31)
+const ROOT_MAGIC: u64 = 0x3154555242335342
+/// `BS3BSHD1` as little-endian u64: B(42) S(53) 3(33) B(42) S(53) H(48) D(44) 1(31)
+const SHARD_MAGIC: u64 = 0x3144485342335342
+/// `BS3BWAL1` as little-endian u64: B(42) S(53) 3(33) B(42) W(57) A(41) L(4C) 1(31)
+const WAL_MAGIC: u64 = 0x314C415742335342
+
+/// Decoded `.root` manifest (`BS3BRUT1`).
+@derive(Eq, Show)
+pub struct RootMap {
+    pub size_bytes: u64
+    pub chunk_bytes: u32
+    pub entries: Vec<ShardRef>
+}
+
+/// One entry in a `.shd` shard page.
+@derive(Copy, Eq, Show)
+pub struct ShardEntry {
+    pub chunk_idx: u64
+    pub chunk_id: ChunkId
+}
+
+/// Decoded `.shd` shard page (`BS3BSHD1`).
+@derive(Eq, Show)
+pub struct ShardPage {
+    pub shard_idx: u32
+    pub chunk_bytes: u32
+    pub entries: Vec<ShardEntry>
+}
+
+/// One entry in a `.wal` delta (`chunk_id.is_zero()` = TRIM/zero).
+@derive(Copy, Eq, Show)
+pub struct WalEntry {
+    pub chunk_idx: u64
+    pub chunk_id: ChunkId
+}
+
+/// Decoded `.wal` delta (`BS3BWAL1`).
+@derive(Eq, Show)
+pub struct WalDelta {
+    pub vol_uuid: Uuid128
+    pub epoch: u64
+    pub wal_seq: u64
+    pub entries: Vec<WalEntry>
+}
+
+priv fn codec_err(msg: str) -> BlkErr {
+    BlkErr { errno: EIO, msg: msg.clone() }
+}
+
+/// Encodes `RootMap` (`BS3BRUT1`): 32B header + N*48B entries + 4B CRC32C.
+/// Max serialized size: `196_644` bytes (`N <= 4_096`).
+pub fn encode_root_map(root: RootMap) -> Vec<u8> fails { BlkErr } {
+    let chunk_count = validate_volume_size(root.size_bytes, root.chunk_bytes)?
+    let max_shards = shard_count_for(chunk_count)
+    let count = root.entries.len()
+    if count > MAX_SHARDS {
+        fail codec_err("RootMap entry_count exceeds MAX_SHARDS")
+    }
+    let total = ROOT_HEADER_BYTES + count * ENTRY_BYTES + CRC_BYTES
+    let b = std.buf.filled<u8>(total, 0)
+    std.bytes.store_u64_le(mut b, 0, ROOT_MAGIC)
+    std.bytes.store_u64_le(mut b, 8, root.size_bytes)
+    std.bytes.store_u32_le(mut b, 16, root.chunk_bytes)
+    std.bytes.store_u32_le(mut b, 20, 0)
+    std.bytes.store_u64_le(mut b, 24, count)
+    let prev_shard: u32 = 0
+    let i: u64 = 0
+    while i < count {
+        let e = root.entries[i]
+        if e.shard_idx.to_u64() >= max_shards {
+            fail codec_err("RootMap shard_idx out of bounds")
+        }
+        if i > 0 && e.shard_idx <= prev_shard {
+            fail codec_err("RootMap entries must be strictly sorted by shard_idx")
+        }
+        if e.owner.is_zero() || e.uid == 0 {
+            fail codec_err("RootMap entry has zero owner or uid")
+        }
+        prev_shard = e.shard_idx
+        let at = ROOT_HEADER_BYTES + i * ENTRY_BYTES
+        std.bytes.store_u32_le(mut b, at, e.shard_idx)
+        std.bytes.store_u32_le(mut b, at + 4, 0)
+        std.bytes.store_u64_le(mut b, at + 8, e.owner.hi)
+        std.bytes.store_u64_le(mut b, at + 16, e.owner.lo)
+        std.bytes.store_u64_le(mut b, at + 24, e.epoch)
+        std.bytes.store_u64_le(mut b, at + 32, e.rev)
+        std.bytes.store_u64_le(mut b, at + 40, e.uid)
+        i += 1
+    }
+    let payload_end = total - CRC_BYTES
+    let crc = coding.crc32c(0, b.view_of()[0..payload_end])
+    std.bytes.store_u32_le(mut b, payload_end, crc)
+    bind.derive.vec_from_buf(move b)
+}
+
+/// Strictly decodes `RootMap` (`BS3BRUT1`). Fails closed with `EIO` on any violation.
+pub fn decode_root_map(buf: [u8]) -> RootMap fails { BlkErr } {
+    if buf.len() < ROOT_HEADER_BYTES + CRC_BYTES {
+        fail codec_err("RootMap truncated header")
+    }
+    if std.bytes.load_u64_le(buf, 0) != ROOT_MAGIC {
+        fail codec_err("RootMap bad magic")
+    }
+    let size_bytes = std.bytes.load_u64_le(buf, 8)
+    let chunk_bytes = std.bytes.load_u32_le(buf, 16)
+    let flags = std.bytes.load_u32_le(buf, 20)
+    let entry_count = std.bytes.load_u64_le(buf, 24)
+    if flags != 0 {
+        fail codec_err("RootMap non-zero flags")
+    }
+    if entry_count > MAX_SHARDS {
+        fail codec_err("RootMap entry_count exceeds MAX_SHARDS")
+    }
+    let expected_len = ROOT_HEADER_BYTES + entry_count * ENTRY_BYTES + CRC_BYTES
+    if buf.len() != expected_len {
+        fail codec_err("RootMap length mismatch")
+    }
+    let payload_end = expected_len - CRC_BYTES
+    let want_crc = std.bytes.load_u32_le(buf, payload_end)
+    if coding.crc32c(0, buf[0..payload_end]) != want_crc {
+        fail codec_err("RootMap CRC32C mismatch")
+    }
+    let chunk_count = validate_volume_size(size_bytes, chunk_bytes)?
+    let max_shards = shard_count_for(chunk_count)
+    let entries: Vec<ShardRef> = []
+    let prev_shard: u32 = 0
+    let i: u64 = 0
+    while i < entry_count {
+        let at = ROOT_HEADER_BYTES + i * ENTRY_BYTES
+        let shard_idx = std.bytes.load_u32_le(buf, at)
+        let pad = std.bytes.load_u32_le(buf, at + 4)
+        if pad != 0 {
+            fail codec_err("RootMap entry non-zero pad")
+        }
+        if shard_idx.to_u64() >= max_shards {
+            fail codec_err("RootMap entry shard_idx out of bounds")
+        }
+        if i > 0 && shard_idx <= prev_shard {
+            fail codec_err("RootMap entries not strictly increasing")
+        }
+        prev_shard = shard_idx
+        let owner = Uuid128 {
+            hi: std.bytes.load_u64_le(buf, at + 8),
+            lo: std.bytes.load_u64_le(buf, at + 16),
+        }
+        let epoch = std.bytes.load_u64_le(buf, at + 24)
+        let rev = std.bytes.load_u64_le(buf, at + 32)
+        let uid = std.bytes.load_u64_le(buf, at + 40)
+        if owner.is_zero() || uid == 0 {
+            fail codec_err("RootMap entry zero owner or uid")
+        }
+        entries.push(ShardRef { shard_idx, owner, epoch, rev, uid })
+        i += 1
+    }
+    RootMap { size_bytes, chunk_bytes, entries }
+}
+
+/// Encodes `ShardPage` (`BS3BSHD1`): 32B header + N*48B entries + 4B CRC32C.
+/// Max serialized size: `786_468` bytes (`N <= 16_384`).
+pub fn encode_shard_page(page: ShardPage) -> Vec<u8> fails { BlkErr } {
+    if !valid_chunk_bytes(page.chunk_bytes) {
+        fail codec_err("ShardPage invalid chunk_bytes")
+    }
+    let count = page.entries.len()
+    if count > SHARD_CHUNKS {
+        fail codec_err("ShardPage entry_count exceeds SHARD_CHUNKS")
+    }
+    let lo_idx = page.shard_idx.to_u64() * SHARD_CHUNKS
+    let hi_idx = lo_idx + SHARD_CHUNKS
+    let total = SHARD_HEADER_BYTES + count * ENTRY_BYTES + CRC_BYTES
+    let b = std.buf.filled<u8>(total, 0)
+    std.bytes.store_u64_le(mut b, 0, SHARD_MAGIC)
+    std.bytes.store_u32_le(mut b, 8, page.shard_idx)
+    std.bytes.store_u32_le(mut b, 12, 0)
+    std.bytes.store_u32_le(mut b, 16, page.chunk_bytes)
+    std.bytes.store_u32_le(mut b, 20, 0)
+    std.bytes.store_u64_le(mut b, 24, count)
+    let prev_chunk: u64 = 0
+    let i: u64 = 0
+    while i < count {
+        let e = page.entries[i]
+        if e.chunk_idx < lo_idx || e.chunk_idx >= hi_idx {
+            fail codec_err("ShardPage chunk_idx out of shard bounds")
+        }
+        if i > 0 && e.chunk_idx <= prev_chunk {
+            fail codec_err("ShardPage entries must be strictly sorted by chunk_idx")
+        }
+        if e.chunk_id.owner.is_zero() || e.chunk_id.uid == 0 {
+            fail codec_err("ShardPage entry has zero owner or uid")
+        }
+        prev_chunk = e.chunk_idx
+        let at = SHARD_HEADER_BYTES + i * ENTRY_BYTES
+        std.bytes.store_u64_le(mut b, at, e.chunk_idx)
+        std.bytes.store_u64_le(mut b, at + 8, e.chunk_id.owner.hi)
+        std.bytes.store_u64_le(mut b, at + 16, e.chunk_id.owner.lo)
+        std.bytes.store_u64_le(mut b, at + 24, e.chunk_id.epoch)
+        std.bytes.store_u64_le(mut b, at + 32, e.chunk_id.seq)
+        std.bytes.store_u64_le(mut b, at + 40, e.chunk_id.uid)
+        i += 1
+    }
+    let payload_end = total - CRC_BYTES
+    let crc = coding.crc32c(0, b.view_of()[0..payload_end])
+    std.bytes.store_u32_le(mut b, payload_end, crc)
+    bind.derive.vec_from_buf(move b)
+}
+
+/// Strictly decodes `ShardPage` (`BS3BSHD1`). Fails closed with `EIO` on any violation.
+pub fn decode_shard_page(buf: [u8], expected_shard_idx: u32, expected_chunk_bytes: u32) -> ShardPage fails { BlkErr } {
+    if buf.len() < SHARD_HEADER_BYTES + CRC_BYTES {
+        fail codec_err("ShardPage truncated header")
+    }
+    if std.bytes.load_u64_le(buf, 0) != SHARD_MAGIC {
+        fail codec_err("ShardPage bad magic")
+    }
+    let shard_idx = std.bytes.load_u32_le(buf, 8)
+    let flags = std.bytes.load_u32_le(buf, 12)
+    let chunk_bytes = std.bytes.load_u32_le(buf, 16)
+    let pad = std.bytes.load_u32_le(buf, 20)
+    let entry_count = std.bytes.load_u64_le(buf, 24)
+    if flags != 0 || pad != 0 {
+        fail codec_err("ShardPage non-zero flags or pad")
+    }
+    if entry_count > SHARD_CHUNKS {
+        fail codec_err("ShardPage entry_count exceeds SHARD_CHUNKS")
+    }
+    let expected_len = SHARD_HEADER_BYTES + entry_count * ENTRY_BYTES + CRC_BYTES
+    if buf.len() != expected_len {
+        fail codec_err("ShardPage length mismatch")
+    }
+    let payload_end = expected_len - CRC_BYTES
+    let want_crc = std.bytes.load_u32_le(buf, payload_end)
+    if coding.crc32c(0, buf[0..payload_end]) != want_crc {
+        fail codec_err("ShardPage CRC32C mismatch")
+    }
+    if shard_idx != expected_shard_idx {
+        fail codec_err("ShardPage shard_idx mismatch")
+    }
+    if chunk_bytes != expected_chunk_bytes || !valid_chunk_bytes(chunk_bytes) {
+        fail codec_err("ShardPage chunk_bytes mismatch")
+    }
+    let lo_idx = shard_idx.to_u64() * SHARD_CHUNKS
+    let hi_idx = lo_idx + SHARD_CHUNKS
+    let entries: Vec<ShardEntry> = []
+    let prev_chunk: u64 = 0
+    let i: u64 = 0
+    while i < entry_count {
+        let at = SHARD_HEADER_BYTES + i * ENTRY_BYTES
+        let chunk_idx = std.bytes.load_u64_le(buf, at)
+        if chunk_idx < lo_idx || chunk_idx >= hi_idx {
+            fail codec_err("ShardPage entry chunk_idx out of bounds")
+        }
+        if i > 0 && chunk_idx <= prev_chunk {
+            fail codec_err("ShardPage entries not strictly increasing")
+        }
+        prev_chunk = chunk_idx
+        let owner = Uuid128 {
+            hi: std.bytes.load_u64_le(buf, at + 8),
+            lo: std.bytes.load_u64_le(buf, at + 16),
+        }
+        let epoch = std.bytes.load_u64_le(buf, at + 24)
+        let seq = std.bytes.load_u64_le(buf, at + 32)
+        let uid = std.bytes.load_u64_le(buf, at + 40)
+        if owner.is_zero() || uid == 0 {
+            fail codec_err("ShardPage entry zero owner or uid")
+        }
+        entries.push(ShardEntry { chunk_idx, chunk_id: ChunkId { owner, epoch, seq, uid } })
+        i += 1
+    }
+    ShardPage { shard_idx, chunk_bytes, entries }
+}
+
+/// Encodes `WalDelta` (`BS3BWAL1`): 48B header + N*48B entries + 4B CRC32C.
+/// Max serialized size: `1_572_916` bytes (`N <= 32_768`).
+pub fn encode_wal_delta(wal: WalDelta, max_chunks: u64) -> Vec<u8> fails { BlkErr } {
+    let count = wal.entries.len()
+    if count > MAX_WAL_ENTRIES {
+        fail codec_err("WalDelta entry_count exceeds MAX_WAL_ENTRIES")
+    }
+    let total = WAL_HEADER_BYTES + count * ENTRY_BYTES + CRC_BYTES
+    let b = std.buf.filled<u8>(total, 0)
+    std.bytes.store_u64_le(mut b, 0, WAL_MAGIC)
+    std.bytes.store_u64_le(mut b, 8, wal.vol_uuid.hi)
+    std.bytes.store_u64_le(mut b, 16, wal.vol_uuid.lo)
+    std.bytes.store_u64_le(mut b, 24, wal.epoch)
+    std.bytes.store_u64_le(mut b, 32, wal.wal_seq)
+    std.bytes.store_u64_le(mut b, 40, count)
+    let i: u64 = 0
+    while i < count {
+        let e = wal.entries[i]
+        if e.chunk_idx >= max_chunks {
+            fail codec_err("WalDelta chunk_idx exceeds max_chunks")
+        }
+        if !e.chunk_id.is_zero() && (e.chunk_id.owner.is_zero() || e.chunk_id.uid == 0) {
+            fail codec_err("WalDelta entry is half-zero corrupt ChunkId")
+        }
+        let at = WAL_HEADER_BYTES + i * ENTRY_BYTES
+        std.bytes.store_u64_le(mut b, at, e.chunk_idx)
+        std.bytes.store_u64_le(mut b, at + 8, e.chunk_id.owner.hi)
+        std.bytes.store_u64_le(mut b, at + 16, e.chunk_id.owner.lo)
+        std.bytes.store_u64_le(mut b, at + 24, e.chunk_id.epoch)
+        std.bytes.store_u64_le(mut b, at + 32, e.chunk_id.seq)
+        std.bytes.store_u64_le(mut b, at + 40, e.chunk_id.uid)
+        i += 1
+    }
+    let payload_end = total - CRC_BYTES
+    let crc = coding.crc32c(0, b.view_of()[0..payload_end])
+    std.bytes.store_u32_le(mut b, payload_end, crc)
+    bind.derive.vec_from_buf(move b)
+}
+
+/// Strictly decodes `WalDelta` (`BS3BWAL1`). Fails closed with `EIO` on any violation.
+pub fn decode_wal_delta(
+    buf: [u8],
+    expected_vol_uuid: Uuid128,
+    expected_epoch: u64,
+    expected_wal_seq: u64,
+    max_chunks: u64,
+) -> WalDelta fails { BlkErr } {
+    if buf.len() < WAL_HEADER_BYTES + CRC_BYTES {
+        fail codec_err("WalDelta truncated header")
+    }
+    if std.bytes.load_u64_le(buf, 0) != WAL_MAGIC {
+        fail codec_err("WalDelta bad magic")
+    }
+    let vol_uuid = Uuid128 {
+        hi: std.bytes.load_u64_le(buf, 8),
+        lo: std.bytes.load_u64_le(buf, 16),
+    }
+    let epoch = std.bytes.load_u64_le(buf, 24)
+    let wal_seq = std.bytes.load_u64_le(buf, 32)
+    let entry_count = std.bytes.load_u64_le(buf, 40)
+    if entry_count > MAX_WAL_ENTRIES {
+        fail codec_err("WalDelta entry_count exceeds MAX_WAL_ENTRIES")
+    }
+    let expected_len = WAL_HEADER_BYTES + entry_count * ENTRY_BYTES + CRC_BYTES
+    if buf.len() != expected_len {
+        fail codec_err("WalDelta length mismatch")
+    }
+    let payload_end = expected_len - CRC_BYTES
+    let want_crc = std.bytes.load_u32_le(buf, payload_end)
+    if coding.crc32c(0, buf[0..payload_end]) != want_crc {
+        fail codec_err("WalDelta CRC32C mismatch")
+    }
+    if vol_uuid != expected_vol_uuid {
+        fail codec_err("WalDelta vol_uuid mismatch")
+    }
+    if epoch != expected_epoch {
+        fail codec_err("WalDelta epoch mismatch")
+    }
+    if wal_seq != expected_wal_seq {
+        fail codec_err("WalDelta wal_seq mismatch")
+    }
+    let entries: Vec<WalEntry> = []
+    let i: u64 = 0
+    while i < entry_count {
+        let at = WAL_HEADER_BYTES + i * ENTRY_BYTES
+        let chunk_idx = std.bytes.load_u64_le(buf, at)
+        if chunk_idx >= max_chunks {
+            fail codec_err("WalDelta entry chunk_idx out of bounds")
+        }
+        let cid = ChunkId {
+            owner: Uuid128 {
+                hi: std.bytes.load_u64_le(buf, at + 8),
+                lo: std.bytes.load_u64_le(buf, at + 16),
+            },
+            epoch: std.bytes.load_u64_le(buf, at + 24),
+            seq: std.bytes.load_u64_le(buf, at + 32),
+            uid: std.bytes.load_u64_le(buf, at + 40),
+        }
+        if !cid.is_zero() && (cid.owner.is_zero() || cid.uid == 0) {
+            fail codec_err("WalDelta entry is half-zero corrupt ChunkId")
+        }
+        entries.push(WalEntry { chunk_idx, chunk_id: cid })
+        i += 1
+    }
+    WalDelta { vol_uuid, epoch, wal_seq, entries }
+}
