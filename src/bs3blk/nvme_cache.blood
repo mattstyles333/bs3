@@ -197,7 +197,9 @@ pub fn encode_cache_file(chunk_bytes: u32, payload: [u8]) -> Vec<u8> fails { Blk
 }
 
 /// Writes a new cache temp file directly as header + caller payload with no full-chunk copy.
-priv fn write_cache_file(tmp_path: str, chunk_bytes: u32, data: [u8]) -> bool needs { std.sys.Fs } {
+/// A failed close fails with `EIO` after cleaning up the temp file.
+priv fn write_cache_file(tmp_path: str, chunk_bytes: u32, data: [u8]) -> bool
+    needs { std.sys.Fs } fails { BlkErr } {
     let fd = try { std.sys.Fs.open(tmp_path, .CreateNew)? } catch {
         std.sys.IoError { .. } => return false,
     }
@@ -212,8 +214,20 @@ priv fn write_cache_file(tmp_path: str, chunk_bytes: u32, data: [u8]) -> bool ne
     } catch {
         std.sys.IoError { .. } => false,
     }
-    std.sys.Fs.close_quiet(move fd)
-    ok
+    if !ok {
+        std.sys.Fs.close_quiet(move fd)
+        return false
+    }
+    let closed = try { std.sys.Fs.close(move fd)?; true } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !closed {
+        if !remove_ok(tmp_path) {
+            fail cache_err(EIO, "failed to remove temp cache file")
+        }
+        fail cache_err(EIO, "failed to close temp cache file")
+    }
+    true
 }
 
 /// Reads and validates a cache file straight into its payload buffer (no second copy).
@@ -238,6 +252,11 @@ priv fn read_cache_payload(path: str, expected_chunk_bytes: u32) -> Option<Vec<u
         std.sys.IoError { .. } => return .None,
     }
     if payload.len() != expected_chunk_bytes.to_u64() { return .None }
+    let probe = std.bytes.Bytes.new()
+    let extra = try { std.sys.Fs.read_at(fd, expected_len, 1, mut probe)? } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    if extra != 0 || !probe.is_empty() { return .None }
     let want_crc = std.bytes.load_u32_le(hdr.view_of(), 12)
     if coding.crc32c(0, payload.view_of()) != want_crc { return .None }
     .Some(payload)
@@ -630,7 +649,7 @@ pub fn NvmeCache.put(c: NvmeCache, cid: ChunkId, data: Vec<u8>) -> bool
     if !made { return false }
     let tmp_path = std.path.join(sdir, temp_filename()?)
     let final_path = std.path.join(sdir, name)
-    let wrote = write_cache_file(tmp_path, chunk_bytes, data.view_of())
+    let wrote = write_cache_file(tmp_path, chunk_bytes, data.view_of())?
     if !wrote {
         if !remove_ok(tmp_path) {
             fail cache_err(EIO, "failed to remove temp cache file")
@@ -717,7 +736,7 @@ pub fn NvmeCache.put_if_fits(c: NvmeCache, cid: ChunkId, data: [u8]) -> bool
     if !made { return false }
     let tmp_path = std.path.join(sdir, temp_filename()?)
     let final_path = std.path.join(sdir, name)
-    let wrote = write_cache_file(tmp_path, chunk_bytes, data)
+    let wrote = write_cache_file(tmp_path, chunk_bytes, data)?
     if !wrote {
         if !remove_ok(tmp_path) {
             fail cache_err(EIO, "failed to remove temp cache file")
