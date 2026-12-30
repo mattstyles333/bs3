@@ -1,0 +1,1569 @@
+namespace bs3blk
+
+/// Summary row returned by `list_volumes`.
+@derive(Eq, Show)
+pub struct VolumeSummary {
+    pub name: str
+    pub uuid: str
+    pub state: str
+    pub size_bytes: u64
+    pub chunk_bytes: u32
+    pub epoch: u64
+    pub rev: u64
+    pub holder: str
+    pub created_ms: u64
+    pub parent_snapshot: str
+}
+
+priv fn vol_cas_budget(deadline_ms: u64) -> CasBudget {
+    CasBudget {
+        deadline_ms,
+        max_retry_window_ms: 6_000,
+        per_req_timeout_ms: HEAD_HTTP_TIMEOUT_MS,
+    }
+}
+
+priv fn vol_decode_name(body: [u8]) -> NameDoc fails { BlkErr } {
+    try { decode_name_doc(body)? } catch {
+        BlkErr { msg, .. } => fail BlkErr { errno: EIO, msg },
+    }
+}
+
+priv fn vol_decode_head(body: [u8]) -> HeadDoc fails { BlkErr } {
+    try { decode_head_doc(body)? } catch {
+        BlkErr { msg, .. } => fail BlkErr { errno: EIO, msg },
+    }
+}
+
+priv fn vol_decode_snap(body: [u8]) -> SnapDoc fails { BlkErr } {
+    try { decode_snap_doc(body)? } catch {
+        BlkErr { msg, .. } => fail BlkErr { errno: EIO, msg },
+    }
+}
+
+priv fn vol_decode_pin(body: [u8]) -> PinDoc fails { BlkErr } {
+    try { decode_pin_doc(body)? } catch {
+        BlkErr { msg, .. } => fail BlkErr { errno: EIO, msg },
+    }
+}
+
+priv fn vol_best_effort_unregister(
+    store: Store,
+    ticket: FenceTicket,
+    deadline_ms: u64,
+) -> () needs { base.Outbound, bs3blk.BootClock, std.sys.Clock, std.sys.Random } {
+    let now = boottime_ms() catch {
+        BlkErr { .. } => return (),
+    }
+    let rem = if now < deadline_ms {
+        std.num.min(HEAD_HTTP_TIMEOUT_MS, deadline_ms - now)
+    } else {
+        HEAD_HTTP_TIMEOUT_MS
+    }
+    let _ = try { fence_unregister(store, ticket, rem)?; true } catch {
+        BlkErr { .. } => false,
+    }
+}
+
+priv fn vol_fail_cleanup(
+    store: Store,
+    ticket: FenceTicket,
+    deadline_ms: u64,
+    errno: i32,
+    msg: str,
+) -> BlkErr needs { base.Outbound, bs3blk.BootClock, std.sys.Clock, std.sys.Random } {
+    vol_best_effort_unregister(store, ticket, deadline_ms)
+    BlkErr { errno, msg: msg.clone() }
+}
+
+priv fn vol_remaining_or_cleanup(
+    store: Store,
+    ticket: FenceTicket,
+    deadline_ms: u64,
+) -> u64 needs { base.Outbound, bs3blk.BootClock, std.sys.Clock, std.sys.Random } fails { BlkErr } {
+    return manifest_remaining(deadline_ms) catch {
+        BlkErr { errno, msg, .. } => fail vol_fail_cleanup(store, ticket, deadline_ms, errno, msg),
+    }
+}
+
+priv fn vol_set_committing_or_cleanup(
+    store: Store,
+    ticket: FenceTicket,
+    target_key: str,
+    cond_mode: str,
+    if_match: str,
+    commit_id: str,
+    deadline_ms: u64,
+) -> FenceTicket needs { base.Outbound, bs3blk.BootClock, std.sys.Clock, std.sys.Random } fails { BlkErr } {
+    let rem = vol_remaining_or_cleanup(store, ticket.clone(), deadline_ms)?
+    return fence_set_committing(
+        store,
+        ticket.clone(),
+        target_key,
+        cond_mode,
+        if_match,
+        commit_id,
+        rem,
+    ) catch {
+        BlkErr { errno, msg, .. } => fail vol_fail_cleanup(store, ticket, deadline_ms, errno, msg),
+    }
+}
+
+priv fn vol_get_until(
+    store: Store,
+    rel_key: str,
+    deadline_ms: u64,
+) -> Option<(Vec<u8>, str)> needs { base.Outbound, bs3blk.BootClock, std.sys.Clock } fails { BlkErr } {
+    let rem = manifest_remaining(deadline_ms)?
+    let got = try { store.get(rel_key, rem)? } catch {
+        BlkErr { msg, .. } => fail BlkErr { errno: EIO, msg },
+    }
+    let after = boottime_ms()?
+    if after > deadline_ms {
+        fail BlkErr { errno: EIO, msg: "metadata load past deadline" }
+    }
+    match got {
+        .NotFound => .None,
+        .Found { body, etag } => .Some((body, etag)),
+    }
+}
+
+priv fn vol_name_from_key(rel_key: str) -> Option<str> {
+    if !rel_key.starts_with("names/") || !rel_key.ends_with(".json") { return .None }
+    if rel_key.len() <= 11 { return .None }
+    let name = rel_key[6..rel_key.len() - 5].clone()
+    if !valid_name(name) { return .None }
+    .Some(name)
+}
+
+priv fn vol_deleted_head_doc(old: HeadDoc, cid: str) -> HeadDoc fails { BlkErr } {
+    if old.rev == std.u64.MAX || old.data_rev == std.u64.MAX {
+        fail BlkErr { errno: EIO, msg: "head revision overflow" }
+    }
+    HeadDoc {
+        format: FORMAT_VERSION,
+        state: "deleted",
+        uuid: old.uuid.clone(),
+        name: old.name.clone(),
+        size_bytes: old.size_bytes,
+        chunk_bytes: old.chunk_bytes,
+        epoch: old.epoch,
+        rev: old.rev + 1,
+        data_rev: old.data_rev + 1,
+        commit_id: cid.clone(),
+        holder: "",
+        lease_ttl_ms: old.lease_ttl_ms,
+        base_root: "",
+        base_wal_seq: old.base_wal_seq,
+        wal_epoch: old.wal_epoch,
+        wal_seq: old.wal_seq,
+        wal_tail: [],
+        next_chunk_seq: old.next_chunk_seq,
+        created_ms: old.created_ms,
+        parent_snapshot: old.parent_snapshot.clone(),
+    }
+}
+
+priv fn vol_active_head_doc(old: HeadDoc, cid: str) -> HeadDoc fails { BlkErr } {
+    if old.rev == std.u64.MAX {
+        fail BlkErr { errno: EIO, msg: "head revision overflow" }
+    }
+    HeadDoc {
+        format: FORMAT_VERSION,
+        state: "active",
+        uuid: old.uuid.clone(),
+        name: old.name.clone(),
+        size_bytes: old.size_bytes,
+        chunk_bytes: old.chunk_bytes,
+        epoch: old.epoch,
+        rev: old.rev + 1,
+        data_rev: old.data_rev,
+        commit_id: cid.clone(),
+        holder: old.holder.clone(),
+        lease_ttl_ms: old.lease_ttl_ms,
+        base_root: old.base_root.clone(),
+        base_wal_seq: old.base_wal_seq,
+        wal_epoch: old.wal_epoch,
+        wal_seq: old.wal_seq,
+        wal_tail: old.wal_tail.clone(),
+        next_chunk_seq: old.next_chunk_seq,
+        created_ms: old.created_ms,
+        parent_snapshot: old.parent_snapshot.clone(),
+    }
+}
+
+priv fn vol_tombstone_orphan_staging(
+    store: Store,
+    ticket: FenceTicket,
+    head_key: str,
+    staging: HeadDoc,
+    staging_etag: str,
+    deadline_ms: u64,
+) -> () needs { base.Outbound, bs3blk.BootClock, std.sys.Clock, std.sys.Random } fails { BlkErr } {
+    let none_tomb: Option<std.sync.Shared<std.sync.Atomic<bool>>> = Option.None
+    defer match move none_tomb {
+        .None => (),
+        .Some(f) => std.sync.Shared.release(move f),
+    }
+    let cur_ticket = ticket.clone()
+    let cur_head = staging.clone()
+    let cur_etag = staging_etag.clone()
+    loop {
+        let tomb_cid = rand_commit_id()
+        let tomb_doc = vol_deleted_head_doc(cur_head.clone(), tomb_cid.clone()) catch {
+            BlkErr { errno, msg, .. } => fail vol_fail_cleanup(store, cur_ticket, deadline_ms, errno, msg),
+        }
+        let tomb_body = encode_head_doc(tomb_doc.clone()) catch {
+            BlkErr { errno, msg, .. } => fail vol_fail_cleanup(store, cur_ticket, deadline_ms, errno, msg),
+        }
+        let ticket2 = vol_set_committing_or_cleanup(
+            store,
+            cur_ticket.clone(),
+            head_key,
+            "if_match",
+            cur_etag.clone(),
+            tomb_cid.clone(),
+            deadline_ms,
+        )?
+        let outcome = cas_put_if_match(
+            store,
+            head_key,
+            cur_etag.clone(),
+            tomb_body,
+            tomb_cid.clone(),
+            vol_cas_budget(deadline_ms),
+            none_tomb,
+            CasMatch.Head(tomb_doc.clone()),
+        )?
+        match outcome {
+            .Committed { .. } => {
+                let rem_u = manifest_remaining(deadline_ms)?
+                fence_unregister(store, ticket2, rem_u)?
+                return ()
+            }
+            .Conflict => {
+                let (fbody, fetag) = match vol_get_until(store, head_key, deadline_ms)? {
+                    .Some(v) => v,
+                    .None => fail BlkErr {
+                        errno: EIO,
+                        msg: "orphan staging head missing during tombstone conflict",
+                    },
+                }
+                let fresh_head = vol_decode_head(fbody.view_of())?
+                if fresh_head.state == "aborted" {
+                    let rem_u = manifest_remaining(deadline_ms)?
+                    fence_unregister(store, ticket2, rem_u)?
+                    return ()
+                }
+                if fresh_head.uuid != staging.uuid || fresh_head.name != staging.name {
+                    fail BlkErr {
+                        errno: EIO,
+                        msg: "orphan staging head identity mismatch during tombstone conflict",
+                    }
+                }
+                if fresh_head.state == "deleted" {
+                    let rem_u = manifest_remaining(deadline_ms)?
+                    fence_unregister(store, ticket2, rem_u)?
+                    return ()
+                }
+                if fresh_head.state != "staging" {
+                    fail BlkErr {
+                        errno: EIO,
+                        msg: "orphan staging head changed state during tombstone conflict",
+                    }
+                }
+                cur_ticket = ticket2.clone()
+                cur_head = fresh_head
+                cur_etag = fetag
+            }
+            .Rejected { errno, msg, .. } => {
+                fail BlkErr { errno: if errno == 0 { EIO } else { errno }, msg }
+            }
+            .Uncertain { msg } => fail BlkErr { errno: EIO, msg },
+        }
+    }
+}
+
+priv fn vol_reconcile_name_conflict(
+    store: Store,
+    ticket2: FenceTicket,
+    name_key: str,
+    expected: NameDoc,
+    head_key: str,
+    staging: HeadDoc,
+    staging_etag: str,
+    deadline_ms: u64,
+) -> FenceTicket needs { base.Outbound, bs3blk.BootClock, std.sys.Clock, std.sys.Random } fails { BlkErr } {
+    let (body, _etag) = match vol_get_until(store, name_key, deadline_ms)? {
+        .None => fail BlkErr { errno: EIO, msg: "name mapping missing after conflict" },
+        .Some(v) => v,
+    }
+    let winner = vol_decode_name(body.view_of())?
+    if winner.state != "aborted" && winner.name != expected.name {
+        fail BlkErr { errno: EIO, msg: "name doc does not match requested name" }
+    }
+    if verify_name_commit(body.view_of(), expected.clone()) {
+        return ticket2.clone()
+    }
+    if winner.state == "active" && winner.vol_uuid == expected.vol_uuid {
+        fail BlkErr {
+            errno: EIO,
+            msg: "active name mapping has inconsistent same-uuid commit",
+        }
+    }
+    vol_tombstone_orphan_staging(
+        store,
+        ticket2.clone(),
+        head_key,
+        staging,
+        staging_etag,
+        deadline_ms,
+    )?
+    if winner.state == "active" {
+        fail BlkErr { errno: EEXIST, msg: "volume name already exists" }
+    }
+    if winner.state == "deleted" || winner.state == "aborted" {
+        fail BlkErr { errno: EBUSY, msg: "volume name is being removed" }
+    }
+    fail BlkErr { errno: EIO, msg: "name doc has unsupported state" }
+}
+
+priv fn vol_publish_name_for_create(
+    store: Store,
+    ticket: FenceTicket,
+    name: str,
+    vh: str,
+    staging: HeadDoc,
+    staging_etag: str,
+    head_key: str,
+    deadline_ms: u64,
+) -> FenceTicket needs { base.Outbound, bs3blk.BootClock, std.sys.Clock, std.sys.Random } fails { BlkErr } {
+    let name_key = name_doc_key("", name)
+    let got = vol_get_until(store, name_key.clone(), deadline_ms) catch {
+        BlkErr { errno, msg, .. } => fail vol_fail_cleanup(store, ticket, deadline_ms, errno, msg),
+    }
+    let existing: Option<(NameDoc, str)> = match got {
+        .None => .None,
+        .Some((body, etag)) => {
+            let decoded = vol_decode_name(body.view_of()) catch {
+                BlkErr { errno, msg, .. } => fail vol_fail_cleanup(store, ticket, deadline_ms, errno, msg),
+            }
+            .Some((decoded, etag))
+        }
+    }
+    let none_name: Option<std.sync.Shared<std.sync.Atomic<bool>>> = Option.None
+    defer match move none_name {
+        .None => (),
+        .Some(f) => std.sync.Shared.release(move f),
+    }
+    match existing {
+        .None => {
+            let name_cid = rand_commit_id()
+            let doc = NameDoc {
+                format: FORMAT_VERSION,
+                gen: 1,
+                state: "active",
+                name: name.clone(),
+                vol_uuid: vh.clone(),
+                commit_id: name_cid.clone(),
+            }
+            let body = encode_name_doc(doc.clone())
+            let ticket2 = vol_set_committing_or_cleanup(
+                store,
+                ticket.clone(),
+                name_key.clone(),
+                "if_none_match",
+                "",
+                name_cid.clone(),
+                deadline_ms,
+            )?
+            let outcome = cas_put_if_none_match(
+                store,
+                name_key.clone(),
+                body,
+                name_cid.clone(),
+                vol_cas_budget(deadline_ms),
+                none_name,
+                CasMatch.Name(doc.clone()),
+            )?
+            match outcome {
+                .Committed { .. } => ticket2,
+                .Conflict => vol_reconcile_name_conflict(
+                    store,
+                    ticket2,
+                    name_key.clone(),
+                    doc.clone(),
+                    head_key.clone(),
+                    staging.clone(),
+                    staging_etag.clone(),
+                    deadline_ms,
+                )?,
+                .Rejected { errno, msg, .. } => {
+                    fail BlkErr { errno: if errno == 0 { EIO } else { errno }, msg }
+                }
+                .Uncertain { msg } => fail BlkErr { errno: EIO, msg },
+            }
+        }
+        .Some((existing_doc, existing_etag)) => {
+            if existing_doc.state == "active" {
+                if existing_doc.vol_uuid == vh {
+                    return ticket.clone()
+                }
+                vol_tombstone_orphan_staging(
+                    store,
+                    ticket.clone(),
+                    head_key,
+                    staging,
+                    staging_etag,
+                    deadline_ms,
+                )?
+                fail BlkErr { errno: EEXIST, msg: "volume name already exists" }
+            } else if existing_doc.state == "deleted" || existing_doc.state == "aborted" {
+                if existing_doc.gen == std.u64.MAX {
+                    fail vol_fail_cleanup(store, ticket, deadline_ms, EIO, "name gen overflow")
+                }
+                let name_cid = rand_commit_id()
+                let doc = NameDoc {
+                    format: FORMAT_VERSION,
+                    gen: existing_doc.gen + 1,
+                    state: "active",
+                    name: name.clone(),
+                    vol_uuid: vh.clone(),
+                    commit_id: name_cid.clone(),
+                }
+                let body = encode_name_doc(doc.clone())
+                let ticket2 = vol_set_committing_or_cleanup(
+                    store,
+                    ticket.clone(),
+                    name_key.clone(),
+                    "if_match",
+                    existing_etag.clone(),
+                    name_cid.clone(),
+                    deadline_ms,
+                )?
+                let outcome = cas_put_if_match(
+                    store,
+                    name_key.clone(),
+                    existing_etag.clone(),
+                    body,
+                    name_cid.clone(),
+                    vol_cas_budget(deadline_ms),
+                    none_name,
+                    CasMatch.Name(doc.clone()),
+                )?
+                match outcome {
+                    .Committed { .. } => ticket2,
+                    .Conflict => vol_reconcile_name_conflict(
+                        store,
+                        ticket2,
+                        name_key.clone(),
+                        doc.clone(),
+                        head_key.clone(),
+                        staging.clone(),
+                        staging_etag.clone(),
+                        deadline_ms,
+                    )?,
+                    .Rejected { errno, msg, .. } => {
+                        fail BlkErr { errno: if errno == 0 { EIO } else { errno }, msg }
+                    }
+                    .Uncertain { msg } => fail BlkErr { errno: EIO, msg },
+                }
+            } else {
+                fail vol_fail_cleanup(store, ticket, deadline_ms, EIO, "name doc has unsupported state")
+            }
+        }
+    }
+}
+
+/// Creates a new volume, publishes its name, and activates its head.
+pub fn create_volume(
+    store: Store,
+    name: str,
+    size_bytes: u64,
+    chunk_bytes: u32,
+    now_wall_ms: u64,
+    timeout_ms: u64,
+) -> HeadDoc needs { base.Outbound, bs3blk.BootClock, std.sys.Clock, std.sys.Random } fails { BlkErr } {
+    if !valid_name(name) {
+        fail BlkErr { errno: EINVAL, msg: "invalid volume name" }
+    }
+    let _ = validate_volume_size(size_bytes, chunk_bytes)?
+    let deadline_ms = manifest_timeout_deadline(timeout_ms)?
+    let vol_uuid = rand_uuid128()
+    let vh = vol_uuid.to_hex()
+    let name_key = name_doc_key("", name)
+    let head_key = head_doc_key("", vol_uuid)
+    let rem0 = manifest_remaining(deadline_ms)?
+    let ticket = fence_begin_preparing(
+        store,
+        "create",
+        vh.clone(),
+        name.clone(),
+        "",
+        "",
+        name_key.clone(),
+        now_wall_ms,
+        rem0,
+    )?
+
+    // Step 1: upload the empty immutable root manifest.
+    let rem1 = vol_remaining_or_cleanup(store, ticket.clone(), deadline_ms)?
+    let base_root = put_empty_root(store, vol_uuid, size_bytes, chunk_bytes, rem1) catch {
+        BlkErr { errno, msg, .. } => fail vol_fail_cleanup(store, ticket, deadline_ms, errno, msg),
+    }
+
+    // Step 2: publish the staging head with If-None-Match.
+    let staging_cid = rand_commit_id()
+    let staging_doc = HeadDoc {
+        format: FORMAT_VERSION,
+        state: "staging",
+        uuid: vh.clone(),
+        name: name.clone(),
+        size_bytes,
+        chunk_bytes,
+        epoch: 0,
+        rev: 1,
+        data_rev: 1,
+        commit_id: staging_cid.clone(),
+        holder: "",
+        lease_ttl_ms: DEFAULT_LEASE_TTL_MS,
+        base_root: base_root.clone(),
+        base_wal_seq: 0,
+        wal_epoch: 0,
+        wal_seq: 0,
+        wal_tail: [],
+        next_chunk_seq: 0,
+        created_ms: now_wall_ms,
+        parent_snapshot: "",
+    }
+    let staging_body = encode_head_doc(staging_doc.clone()) catch {
+        BlkErr { errno, msg, .. } => fail vol_fail_cleanup(store, ticket, deadline_ms, errno, msg),
+    }
+    let ticket = vol_set_committing_or_cleanup(
+        store,
+        ticket,
+        head_key.clone(),
+        "if_none_match",
+        "",
+        staging_cid.clone(),
+        deadline_ms,
+    )?
+    let none_stage: Option<std.sync.Shared<std.sync.Atomic<bool>>> = Option.None
+    defer match move none_stage {
+        .None => (),
+        .Some(f) => std.sync.Shared.release(move f),
+    }
+    let staging_etag = match cas_put_if_none_match(
+        store,
+        head_key.clone(),
+        staging_body,
+        staging_cid.clone(),
+        vol_cas_budget(deadline_ms),
+        none_stage,
+        CasMatch.Head(staging_doc.clone()),
+    )? {
+        .Committed { etag, .. } => etag,
+        .Conflict => {
+            let got = vol_get_until(store, head_key.clone(), deadline_ms) catch {
+                BlkErr { errno, msg, .. } => fail vol_fail_cleanup(store, ticket, deadline_ms, errno, msg),
+            }
+            match got {
+                .Some((body, etag)) => {
+                    if verify_head_commit(body.view_of(), staging_doc.clone()) {
+                        etag
+                    } else {
+                        fail vol_fail_cleanup(store, ticket, deadline_ms, EIO, "staging head already exists")
+                    }
+                }
+                .None => fail vol_fail_cleanup(
+                    store,
+                    ticket,
+                    deadline_ms,
+                    EIO,
+                    "staging head conflict without object",
+                ),
+            }
+        }
+        .Rejected { errno, msg, .. } => {
+            fail BlkErr { errno: if errno == 0 { EIO } else { errno }, msg }
+        }
+        .Uncertain { msg } => fail BlkErr { errno: EIO, msg },
+    }
+
+    // Step 3: publish the name mapping.
+    let ticket = vol_publish_name_for_create(
+        store,
+        ticket,
+        name.clone(),
+        vh.clone(),
+        staging_doc.clone(),
+        staging_etag.clone(),
+        head_key.clone(),
+        deadline_ms,
+    )?
+
+    // Step 4: activate the head.
+    let active_cid = rand_commit_id()
+    let active_doc = vol_active_head_doc(staging_doc.clone(), active_cid.clone()) catch {
+        BlkErr { errno, msg, .. } => fail vol_fail_cleanup(store, ticket, deadline_ms, errno, msg),
+    }
+    let active_body = encode_head_doc(active_doc.clone()) catch {
+        BlkErr { errno, msg, .. } => fail vol_fail_cleanup(store, ticket, deadline_ms, errno, msg),
+    }
+    let ticket4 = vol_set_committing_or_cleanup(
+        store,
+        ticket,
+        head_key.clone(),
+        "if_match",
+        staging_etag.clone(),
+        active_cid.clone(),
+        deadline_ms,
+    )?
+    let none_activate: Option<std.sync.Shared<std.sync.Atomic<bool>>> = Option.None
+    defer match move none_activate {
+        .None => (),
+        .Some(f) => std.sync.Shared.release(move f),
+    }
+    let outcome = cas_put_if_match(
+        store,
+        head_key.clone(),
+        staging_etag.clone(),
+        active_body,
+        active_cid.clone(),
+        vol_cas_budget(deadline_ms),
+        none_activate,
+        CasMatch.Head(active_doc.clone()),
+    )?
+    match outcome {
+        .Committed { .. } => {
+            let rem_u = manifest_remaining(deadline_ms)?
+            fence_unregister(store, ticket4, rem_u)?
+            active_doc
+        }
+        .Conflict => {
+            let head_opt = vol_get_until(store, head_key.clone(), deadline_ms)?
+            let rem_u = manifest_remaining(deadline_ms)?
+            fence_unregister(store, ticket4, rem_u)?
+            match head_opt {
+                .Some((body, _etag)) => {
+                    let doc = vol_decode_head(body.view_of())?
+                    if doc.state == "active" && doc.uuid == vh {
+                        doc
+                    } else {
+                        fail BlkErr { errno: EIO, msg: "head changed during create activation" }
+                    }
+                }
+                .None => fail BlkErr { errno: EIO, msg: "head disappeared during create activation" },
+            }
+        }
+        .Rejected { errno, msg, .. } => {
+            fail BlkErr { errno: if errno == 0 { EIO } else { errno }, msg }
+        }
+        .Uncertain { msg } => fail BlkErr { errno: EIO, msg },
+    }
+}
+
+/// Reconciles pending ops for one volume and recovers an active or staging volume.
+pub fn recover_volume(
+    store: Store,
+    name: str,
+    now_wall_ms: u64,
+    min_age_ms: u64,
+    timeout_ms: u64,
+) -> HeadDoc needs { base.Outbound, bs3blk.BootClock, std.sys.Clock, std.sys.Random } fails { BlkErr } {
+    if !valid_name(name) {
+        fail BlkErr { errno: EINVAL, msg: "invalid volume name" }
+    }
+    let deadline_ms = manifest_timeout_deadline(timeout_ms)?
+    let name_key = name_doc_key("", name)
+    let active_uuid: str = match vol_get_until(store, name_key.clone(), deadline_ms)? {
+        .None => "",
+        .Some((body, _etag)) => {
+            let pre_nd = vol_decode_name(body.view_of())?
+            if pre_nd.state != "aborted" && pre_nd.name != name {
+                fail BlkErr { errno: EIO, msg: "name doc does not match requested name" }
+            }
+            if pre_nd.state == "active" {
+                if !is_hex_lower(pre_nd.vol_uuid, 32) {
+                    fail BlkErr { errno: EIO, msg: "active name doc has invalid vol_uuid" }
+                }
+                pre_nd.vol_uuid.clone()
+            } else {
+                ""
+            }
+        }
+    }
+    let rem_list = manifest_remaining(deadline_ms)?
+    let pending = ops_list(store, rem_list)?
+    for op in pending {
+        let uuid_match = !active_uuid.is_empty() && op.vol_uuid == active_uuid
+        let matches = op.vol_name == name || op.target_key == name_key || uuid_match
+        if matches {
+            let no_vol: Option<str> = .None
+            let rem_rec = manifest_remaining(deadline_ms)?
+            let _ = ops_reconcile(
+                store,
+                no_vol,
+                .Some(op.id.clone()),
+                now_wall_ms,
+                min_age_ms,
+                rem_rec,
+            )?
+        }
+    }
+
+    let name_doc = match vol_get_until(store, name_key, deadline_ms)? {
+        .None => fail BlkErr { errno: ENOENT, msg: "volume name not found" },
+        .Some((body, _etag)) => vol_decode_name(body.view_of())?,
+    }
+    if name_doc.state != "active" {
+        fail BlkErr { errno: ENOENT, msg: "volume name is not active" }
+    }
+    if name_doc.name != name {
+        fail BlkErr { errno: EIO, msg: "name doc does not match requested name" }
+    }
+    let vol_uuid = Uuid128.from_hex(name_doc.vol_uuid.clone())?
+    let head_key = head_doc_key("", vol_uuid)
+    let (head_body, head_etag) = match vol_get_until(store, head_key.clone(), deadline_ms)? {
+        .None => fail BlkErr { errno: EIO, msg: "volume head is missing" },
+        .Some(v) => v,
+    }
+    let head = vol_decode_head(head_body.view_of())?
+    if head.uuid != name_doc.vol_uuid || head.name != name {
+        fail BlkErr { errno: EIO, msg: "head identity does not match name mapping" }
+    }
+    if head.state == "active" {
+        return head
+    }
+    if head.state != "staging" {
+        fail BlkErr { errno: EIO, msg: "volume head state cannot be recovered" }
+    }
+
+    // Verify the staging head's base root and every referenced shard page.
+    let rem_root = manifest_remaining(deadline_ms)?
+    let root = load_root(store, head.base_root.clone(), head.size_bytes, head.chunk_bytes, rem_root)?
+    let si: u64 = 0
+    while si < root.entries.len() {
+        let sref = root.entries[si]
+        let rem_shard = manifest_remaining(deadline_ms)?
+        let _ = load_shard(store, sref, head.chunk_bytes, rem_shard)?
+        si += 1
+    }
+
+    let rem_f = manifest_remaining(deadline_ms)?
+    let ticket = fence_begin_preparing(
+        store,
+        "recover",
+        head.uuid.clone(),
+        name.clone(),
+        "",
+        "",
+        head_key.clone(),
+        now_wall_ms,
+        rem_f,
+    )?
+
+    let head2_opt = vol_get_until(store, head_key.clone(), deadline_ms) catch {
+        BlkErr { errno, msg, .. } => fail vol_fail_cleanup(store, ticket, deadline_ms, errno, msg),
+    }
+    let (body2, etag2) = match head2_opt {
+        .None => fail vol_fail_cleanup(store, ticket, deadline_ms, EIO, "volume head disappeared during recover"),
+        .Some(v) => v,
+    }
+    let cur = vol_decode_head(body2.view_of()) catch {
+        BlkErr { errno, msg, .. } => fail vol_fail_cleanup(store, ticket, deadline_ms, errno, msg),
+    }
+    if cur.uuid != head.uuid || cur.name != name {
+        fail vol_fail_cleanup(store, ticket, deadline_ms, EIO, "head identity changed during recover")
+    }
+    if cur.state == "active" {
+        let rem_u = vol_remaining_or_cleanup(store, ticket.clone(), deadline_ms)?
+        fence_unregister(store, ticket, rem_u)?
+        return cur
+    }
+    if cur.state != "staging" {
+        fail vol_fail_cleanup(store, ticket, deadline_ms, EIO, "head state changed during recover")
+    }
+    if cur.base_root != head.base_root
+        || cur.size_bytes != head.size_bytes
+        || cur.chunk_bytes != head.chunk_bytes
+    {
+        let rem_root2 = vol_remaining_or_cleanup(store, ticket.clone(), deadline_ms)?
+        let root2 = load_root(
+            store,
+            cur.base_root.clone(),
+            cur.size_bytes,
+            cur.chunk_bytes,
+            rem_root2,
+        ) catch {
+            BlkErr { errno, msg, .. } => fail vol_fail_cleanup(store, ticket, deadline_ms, errno, msg),
+        }
+        let sj: u64 = 0
+        while sj < root2.entries.len() {
+            let sref = root2.entries[sj]
+            let rem_shard2 = vol_remaining_or_cleanup(store, ticket, deadline_ms)?
+            let _ = load_shard(store, sref, cur.chunk_bytes, rem_shard2) catch {
+                BlkErr { errno, msg, .. } => fail vol_fail_cleanup(store, ticket, deadline_ms, errno, msg),
+            }
+            sj += 1
+        }
+    }
+
+    let active_cid = rand_commit_id()
+    let active_doc = vol_active_head_doc(cur.clone(), active_cid.clone()) catch {
+        BlkErr { errno, msg, .. } => fail vol_fail_cleanup(store, ticket, deadline_ms, errno, msg),
+    }
+    let active_body = encode_head_doc(active_doc.clone()) catch {
+        BlkErr { errno, msg, .. } => fail vol_fail_cleanup(store, ticket, deadline_ms, errno, msg),
+    }
+    let ticket2 = vol_set_committing_or_cleanup(
+        store,
+        ticket,
+        head_key.clone(),
+        "if_match",
+        etag2.clone(),
+        active_cid.clone(),
+        deadline_ms,
+    )?
+    let none_rec: Option<std.sync.Shared<std.sync.Atomic<bool>>> = Option.None
+    defer match move none_rec {
+        .None => (),
+        .Some(f) => std.sync.Shared.release(move f),
+    }
+    let outcome = cas_put_if_match(
+        store,
+        head_key.clone(),
+        etag2.clone(),
+        active_body,
+        active_cid.clone(),
+        vol_cas_budget(deadline_ms),
+        none_rec,
+        CasMatch.Head(active_doc.clone()),
+    )?
+    match outcome {
+        .Committed { .. } => {
+            let rem_u = manifest_remaining(deadline_ms)?
+            fence_unregister(store, ticket2, rem_u)?
+            active_doc
+        }
+        .Conflict => {
+            let head_opt = vol_get_until(store, head_key.clone(), deadline_ms)?
+            let rem_u = manifest_remaining(deadline_ms)?
+            fence_unregister(store, ticket2, rem_u)?
+            match head_opt {
+                .Some((body3, _etag3)) => {
+                    let doc = vol_decode_head(body3.view_of())?
+                    if doc.state == "active" && doc.uuid == head.uuid && doc.name == name {
+                        doc
+                    } else {
+                        fail BlkErr { errno: EIO, msg: "head changed during recover activation" }
+                    }
+                }
+                .None => fail BlkErr { errno: EIO, msg: "head disappeared during recover activation" },
+            }
+        }
+        .Rejected { errno, msg, .. } => {
+            fail BlkErr { errno: if errno == 0 { EIO } else { errno }, msg }
+        }
+        .Uncertain { msg } => fail BlkErr { errno: EIO, msg },
+    }
+}
+
+/// Lists all non-tombstoned volumes sorted by name.
+pub fn list_volumes(
+    store: Store,
+    timeout_ms: u64,
+) -> Vec<VolumeSummary> needs { base.Outbound, bs3blk.BootClock, std.sys.Clock } fails { BlkErr } {
+    let deadline_ms = manifest_timeout_deadline(timeout_ms)?
+    let rem_list = manifest_remaining(deadline_ms)?
+    let entries = store.list_all("names/", rem_list)?
+    let out: Vec<VolumeSummary> = []
+    for entry in entries {
+        let vol_name = match vol_name_from_key(entry.rel_key.clone()) {
+            .Some(v) => v,
+            .None => fail BlkErr { errno: EIO, msg: "malformed volume name key" },
+        }
+        let name_key = entry.rel_key.clone()
+        let (body, _etag) = match vol_get_until(store, name_key, deadline_ms)? {
+            .None => fail BlkErr { errno: EIO, msg: "listed name doc is missing" },
+            .Some(v) => v,
+        }
+        let nd = vol_decode_name(body.view_of())?
+        if nd.state == "aborted" { continue }
+        if nd.state == "deleted" {
+            if nd.name != vol_name {
+                fail BlkErr { errno: EIO, msg: "name doc does not match its key" }
+            }
+            continue
+        }
+        if nd.state != "active" {
+            fail BlkErr { errno: EIO, msg: "name doc has unsupported state" }
+        }
+        if nd.name != vol_name {
+            fail BlkErr { errno: EIO, msg: "name doc does not match its key" }
+        }
+        if !is_hex_lower(nd.vol_uuid, 32) {
+            fail BlkErr { errno: EIO, msg: "active name doc has invalid vol_uuid" }
+        }
+        let vol_uuid = Uuid128.from_hex(nd.vol_uuid.clone()) catch {
+            BlkErr { msg, .. } => fail BlkErr { errno: EIO, msg },
+        }
+        let head_key = head_doc_key("", vol_uuid)
+        let (hbody, _hetag) = match vol_get_until(store, head_key, deadline_ms)? {
+            .None => fail BlkErr { errno: EIO, msg: "active volume head is missing" },
+            .Some(v) => v,
+        }
+        let hd = vol_decode_head(hbody.view_of())?
+        if hd.uuid != nd.vol_uuid || hd.name != nd.name {
+            fail BlkErr { errno: EIO, msg: "volume head identity does not match name mapping" }
+        }
+        if hd.state != "active" && hd.state != "staging" {
+            fail BlkErr { errno: EIO, msg: "active volume head state is not readable" }
+        }
+        out.push(VolumeSummary {
+            name: vol_name.clone(),
+            uuid: hd.uuid.clone(),
+            state: hd.state.clone(),
+            size_bytes: hd.size_bytes,
+            chunk_bytes: hd.chunk_bytes,
+            epoch: hd.epoch,
+            rev: hd.rev,
+            holder: hd.holder.clone(),
+            created_ms: hd.created_ms,
+            parent_snapshot: hd.parent_snapshot.clone(),
+        })
+    }
+    out.sort_by { a, b => a.name.cmp(b.name) }
+    out
+}
+
+/// Returns the active or staging head document for one named volume.
+pub fn volume_info(
+    store: Store,
+    name: str,
+    timeout_ms: u64,
+) -> HeadDoc needs { base.Outbound, bs3blk.BootClock, std.sys.Clock } fails { BlkErr } {
+    if !valid_name(name) {
+        fail BlkErr { errno: EINVAL, msg: "invalid volume name" }
+    }
+    let deadline_ms = manifest_timeout_deadline(timeout_ms)?
+    let name_key = name_doc_key("", name)
+    let nd = match vol_get_until(store, name_key, deadline_ms)? {
+        .None => fail BlkErr { errno: ENOENT, msg: "volume not found" },
+        .Some((body, _etag)) => vol_decode_name(body.view_of())?,
+    }
+    if nd.state != "aborted" && nd.name != name {
+        fail BlkErr { errno: EIO, msg: "name doc does not match requested name" }
+    }
+    if nd.state == "deleted" || nd.state == "aborted" {
+        fail BlkErr { errno: ENOENT, msg: "volume not found" }
+    }
+    if nd.state != "active" {
+        fail BlkErr { errno: EIO, msg: "name doc has unsupported state" }
+    }
+    if !is_hex_lower(nd.vol_uuid, 32) {
+        fail BlkErr { errno: EIO, msg: "active name doc has invalid vol_uuid" }
+    }
+    let vol_uuid = Uuid128.from_hex(nd.vol_uuid.clone()) catch {
+        BlkErr { msg, .. } => fail BlkErr { errno: EIO, msg },
+    }
+    let head_key = head_doc_key("", vol_uuid)
+    let hd = match vol_get_until(store, head_key, deadline_ms)? {
+        .None => fail BlkErr { errno: EIO, msg: "active volume head is missing" },
+        .Some((body, _etag)) => vol_decode_head(body.view_of())?,
+    }
+    if hd.uuid != nd.vol_uuid || hd.name != name {
+        fail BlkErr { errno: EIO, msg: "head identity does not match name mapping" }
+    }
+    if hd.state != "active" && hd.state != "staging" {
+        fail BlkErr { errno: EIO, msg: "volume head state is not readable" }
+    }
+    hd
+}
+
+/// Resizes a detached active volume, growing or shrink-truncating its manifest.
+pub fn resize_volume(
+    store: Store,
+    name: str,
+    new_size_bytes: u64,
+    allow_shrink: bool,
+    now_wall_ms: u64,
+    timeout_ms: u64,
+) -> HeadDoc needs { base.Outbound, bs3blk.BootClock, std.sys.Clock, std.sys.Random } fails { BlkErr } {
+    if !valid_name(name) {
+        fail BlkErr { errno: EINVAL, msg: "invalid volume name" }
+    }
+    let deadline_ms = manifest_timeout_deadline(timeout_ms)?
+    let name_key = name_doc_key("", name)
+    let nd0 = match vol_get_until(store, name_key.clone(), deadline_ms)? {
+        .None => fail BlkErr { errno: ENOENT, msg: "volume not found" },
+        .Some((body, _etag)) => vol_decode_name(body.view_of())?,
+    }
+    if nd0.state != "active" {
+        fail BlkErr { errno: ENOENT, msg: "volume not found" }
+    }
+    if nd0.name != name {
+        fail BlkErr { errno: EIO, msg: "name doc does not match requested name" }
+    }
+    let vol_uuid = Uuid128.from_hex(nd0.vol_uuid.clone())?
+    let head_key = head_doc_key("", vol_uuid)
+    let (hbody0, _hetag0) = match vol_get_until(store, head_key.clone(), deadline_ms)? {
+        .None => fail BlkErr { errno: EIO, msg: "volume head is missing" },
+        .Some(v) => v,
+    }
+    let head0 = vol_decode_head(hbody0.view_of())?
+    if head0.uuid != nd0.vol_uuid || head0.name != name {
+        fail BlkErr { errno: EIO, msg: "head identity does not match name mapping" }
+    }
+    if head0.state != "active" {
+        fail BlkErr { errno: EIO, msg: "volume head is not active" }
+    }
+    let _ = validate_volume_size(new_size_bytes, head0.chunk_bytes)?
+    if !head0.holder.is_empty() {
+        fail BlkErr { errno: EBUSY, msg: "volume is attached" }
+    }
+    if new_size_bytes == head0.size_bytes {
+        return head0
+    }
+    if new_size_bytes < head0.size_bytes && !allow_shrink {
+        fail BlkErr { errno: EINVAL, msg: "shrink requires allow_shrink" }
+    }
+
+    let rem_f = manifest_remaining(deadline_ms)?
+    let ticket = fence_begin_preparing(
+        store,
+        "resize",
+        head0.uuid.clone(),
+        "",
+        "",
+        "",
+        head_key.clone(),
+        now_wall_ms,
+        rem_f,
+    )?
+
+    // Re-read the name mapping and head after registering the fence.
+    let nd_got = vol_get_until(store, name_key.clone(), deadline_ms) catch {
+        BlkErr { errno, msg, .. } => fail vol_fail_cleanup(store, ticket, deadline_ms, errno, msg),
+    }
+    let nd = match nd_got {
+        .None => fail vol_fail_cleanup(store, ticket, deadline_ms, ENOENT, "volume not found after resize fence"),
+        .Some((body, _etag)) => vol_decode_name(body.view_of()) catch {
+            BlkErr { errno, msg, .. } => fail vol_fail_cleanup(store, ticket, deadline_ms, errno, msg),
+        },
+    }
+    if nd.state != "active" || nd.vol_uuid != nd0.vol_uuid || nd.name != name {
+        fail vol_fail_cleanup(store, ticket, deadline_ms, EIO, "volume mapping changed during resize")
+    }
+    let h_got = vol_get_until(store, head_key.clone(), deadline_ms) catch {
+        BlkErr { errno, msg, .. } => fail vol_fail_cleanup(store, ticket, deadline_ms, errno, msg),
+    }
+    let (hbody, head_etag) = match h_got {
+        .None => fail vol_fail_cleanup(store, ticket, deadline_ms, EIO, "volume head disappeared during resize"),
+        .Some(v) => v,
+    }
+    let cur = vol_decode_head(hbody.view_of()) catch {
+        BlkErr { errno, msg, .. } => fail vol_fail_cleanup(store, ticket, deadline_ms, errno, msg),
+    }
+    if cur.uuid != nd0.vol_uuid || cur.name != name || cur.state != "active" {
+        fail vol_fail_cleanup(store, ticket, deadline_ms, EIO, "volume head changed during resize")
+    }
+    if cur.chunk_bytes != head0.chunk_bytes {
+        fail vol_fail_cleanup(store, ticket, deadline_ms, EIO, "volume chunk geometry changed during resize")
+    }
+    if !cur.holder.is_empty() {
+        fail vol_fail_cleanup(store, ticket, deadline_ms, EBUSY, "volume is attached")
+    }
+    if new_size_bytes == cur.size_bytes {
+        let rem_u = vol_remaining_or_cleanup(store, ticket.clone(), deadline_ms)?
+        fence_unregister(store, ticket, rem_u)?
+        return cur
+    }
+    if new_size_bytes < cur.size_bytes && !allow_shrink {
+        fail vol_fail_cleanup(store, ticket, deadline_ms, EINVAL, "shrink requires allow_shrink")
+    }
+    if cur.rev == std.u64.MAX || cur.data_rev == std.u64.MAX {
+        fail vol_fail_cleanup(store, ticket, deadline_ms, EIO, "head revision overflow")
+    }
+
+    let new_root: str = ""
+    let new_next_chunk_seq: u64 = cur.next_chunk_seq
+    if new_size_bytes > cur.size_bytes {
+        let folded = if cur.wal_tail.is_empty() {
+            cur.base_root.clone()
+        } else {
+            let rem_fold = vol_remaining_or_cleanup(store, ticket.clone(), deadline_ms)?
+            fold_wals_to_root(
+                store,
+                vol_uuid,
+                cur.epoch,
+                cur.rev + 1,
+                cur.base_root.clone(),
+                vol_uuid,
+                cur.size_bytes,
+                cur.chunk_bytes,
+                cur.wal_epoch,
+                cur.wal_tail.clone(),
+                rem_fold,
+            ) catch {
+                BlkErr { errno, msg, .. } => fail vol_fail_cleanup(store, ticket, deadline_ms, errno, msg),
+            }
+        }
+        let rem_grow = vol_remaining_or_cleanup(store, ticket.clone(), deadline_ms)?
+        new_root = grow_root(
+            store,
+            vol_uuid,
+            cur.epoch,
+            cur.rev + 1,
+            folded,
+            cur.size_bytes,
+            new_size_bytes,
+            cur.chunk_bytes,
+            rem_grow,
+        ) catch {
+            BlkErr { errno, msg, .. } => fail vol_fail_cleanup(store, ticket, deadline_ms, errno, msg),
+        }
+    } else {
+        let rem_tr = vol_remaining_or_cleanup(store, ticket.clone(), deadline_ms)?
+        let tr = truncate_root(
+            store,
+            vol_uuid,
+            cur.epoch,
+            cur.rev + 1,
+            cur.base_root.clone(),
+            vol_uuid,
+            cur.size_bytes,
+            new_size_bytes,
+            cur.chunk_bytes,
+            cur.wal_epoch,
+            cur.wal_tail.clone(),
+            cur.next_chunk_seq,
+            rem_tr,
+        ) catch {
+            BlkErr { errno, msg, .. } => fail vol_fail_cleanup(store, ticket, deadline_ms, errno, msg),
+        }
+        new_root = tr.root_key.clone()
+        new_next_chunk_seq = tr.next_chunk_seq
+    }
+
+    let commit_id = rand_commit_id()
+    let updated = HeadDoc {
+        format: FORMAT_VERSION,
+        state: "active",
+        uuid: cur.uuid.clone(),
+        name: cur.name.clone(),
+        size_bytes: new_size_bytes,
+        chunk_bytes: cur.chunk_bytes,
+        epoch: cur.epoch,
+        rev: cur.rev + 1,
+        data_rev: cur.data_rev + 1,
+        commit_id: commit_id.clone(),
+        holder: cur.holder.clone(),
+        lease_ttl_ms: cur.lease_ttl_ms,
+        base_root: new_root.clone(),
+        base_wal_seq: cur.wal_seq,
+        wal_epoch: cur.wal_epoch,
+        wal_seq: cur.wal_seq,
+        wal_tail: [],
+        next_chunk_seq: new_next_chunk_seq,
+        created_ms: cur.created_ms,
+        parent_snapshot: cur.parent_snapshot.clone(),
+    }
+    let body = encode_head_doc(updated.clone()) catch {
+        BlkErr { errno, msg, .. } => fail vol_fail_cleanup(store, ticket, deadline_ms, errno, msg),
+    }
+    let ticket2 = vol_set_committing_or_cleanup(
+        store,
+        ticket,
+        head_key.clone(),
+        "if_match",
+        head_etag.clone(),
+        commit_id.clone(),
+        deadline_ms,
+    )?
+    let none_resize: Option<std.sync.Shared<std.sync.Atomic<bool>>> = Option.None
+    defer match move none_resize {
+        .None => (),
+        .Some(f) => std.sync.Shared.release(move f),
+    }
+    let outcome = cas_put_if_match(
+        store,
+        head_key.clone(),
+        head_etag.clone(),
+        body,
+        commit_id.clone(),
+        vol_cas_budget(deadline_ms),
+        none_resize,
+        CasMatch.Head(updated.clone()),
+    )?
+    match outcome {
+        .Committed { .. } => {
+            let rem_u = manifest_remaining(deadline_ms)?
+            fence_unregister(store, ticket2, rem_u)?
+            updated
+        }
+        .Conflict => {
+            let head_opt = vol_get_until(store, head_key.clone(), deadline_ms)?
+            let rem_u = manifest_remaining(deadline_ms)?
+            fence_unregister(store, ticket2, rem_u)?
+            match head_opt {
+                .Some((hb, _etag)) => {
+                    if verify_head_commit(hb.view_of(), updated.clone()) {
+                        updated
+                    } else {
+                        fail BlkErr { errno: EIO, msg: "head changed during resize" }
+                    }
+                }
+                .None => fail BlkErr { errno: EIO, msg: "head disappeared during resize" },
+            }
+        }
+        .Rejected { errno, msg, .. } => {
+            fail BlkErr { errno: if errno == 0 { EIO } else { errno }, msg }
+        }
+        .Uncertain { msg } => fail BlkErr { errno: EIO, msg },
+    }
+}
+
+priv fn vol_snap_from_key(vh: str, rel_key: str) -> Option<str> {
+    let prefix = "snapshots/${vh}/"
+    if !rel_key.starts_with(prefix) || !rel_key.ends_with(".json") { return .None }
+    if rel_key.len() <= prefix.len() + 5 { return .None }
+    let name = rel_key[prefix.len()..rel_key.len() - 5].clone()
+    if !valid_name(name) { return .None }
+    .Some(name)
+}
+
+priv fn vol_ro_pin_from_key(vh: str, rel_key: str) -> Option<str> {
+    let prefix = "ro_pins/${vh}/"
+    if !rel_key.starts_with(prefix) || !rel_key.ends_with(".json") { return .None }
+    if rel_key.len() != prefix.len() + 32 + 5 { return .None }
+    let pin_id = rel_key[prefix.len()..rel_key.len() - 5].clone()
+    if !is_hex_lower(pin_id, 32) { return .None }
+    .Some(pin_id)
+}
+
+priv fn vol_snap_pin_from_key(vh: str, rel_key: str) -> Option<(str, str)> {
+    let prefix = "snap_pins/${vh}/"
+    if !rel_key.starts_with(prefix) || !rel_key.ends_with(".json") { return .None }
+    let rest = rel_key[prefix.len()..rel_key.len() - 5].clone()
+    let parts = rest.split("/")
+    if parts.len() != 2 { return .None }
+    let snap_name = parts[0].clone()
+    let pin_id = parts[1].clone()
+    if !valid_name(snap_name) || !is_hex_lower(pin_id, 32) { return .None }
+    .Some((snap_name, pin_id))
+}
+
+/// Removes a volume by tombstoning its head and name mapping without deleting objects.
+pub fn remove_volume(
+    store: Store,
+    name: str,
+    force_fenced: bool,
+    now_wall_ms: u64,
+    timeout_ms: u64,
+) -> () needs { base.Outbound, bs3blk.BootClock, std.sys.Clock, std.sys.Random } fails { BlkErr } {
+    if !valid_name(name) {
+        fail BlkErr { errno: EINVAL, msg: "invalid volume name" }
+    }
+    let deadline_ms = manifest_timeout_deadline(timeout_ms)?
+    let name_key = name_doc_key("", name)
+    let (nbody, _netag) = match vol_get_until(store, name_key.clone(), deadline_ms)? {
+        .None => fail BlkErr { errno: ENOENT, msg: "volume not found" },
+        .Some(v) => v,
+    }
+    let nd0 = vol_decode_name(nbody.view_of())?
+    if nd0.state != "active" {
+        fail BlkErr { errno: ENOENT, msg: "volume not found" }
+    }
+    if nd0.name != name {
+        fail BlkErr { errno: EIO, msg: "name doc does not match requested name" }
+    }
+    let vol_uuid = Uuid128.from_hex(nd0.vol_uuid.clone())?
+    let vh = nd0.vol_uuid.clone()
+    let head_key = head_doc_key("", vol_uuid)
+    let (hbody0, _hetag0) = match vol_get_until(store, head_key.clone(), deadline_ms)? {
+        .None => fail BlkErr { errno: EIO, msg: "volume head is missing" },
+        .Some(v) => v,
+    }
+    let head0 = vol_decode_head(hbody0.view_of())?
+    if head0.state != "active" && head0.state != "staging" && head0.state != "deleted" {
+        fail BlkErr { errno: EIO, msg: "volume head state cannot be removed" }
+    }
+    if head0.uuid != nd0.vol_uuid || head0.name != name {
+        fail BlkErr { errno: EIO, msg: "head identity does not match name mapping" }
+    }
+
+    let rem_f = manifest_remaining(deadline_ms)?
+    let ticket = fence_begin_preparing(
+        store,
+        "rm",
+        vh.clone(),
+        name.clone(),
+        "",
+        "",
+        name_key.clone(),
+        now_wall_ms,
+        rem_f,
+    )?
+
+    // Re-read both documents after registering the fence.
+    let name_got = vol_get_until(store, name_key.clone(), deadline_ms) catch {
+        BlkErr { errno, msg, .. } => fail vol_fail_cleanup(store, ticket, deadline_ms, errno, msg),
+    }
+    let (name_body, name_etag) = match name_got {
+        .None => fail vol_fail_cleanup(store, ticket, deadline_ms, ENOENT, "volume not found after remove fence"),
+        .Some(v) => v,
+    }
+    let name_doc = vol_decode_name(name_body.view_of()) catch {
+        BlkErr { errno, msg, .. } => fail vol_fail_cleanup(store, ticket, deadline_ms, errno, msg),
+    }
+    if name_doc.state != "active" || name_doc.vol_uuid != vh || name_doc.name != name {
+        fail vol_fail_cleanup(store, ticket, deadline_ms, ENOENT, "volume not found after remove fence")
+    }
+    let head_got = vol_get_until(store, head_key.clone(), deadline_ms) catch {
+        BlkErr { errno, msg, .. } => fail vol_fail_cleanup(store, ticket, deadline_ms, errno, msg),
+    }
+    let (head_body, head_etag) = match head_got {
+        .None => fail vol_fail_cleanup(store, ticket, deadline_ms, EIO, "volume head disappeared during remove"),
+        .Some(v) => v,
+    }
+    let head = vol_decode_head(head_body.view_of()) catch {
+        BlkErr { errno, msg, .. } => fail vol_fail_cleanup(store, ticket, deadline_ms, errno, msg),
+    }
+    if head.uuid != vh || head.name != name {
+        fail vol_fail_cleanup(store, ticket, deadline_ms, EIO, "head identity changed during remove")
+    }
+    if head.state != "active" && head.state != "staging" && head.state != "deleted" {
+        fail vol_fail_cleanup(store, ticket, deadline_ms, EIO, "volume head state cannot be removed")
+    }
+
+    if head.state != "deleted" {
+        if !head.holder.is_empty() && !force_fenced {
+            fail vol_fail_cleanup(store, ticket, deadline_ms, EBUSY, "volume is attached")
+        }
+        let snap_prefix = "snapshots/${vh}/"
+        let rem_snaps = vol_remaining_or_cleanup(store, ticket.clone(), deadline_ms)?
+        let snaps = store.list_all(snap_prefix, rem_snaps) catch {
+            BlkErr { errno, msg, .. } => fail vol_fail_cleanup(store, ticket, deadline_ms, errno, msg),
+        }
+        for se in snaps {
+            let key_snap = match vol_snap_from_key(vh, se.rel_key) {
+                .Some(v) => v,
+                .None => fail vol_fail_cleanup(store, ticket, deadline_ms, EIO, "malformed snapshot key"),
+            }
+            let snap_got = vol_get_until(store, se.rel_key, deadline_ms) catch {
+                BlkErr { errno, msg, .. } => fail vol_fail_cleanup(store, ticket, deadline_ms, errno, msg),
+            }
+            let (sb, _set) = match snap_got {
+                .None => fail vol_fail_cleanup(store, ticket, deadline_ms, EIO, "listed snapshot doc is missing"),
+                .Some(v) => v,
+            }
+            let sd = vol_decode_snap(sb.view_of()) catch {
+                BlkErr { errno, msg, .. } => fail vol_fail_cleanup(store, ticket, deadline_ms, errno, msg),
+            }
+            if sd.state != "aborted" {
+                if sd.vol_uuid != vh || sd.snap_name != key_snap || sd.vol_name != name {
+                    fail vol_fail_cleanup(store, ticket, deadline_ms, EIO, "snapshot doc identity mismatch")
+                }
+                if sd.state == "active" {
+                    fail vol_fail_cleanup(store, ticket, deadline_ms, EBUSY, "volume has active snapshots")
+                }
+            }
+        }
+        let ro_prefix = "ro_pins/${vh}/"
+        let rem_ro = vol_remaining_or_cleanup(store, ticket.clone(), deadline_ms)?
+        let ro_pins = store.list_all(ro_prefix, rem_ro) catch {
+            BlkErr { errno, msg, .. } => fail vol_fail_cleanup(store, ticket, deadline_ms, errno, msg),
+        }
+        for pe in ro_pins {
+            let key_pin = match vol_ro_pin_from_key(vh, pe.rel_key) {
+                .Some(v) => v,
+                .None => fail vol_fail_cleanup(store, ticket, deadline_ms, EIO, "malformed RO pin key"),
+            }
+            let pin_got = vol_get_until(store, pe.rel_key, deadline_ms) catch {
+                BlkErr { errno, msg, .. } => fail vol_fail_cleanup(store, ticket, deadline_ms, errno, msg),
+            }
+            let (pb, _pet) = match pin_got {
+                .None => fail vol_fail_cleanup(store, ticket, deadline_ms, EIO, "listed RO pin doc is missing"),
+                .Some(v) => v,
+            }
+            let pd = vol_decode_pin(pb.view_of()) catch {
+                BlkErr { errno, msg, .. } => fail vol_fail_cleanup(store, ticket, deadline_ms, errno, msg),
+            }
+            if pd.state != "aborted" {
+                if pd.pin_id != key_pin || pd.vol_uuid != vh || pd.snap_name != "" {
+                    fail vol_fail_cleanup(store, ticket, deadline_ms, EIO, "RO pin doc identity mismatch")
+                }
+                if pd.state == "active" {
+                    fail vol_fail_cleanup(store, ticket, deadline_ms, EBUSY, "volume has active RO pins")
+                }
+            }
+        }
+        let sp_prefix = "snap_pins/${vh}/"
+        let rem_sp = vol_remaining_or_cleanup(store, ticket.clone(), deadline_ms)?
+        let sp_pins = store.list_all(sp_prefix, rem_sp) catch {
+            BlkErr { errno, msg, .. } => fail vol_fail_cleanup(store, ticket, deadline_ms, errno, msg),
+        }
+        for pe in sp_pins {
+            let key_pair = match vol_snap_pin_from_key(vh, pe.rel_key) {
+                .Some(v) => v,
+                .None => fail vol_fail_cleanup(store, ticket, deadline_ms, EIO, "malformed snapshot pin key"),
+            }
+            let (key_snap, key_pin) = key_pair
+            let pin_got = vol_get_until(store, pe.rel_key, deadline_ms) catch {
+                BlkErr { errno, msg, .. } => fail vol_fail_cleanup(store, ticket, deadline_ms, errno, msg),
+            }
+            let (pb, _pet) = match pin_got {
+                .None => fail vol_fail_cleanup(store, ticket, deadline_ms, EIO, "listed snapshot pin doc is missing"),
+                .Some(v) => v,
+            }
+            let pd = vol_decode_pin(pb.view_of()) catch {
+                BlkErr { errno, msg, .. } => fail vol_fail_cleanup(store, ticket, deadline_ms, errno, msg),
+            }
+            if pd.state != "aborted" {
+                if pd.pin_id != key_pin || pd.vol_uuid != vh || pd.snap_name != key_snap {
+                    fail vol_fail_cleanup(store, ticket, deadline_ms, EIO, "snapshot pin doc identity mismatch")
+                }
+                if pd.state == "active" {
+                    fail vol_fail_cleanup(store, ticket, deadline_ms, EBUSY, "volume has active snapshot pins")
+                }
+            }
+        }
+    }
+
+    if name_doc.gen == std.u64.MAX {
+        fail vol_fail_cleanup(store, ticket, deadline_ms, EIO, "name gen overflow")
+    }
+    if head.state != "deleted" && (head.rev == std.u64.MAX || head.data_rev == std.u64.MAX) {
+        fail vol_fail_cleanup(store, ticket, deadline_ms, EIO, "head revision overflow")
+    }
+
+    // Step 1: tombstone the head (idempotently skipped if already deleted).
+    if head.state != "deleted" {
+        let head_cid = rand_commit_id()
+        let new_head = vol_deleted_head_doc(head.clone(), head_cid.clone()) catch {
+            BlkErr { errno, msg, .. } => fail vol_fail_cleanup(store, ticket, deadline_ms, errno, msg),
+        }
+        let new_head_body = encode_head_doc(new_head.clone()) catch {
+            BlkErr { errno, msg, .. } => fail vol_fail_cleanup(store, ticket, deadline_ms, errno, msg),
+        }
+        ticket = vol_set_committing_or_cleanup(
+            store,
+            ticket,
+            head_key.clone(),
+            "if_match",
+            head_etag.clone(),
+            head_cid.clone(),
+            deadline_ms,
+        )?
+        let none_head: Option<std.sync.Shared<std.sync.Atomic<bool>>> = Option.None
+        defer match move none_head {
+            .None => (),
+            .Some(f) => std.sync.Shared.release(move f),
+        }
+        let outcome_h = cas_put_if_match(
+            store,
+            head_key.clone(),
+            head_etag.clone(),
+            new_head_body,
+            head_cid.clone(),
+            vol_cas_budget(deadline_ms),
+            none_head,
+            CasMatch.Head(new_head.clone()),
+        )?
+        match outcome_h {
+            .Committed { .. } => {}
+            .Conflict => {
+                let head_opt = vol_get_until(store, head_key.clone(), deadline_ms)?
+                match head_opt {
+                    .Some((hb, _het)) => {
+                        let hd = vol_decode_head(hb.view_of())?
+                        if hd.state == "aborted"
+                            || hd.uuid != vh
+                            || hd.name != name
+                            || hd.state != "deleted"
+                        {
+                            let rem_u = manifest_remaining(deadline_ms)?
+                            fence_unregister(store, ticket, rem_u)?
+                            fail BlkErr { errno: EIO, msg: "head changed during remove" }
+                        }
+                    }
+                    .None => {
+                        let rem_u = manifest_remaining(deadline_ms)?
+                        fence_unregister(store, ticket, rem_u)?
+                        fail BlkErr { errno: EIO, msg: "head disappeared during remove" }
+                    }
+                }
+            }
+            .Rejected { errno, msg, .. } => {
+                fail BlkErr { errno: if errno == 0 { EIO } else { errno }, msg }
+            }
+            .Uncertain { msg } => fail BlkErr { errno: EIO, msg },
+        }
+    }
+
+    // Step 2: tombstone the name mapping.
+    let name_cid = rand_commit_id()
+    let new_name = NameDoc {
+        format: FORMAT_VERSION,
+        gen: name_doc.gen + 1,
+        state: "deleted",
+        name: name_doc.name.clone(),
+        vol_uuid: "",
+        commit_id: name_cid.clone(),
+    }
+    let new_name_body = encode_name_doc(new_name.clone())
+    ticket = vol_set_committing_or_cleanup(
+        store,
+        ticket,
+        name_key.clone(),
+        "if_match",
+        name_etag.clone(),
+        name_cid.clone(),
+        deadline_ms,
+    )?
+    let none_name: Option<std.sync.Shared<std.sync.Atomic<bool>>> = Option.None
+    defer match move none_name {
+        .None => (),
+        .Some(f) => std.sync.Shared.release(move f),
+    }
+    let outcome_n = cas_put_if_match(
+        store,
+        name_key.clone(),
+        name_etag.clone(),
+        new_name_body,
+        name_cid.clone(),
+        vol_cas_budget(deadline_ms),
+        none_name,
+        CasMatch.Name(new_name.clone()),
+    )?
+    match outcome_n {
+        .Committed { .. } => {
+            let rem_u = manifest_remaining(deadline_ms)?
+            fence_unregister(store, ticket, rem_u)?
+            return ()
+        }
+        .Conflict => {
+            let name_opt = vol_get_until(store, name_key.clone(), deadline_ms)?
+            match name_opt {
+                .Some((nb, _net)) => {
+                    let rem_u = manifest_remaining(deadline_ms)?
+                    fence_unregister(store, ticket, rem_u)?
+                    if verify_name_commit(nb.view_of(), new_name.clone()) {
+                        return ()
+                    }
+                    fail BlkErr { errno: EIO, msg: "name changed during remove" }
+                }
+                .None => {
+                    let rem_u = manifest_remaining(deadline_ms)?
+                    fence_unregister(store, ticket, rem_u)?
+                    fail BlkErr { errno: EIO, msg: "name disappeared during remove" }
+                }
+            }
+        }
+        .Rejected { errno, msg, .. } => {
+            fail BlkErr { errno: if errno == 0 { EIO } else { errno }, msg }
+        }
+        .Uncertain { msg } => fail BlkErr { errno: EIO, msg },
+    }
+}
