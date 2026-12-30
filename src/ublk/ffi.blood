@@ -160,9 +160,10 @@ pub fn Ctrl.del_dev(ctrl: Ctrl, dev_id: i32) needs { UblkSys } fails { UblkErr }
 }
 
 /// Grows a live ublk device to `new_size_bytes` via `UBLK_U_CMD_UPDATE_SIZE`.
-/// Rejects negative device ids and sizes below or unaligned to 512 bytes with `EINVAL`.
+/// Rejects negative device ids, sizes below or unaligned to 512 bytes, and sizes beyond
+/// the kernel `loff_t` range with `EINVAL`.
 pub fn Ctrl.update_size(ctrl: Ctrl, dev_id: i32, new_size_bytes: u64) needs { UblkSys } fails { UblkErr } {
-    if dev_id < 0 || new_size_bytes < 512 || new_size_bytes % 512 != 0 {
+    if dev_id < 0 || new_size_bytes < 512 || new_size_bytes % 512 != 0 || new_size_bytes > std.i64.MAX.to_u64() {
         fail UblkErr { errno: EINVAL }
     }
     let rc = UblkSys.ctrl_update_size(ctrl.handle, dev_id, new_size_bytes / 512)

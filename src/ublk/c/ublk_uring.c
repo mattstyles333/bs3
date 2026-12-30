@@ -44,7 +44,7 @@ _Static_assert(sizeof(struct ublk_params) == 112, "ublk_params must be 112 bytes
 #error "Linux UAPI header missing IORING_SETUP_COOP_TASKRUN"
 #endif
 
-/* Online capacity growth (`UBLK_U_CMD_UPDATE_SIZE`) was added in Linux 6.14.
+/* Online capacity growth (`UBLK_U_CMD_UPDATE_SIZE`) was added in Linux 6.16.
  * Fallback definitions keep the shim building on 6.8 headers; older kernels
  * reject the encoded command with -EINVAL/-EOPNOTSUPP. */
 #ifndef UBLK_CMD_UPDATE_SIZE
