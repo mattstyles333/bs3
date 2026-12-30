@@ -349,6 +349,52 @@ priv fn cosi_iam_best_effort(cfg: CosiConfig, action: str, params: Vec<(str, str
     let _ = try { cosi_iam_call(cfg, action, params)?; true } catch { csi.CosiErr { .. } => false }
 }
 
+priv fn cosi_delete_access_key(
+    cfg: CosiConfig,
+    user: str,
+    key_id: str,
+) -> Result<(), csi.CosiErr> needs { base.Outbound, std.sys.Clock } {
+    let dk: Result<CosiReply, csi.CosiErr> = try {
+        Result.Ok(cosi_iam_call(cfg, "DeleteAccessKey", [
+            ("UserName", user.clone()),
+            ("AccessKeyId", key_id.clone()),
+        ])?)
+    } catch { e => Result.Err(e) }
+    match dk {
+        .Ok(r) => {
+            if r.status != 200 && !cosi_is_no_such_entity(r) {
+                Result.Err(cosi_iam_failure("DeleteAccessKey", r))
+            } else {
+                Result.Ok(())
+            }
+        },
+        .Err(e) => Result.Err(e),
+    }
+}
+
+priv fn cosi_reconcile_access_keys(
+    cfg: CosiConfig,
+    user: str,
+) -> Result<(), csi.CosiErr> needs { base.Outbound, std.sys.Clock } {
+    let lk: Result<CosiReply, csi.CosiErr> = try {
+        Result.Ok(cosi_iam_call(cfg, "ListAccessKeys", [("UserName", user.clone())])?)
+    } catch { e => Result.Err(e) }
+    let list = match lk {
+        .Ok(r) => r,
+        .Err(e) => return Result.Err(e),
+    }
+    if cosi_is_no_such_entity(list) { return Result.Ok(()) }
+    if list.status != 200 { return Result.Err(cosi_iam_failure("ListAccessKeys", list)) }
+    let keys = cosi_xml_all(list.text, "<AccessKeyId>", "</AccessKeyId>")
+    for i in 0..keys.len() {
+        match cosi_delete_access_key(cfg, user, keys[i].clone()) {
+            .Ok(()) => {},
+            .Err(e) => return Result.Err(e),
+        }
+    }
+    Result.Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // Bucket and IAM operations.
 // ---------------------------------------------------------------------------
@@ -535,14 +581,42 @@ priv fn cosi_grant_bucket_access_locked(
         }
         fail cosi_iam_failure("PutUserPolicy", pp)
     }
-    let ck = cosi_iam_call(cfg, "CreateAccessKey", [("UserName", user.clone())])?
+    let ck_res: Result<CosiReply, csi.CosiErr> = try {
+        Result.Ok(cosi_iam_call(cfg, "CreateAccessKey", [("UserName", user.clone())])?)
+    } catch { e => Result.Err(e) }
+    let ck = match ck_res {
+        .Ok(r) => r,
+        .Err(e) => {
+            match cosi_reconcile_access_keys(cfg, user.clone()) {
+                .Ok(()) => fail e,
+                .Err(re) => fail csi.CosiErr {
+                    code: e.code,
+                    msg: "${e.msg}; access key cleanup failed: ${re.msg}",
+                },
+            }
+        },
+    }
     if ck.status != 200 {
         fail cosi_iam_failure("CreateAccessKey", ck)
     }
     let access_key_id = cosi_xml_between(ck.text.clone(), "<AccessKeyId>", "</AccessKeyId>")
     let access_secret_key = cosi_xml_between(ck.text.clone(), "<SecretAccessKey>", "</SecretAccessKey>")
     if access_key_id.is_empty() || access_secret_key.is_empty() {
-        fail csi.CosiErr { code: csi.GRPC_INTERNAL, msg: "CreateAccessKey response is missing credentials" }
+        let cleanup: Result<(), csi.CosiErr> = if access_key_id.is_empty() {
+            cosi_reconcile_access_keys(cfg, user.clone())
+        } else {
+            cosi_delete_access_key(cfg, user.clone(), access_key_id.clone())
+        }
+        match cleanup {
+            .Ok(()) => fail csi.CosiErr {
+                code: csi.GRPC_INTERNAL,
+                msg: "CreateAccessKey response is missing credentials",
+            },
+            .Err(e) => fail csi.CosiErr {
+                code: csi.GRPC_INTERNAL,
+                msg: "CreateAccessKey response is missing credentials; access key cleanup failed: ${e.msg}",
+            },
+        }
     }
     csi.CosiAccessGrant {
         account_id: user,
