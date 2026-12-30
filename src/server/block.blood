@@ -2186,6 +2186,9 @@ priv fn ublk_ctrl_reply(
         let ro: u32 = if bs3blk.Volume.is_read_only(vol) { 1 } else { 0 }
         let dev_id = std.sync.Shared.with(attached_id) { a => a.load(.Acquire) }
         if dev_id < 0 {
+            if stop_is_set(stop) || ublk.LiveSize.is_closed(live_size) {
+                return "ERR 19 detaching\n"
+            }
             return "ERR 11 attaching\n"
         }
         let size = ublk.LiveSize.load(live_size)
@@ -2198,7 +2201,7 @@ priv fn ublk_ctrl_reply(
     let parts = text.split(" ")
     if parts.len() >= 1 && parts[0] == "RESIZE" {
         let reply = std.sync.Shared.with_mutex(resize_mu) { mut _u =>
-            if stop_is_set(stop) {
+            if stop_is_set(stop) || ublk.LiveSize.is_closed(live_size) {
                 return "ERR 19 detaching\n"
             }
             let dev_id = std.sync.Shared.with(attached_id) { a => a.load(.Acquire) }
@@ -2290,12 +2293,6 @@ priv fn serve_ublk_ctrl(
                                 acc.push_bytes(buf.view_range(0, got))
                                 let lines_done = false
                                 while !lines_done {
-                                    if stop_is_set(stop) {
-                                        let reply_bytes = std.bytes.of_str("ERR 19 detaching\n")
-                                        let _ = try { conn.send_all(reply_bytes.view_of())?; true } catch { nbd.NbdErr { .. } => false }
-                                        conn_done = true
-                                        break
-                                    }
                                     let idx: u64 = 0
                                     let found = false
                                     while idx < acc.len() {
@@ -2304,16 +2301,25 @@ priv fn serve_ublk_ctrl(
                                     }
                                     if !found {
                                         lines_done = true
+                                    } else if stop_is_set(stop) {
+                                        acc.consume(idx + 1)
+                                        let reply_bytes = std.bytes.of_str("ERR 19 detaching\n")
+                                        let _ = try { conn.send_all(reply_bytes.view_of())?; true } catch { nbd.NbdErr { .. } => false }
+                                        conn_done = true
+                                        lines_done = true
                                     } else {
                                         let text = std.text.from_utf8_lossy(acc.view_range(0, idx)).trim().clone()
                                         acc.consume(idx + 1)
                                         let reply = ublk_ctrl_reply(text, stop, attached_id, resize_mu, live_size, vol)
                                         let reply_bytes = std.bytes.of_str(reply.clone())
                                         let sent = try { conn.send_all(reply_bytes.view_of())?; true } catch { nbd.NbdErr { .. } => false }
-                                        if !sent { conn_done = true }
+                                        if !sent {
+                                            conn_done = true
+                                            lines_done = true
+                                        }
                                     }
                                 }
-                                if !conn_done && acc.len() > 4096 {
+                                if !conn_done && !stop_is_set(stop) && acc.len() > 4096 {
                                     let reply_bytes = std.bytes.of_str("ERR line too long\n")
                                     let _ = try { conn.send_all(reply_bytes.view_of())?; true } catch { nbd.NbdErr { .. } => false }
                                     conn_done = true

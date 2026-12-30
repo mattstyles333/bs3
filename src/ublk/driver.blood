@@ -279,17 +279,20 @@ struct RunState {
 /// Shared live-capacity handle for an attached ublk device.
 ///
 /// Holds the lock-free capacity atomic read by every queue worker plus the mutex that
-/// serialises online growth so concurrent `update_size_live` calls cannot race.
+/// serialises online growth (`update_size_live`) against each other and against device
+/// teardown. The mutex-guarded boolean is `closed`: `false` while the device is active and
+/// `true` once teardown starts, acting as a fence so no resize can enter the kernel command
+/// after `STOP_DEV` / `DEL_DEV` begins.
 pub struct LiveSize {
     size: std.sync.Shared<std.sync.Atomic<u64>>
-    mu: std.sync.Shared<std.sync.Mutex<()>>
+    mu: std.sync.Shared<std.sync.Mutex<bool>>
 }
 
-/// Creates a live-capacity handle at `initial` bytes.
+/// Creates a live-capacity handle at `initial` bytes, open for resizes until teardown.
 pub fn LiveSize.new(initial: u64) -> LiveSize {
     LiveSize {
         size: Shared.new_atomic<u64>(initial),
-        mu: Shared.new_mutex<()>(()),
+        mu: Shared.new_mutex<bool>(false),
     }
 }
 
@@ -311,6 +314,11 @@ pub fn LiveSize.close(move s: LiveSize) {
 /// Reads the current capacity lock-free.
 pub fn LiveSize.load(s: LiveSize) -> u64 {
     Shared.with(s.size) { a => a.load(.Acquire) }
+}
+
+/// Whether device teardown has started, i.e. online resize is closed.
+pub fn LiveSize.is_closed(s: LiveSize) -> bool {
+    Shared.with_mutex(s.mu) { closed => closed }
 }
 
 /// One queue worker's movable argument bundle. Every linear field is released by the worker.
@@ -1086,10 +1094,12 @@ pub fn attach_and_run_resizable(
     let preferred_bs = BlockBackend.preferred_block_size()
     let read_only = BlockBackend.is_read_only()
     let _ = build_params(size_bytes, preferred_bs, cfg.max_io_buf_bytes, read_only)?
-    // Publish the validated initial capacity before any queue worker can validate I/O.
-    Shared.with_mutex(live_size.mu) { mut _u =>
+    // Publish the validated initial capacity and reopen the resize fence before any queue
+    // worker can validate I/O.
+    Shared.with_mutex(live_size.mu) { mut closed => {
+        closed = false
         Shared.with(live_size.size) { a => a.store(size_bytes, .Release) }
-    }
+    } }
 
     let ctrl = Ctrl.open()?
 
@@ -1184,7 +1194,7 @@ pub fn attach_and_run_resizable(
                 backend_worker(req_ch)
             }
         }
-        outcome = drive_attached(move ctrl, dev_id, stop, move dev_s, move state_s, move threads, spawn_failed, actual_queues, attached_id)
+        outcome = drive_attached(move ctrl, dev_id, stop, move dev_s, move state_s, move threads, spawn_failed, actual_queues, attached_id, live_size.mu)
         // All queue threads have exited and released their sinks: release ours to close `req_ch`
         // so the backend workers drain any leftovers and exit, then join them.
         std.sync.Sink.release(move controller_req_sink)
@@ -1200,16 +1210,20 @@ pub fn attach_and_run_resizable(
 /// Grows a live attached ublk device to `new_size_bytes` and publishes the new capacity to
 /// its queue workers.
 ///
-/// Holds `live_size.mu` across the whole read-check-publish-command-rollback critical
-/// section so concurrent resizes serialise: an equal size is an idempotent no-op that does
-/// not touch `/dev/ublk-control`. Rejects negative device ids, sizes below/unaligned to 512
-/// bytes, sizes beyond the kernel `loff_t` range, and shrinking with `EINVAL`. Ordering
-/// invariant: the capacity atomic is raised *before* issuing `UBLK_U_CMD_UPDATE_SIZE`,
-/// because the kernel continues rejecting I/O beyond the old capacity until the command
-/// succeeds; this way no request at the new tail can race ahead of the kernel update and
-/// fail local range validation. If opening the control ring or the kernel command fails
-/// (for instance an older kernel returning `EOPNOTSUPP`), the atomic is rolled back so the
-/// published size never exceeds kernel capacity.
+/// Holds `live_size.mu` across the whole closed-check-read-check-publish-command-rollback
+/// critical section so concurrent resizes serialise and teardown fences them out: once the
+/// device starts shutting down (`closed == true`), every resize fails `ENODEV` without
+/// reading capacity or touching `/dev/ublk-control`, and `run_and_finish` only acquires the
+/// same mutex before `STOP_DEV` / `DEL_DEV`, so it waits for any in-flight kernel command.
+/// An equal size is an idempotent no-op that does not touch `/dev/ublk-control`. Rejects
+/// negative device ids, sizes below/unaligned to 512 bytes, sizes beyond the kernel `loff_t`
+/// range, and shrinking with `EINVAL`. Ordering invariant: the capacity atomic is raised
+/// *before* issuing `UBLK_U_CMD_UPDATE_SIZE`, because the kernel continues rejecting I/O
+/// beyond the old capacity until the command succeeds; this way no request at the new tail
+/// can race ahead of the kernel update and fail local range validation. If opening the
+/// control ring or the kernel command fails (for instance an older kernel returning
+/// `EOPNOTSUPP`), the atomic is rolled back so the published size never exceeds kernel
+/// capacity.
 pub fn update_size_live(
     dev_id: i32,
     new_size_bytes: u64,
@@ -1218,7 +1232,10 @@ pub fn update_size_live(
     if dev_id < 0 || new_size_bytes < 512 || new_size_bytes % 512 != 0 || new_size_bytes > std.i64.MAX.to_u64() {
         fail UblkErr { errno: EINVAL }
     }
-    Shared.with_mutex(live_size.mu) { mut _u =>
+    Shared.with_mutex(live_size.mu) { mut closed => {
+        if closed {
+            fail UblkErr { errno: ENODEV }
+        }
         let current_size = Shared.with(live_size.size) { a => a.load(.Acquire) }
         if new_size_bytes < current_size {
             fail UblkErr { errno: EINVAL }
@@ -1237,7 +1254,7 @@ pub fn update_size_live(
                 }
             }
         }
-    }
+    } }
 }
 
 /// Whether the controller should begin teardown: either the caller set `stop` or an enclosing
@@ -1259,8 +1276,10 @@ priv fn drive_attached(
     spawn_failed: bool,
     actual_queues: u16,
     attached_id: Shared<Atomic<i32>>,
+    live_mu: Shared<Mutex<bool>>,
 ) -> std.Result<i32, UblkErr> needs { UblkSys, std.sys.Threads, std.sys.Clock } {
     if spawn_failed {
+        Shared.with_mutex(live_mu) { mut closed => { closed = true } }
         Shared.with_mutex(state_s) { mut st => {
             st.abort = true
             st.unstarted = true
@@ -1307,6 +1326,7 @@ priv fn drive_attached(
         early_stop = true
     }
     if open_failed || early_stop {
+        Shared.with_mutex(live_mu) { mut closed => { closed = true } }
         Shared.with_mutex(state_s) { mut st => {
             st.abort = true
             st.unstarted = true
@@ -1323,6 +1343,7 @@ priv fn drive_attached(
     let start_thread = match spawn_start_dev(move ctrl, dev_id, pid) {
         .Ok(t) => t,
         .Err((ctrl_left, spawn_errno)) => {
+            Shared.with_mutex(live_mu) { mut closed => { closed = true } }
             Shared.with_mutex(state_s) { mut st => {
                 st.abort = true
                 st.unstarted = true
@@ -1341,6 +1362,7 @@ priv fn drive_attached(
     }
     let (ctrl_after_start, start_errno) = std.sys.Thread.join(move start_thread)
     if start_errno != 0 {
+        Shared.with_mutex(live_mu) { mut closed => { closed = true } }
         Shared.with_mutex(state_s) { mut st => {
             st.abort = true
             st.unstarted = true
@@ -1350,7 +1372,7 @@ priv fn drive_attached(
     }
     Shared.with(attached_id) { a => a.store(dev_id, .Release) }
 
-    let result = run_and_finish(move ctrl_after_start, dev_id, stop, move dev_s, move state_s, move threads)
+    let result = run_and_finish(move ctrl_after_start, dev_id, stop, move dev_s, move state_s, move threads, attached_id, live_mu)
     if result != 0 {
         return .Err(UblkErr { errno: result })
     }
@@ -1367,6 +1389,8 @@ priv fn run_and_finish(
     move dev_s: Shared<Mutex<Dev>>,
     move state_s: Shared<Mutex<RunState>>,
     move threads: Vec<std.sys.Thread<()>>,
+    attached_id: Shared<Atomic<i32>>,
+    live_mu: Shared<Mutex<bool>>,
 ) -> i32 needs { UblkSys, std.sys.Threads, std.sys.Clock } {
     let worker_errno: i32 = 0
     let stop_errno: i32 = 0
@@ -1386,6 +1410,9 @@ priv fn run_and_finish(
             }
         }
     }
+    // Fence any in-flight or future `update_size_live` before stopping/deleting `dev_id`.
+    Shared.with(attached_id) { a => a.store(-1, .Release) }
+    Shared.with_mutex(live_mu) { mut closed => { closed = true } }
     if workers_gone {
         let final_io = Shared.with_mutex(state_s) { st => st.io_error }
         if worker_errno == 0 && final_io != 0 { worker_errno = final_io }
