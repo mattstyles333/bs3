@@ -103,7 +103,30 @@ pub fn Flow.feed_view(mut f: Flow, d: [u8]) {
 }
 
 /// Whether this many bytes can go on as body just as they are.
-priv fn Flow.whole(f: Flow, n: u64) -> bool { f.open && !f.chunked && f.rx.is_empty() && n <= std.num.min(f.left, f.credit) }
+pub fn Flow.whole(f: Flow, n: u64) -> bool { f.open && !f.chunked && f.rx.is_empty() && n <= std.num.min(f.left, f.credit) }
+
+/// Take an owned receive buffer: a whole body chunk goes on in it, `rx` takes it when empty, and otherwise it is
+/// copied and handed back to the caller to recycle.
+pub fn Flow.feed_owned(mut f: Flow, move data: Vec<u8>) -> Option<Vec<u8>> {
+    let n = data.len()
+    f.moved += n
+    let whole = f.whole(n)
+    match f.stage {
+        .Linger | .Dead => .Some(data),
+        .Body if whole => { f.pass(move data); .None },
+        _ => {
+            if f.rx.is_empty() {
+                f.rx = std.bytes.Bytes.from_vec(move data)
+                f.step()
+                .None
+            } else {
+                f.rx.push_bytes(data)
+                f.step()
+                .Some(data)
+            }
+        }
+    }
+}
 
 priv fn Flow.pass(mut f: Flow, move data: Vec<u8>) {
     f.left -= data.len()
@@ -144,6 +167,7 @@ priv fn Flow.step_head(mut f: Flow) -> bool {
         let n: u64 = 0
         while n + 1 < f.rx.len() && f.rx.byte(n) == '\r' && f.rx.byte(n + 1) == '\n' { n += 2 }
         f.rx.consume(n)
+        f.trim_rx()
     }
     if f.rx.is_empty() || f.rx.len() == 1 && f.rx.byte(0) == '\r' { return false }
     let got: Result<Option<(Request, u64)>, Refusal> = try {
@@ -159,7 +183,8 @@ priv fn Flow.step_head(mut f: Flow) -> bool {
         .Err(r) => { f.refuse(r); false }
         .Ok(.None) => false,
         .Ok(.Some((r, end))) => {
-            if end == f.rx.len() { f.rx = std.bytes.Bytes.new() } else { f.rx.consume(end) }
+            f.rx.consume(end)
+            f.trim_rx()
             f.scan = Scan {}
             f.id = next_id(f.id)
             f.open = true
@@ -226,6 +251,13 @@ priv fn Flow.step_body(mut f: Flow) -> bool {
 /// Up to this size a receive buffer is cheap to allocate anew.
 priv const GIVE_MAX: u64 = 65536
 
+/// An empty receive buffer larger than this is released rather than kept for the next request.
+priv const IDLE_RX_CAP: u64 = 4096
+
+priv fn Flow.trim_rx(mut f: Flow) {
+    if f.rx.is_empty() && f.rx.cap() > IDLE_RX_CAP { f.rx = std.bytes.Bytes.new() }
+}
+
 /// The first `n` bytes of `rx`. A small buffer itself goes if they are all of it and fill most of it.
 priv fn Flow.take_rx(mut f: Flow, n: u64) -> Vec<u8> {
     if n == f.rx.len() && n * 2 >= f.rx.cap() && f.rx.cap() <= GIVE_MAX { return std.bytes.Bytes.into_vec(std.mem.take(mut f.rx)) }
@@ -239,7 +271,7 @@ priv fn Flow.go_on(mut f: Flow) { f.put(std.bytes.of_str("HTTP/1.1 100 Continue\
 priv fn Flow.step_full(mut f: Flow) -> bool {
     if f.open || !f.tx.is_empty() { return false }
     f.wait = .Nothing
-    if f.keep { f.stage = .Head; return true }
+    if f.keep { f.stage = .Head; f.trim_rx(); return true }
     // Closing with unread bytes would make the system take the answer back.
     f.stage = if f.rx.is_empty() { .Dead } else { .Linger }
     f.rx = std.bytes.Bytes.new()

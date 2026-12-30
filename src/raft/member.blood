@@ -6,7 +6,7 @@ priv fn has(all: Vec<base.Voter>, id: u32) -> bool {
 }
 
 pub fn voters(r: Raft) -> Option<Vec<base.Voter>> {
-    if r.log.voters(r.log.last().index) is .Some((_, v)) { return .Some(v.clone()) }
+    if r.log.voters(r.log.last().index) is .Some((_, v)) { return .Some(v) }
     r.first_voters.clone()
 }
 
@@ -48,7 +48,7 @@ priv fn may_change(r: Raft) -> bool {
     if r.part != .Leader { return false }
     if r.flaw == .ChangeEarly { return true }
     if r.commit < r.own { return false }
-    if r.log.voters(r.log.last().index) is .Some((i, _)) { i <= r.commit } else { true }
+    if voters_index(r.log, r.log.last().index) is .Some(i) { i <= r.commit } else { true }
 }
 
 priv fn write_voters(mut r: Raft, move v: Vec<base.Voter>, mut out: base.Out) {
@@ -94,7 +94,7 @@ priv fn try_trim(mut r: Raft, mut out: base.Out) {
     if !moves_start(r, at, checkpoint) { r.trim = .None; return }
     if at.index > r.commit { return }
     if r.log.term_at(at.index) != .Some(at.term) { r.trim = .None; return }
-    let known = at.index == r.log.start.index || if r.log.voters(r.commit) is .Some((i, _)) { i > at.index } else { false }
+    let known = at.index == r.log.start.index || if voters_index(r.log, r.commit) is .Some(i) { i > at.index } else { false }
     if !known {
         if may_change(r) && voters(r) is .Some(v) && !named_after(r, at.index) { write_voters(mut r, v.clone(), mut out) }
         return
@@ -112,13 +112,13 @@ priv fn moves_start(r: Raft, at: base.LogPos, checkpoint: base.BlobRef) -> bool 
 }
 
 priv fn named_after(r: Raft, index: u64) -> bool {
-    if r.log.voters(r.log.last().index) is .Some((i, _)) { i > index } else { false }
+    if voters_index(r.log, r.log.last().index) is .Some(i) { i > index } else { false }
 }
 
 priv fn trim_to(mut r: Raft, at: base.LogPos, checkpoint: base.BlobRef, mut out: base.Out) {
     if r.wrote < r.log.last().index { save(mut r, .None, mut out) }
     let id = next_id(mut r)
-    if r.log.voters(at.index) is .Some((_, v)) { r.first_voters = .Some(v.clone()) }
+    if r.log.voters(at.index) is .Some((_, v)) { r.first_voters = .Some(v) }
     if r.log.term_at(at.index) != .Some(at.term) { cut_saves(mut r, 0) }
     r.log.trim(at)
     r.wrote = r.log.last().index

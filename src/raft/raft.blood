@@ -319,7 +319,7 @@ priv fn on_log_req(mut r: Raft, from: base.Addr, id: u64, move q: base.LogReq, m
         } else if from == base.at(r.me.node, .Control) { start_control(r, mut out) },
         .Handoff => if r.part == .Leader { hand_over(mut r, mut out) },
         .SetVoters { voters } => if r.part == .Leader {
-            r.target = if voters.is_empty() { .None } else { .Some(voters.clone()) }
+            r.target = if voters.is_empty() { .None } else { .Some(move voters) }
             meet(mut r)
             step_voters(mut r, mut out)
         },

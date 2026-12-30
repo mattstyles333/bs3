@@ -129,7 +129,9 @@ pub fn Body.new(d: Directory, h: base.Head, who: base.Identity) -> Result<Body, 
 pub fn Memo.body(m: Memo, d: Directory, h: base.Head, who: base.Identity) -> Result<Body, base.Fault> { try open_body(d, h, who, .Some(m)) }
 
 priv fn open_body(d: Directory, h: base.Head, who: base.Identity, memo: Option<view Memo> = .None) -> Body fails { base.Fault } {
-    let args: Vec<(str, str)> = if d.testing { [] } else { query_args(h.query)? }
+    let cached = if memo is .Some(m) { m.q_ok && m.q_text == h.query } else { false }
+    let parsed: Vec<(str, str)> = if d.testing || cached { [] } else { query_args(h.query)? }
+    let args: [(str, str)] = if memo is .Some(m) && cached { m.q_args.view_of() } else { parsed.view_of() }
     let claim: Option<Claim> = if d.testing { .None } else { read_claim(h, args)? }
     if !d.testing && (if claim is .Some(c) { c.access != who.access } else { !who.access.is_empty() }) { fail base.s3("AccessDenied") }
     let said: view str = if claim is .Some(c) { c.payload } else { seen(h, "x-amz-content-sha256") ?? "" }
@@ -152,7 +154,7 @@ priv fn open_body(d: Directory, h: base.Head, who: base.Identity, memo: Option<v
     }
     if chunked {
         b.at = .Line
-        let .Some(n) = number(h.header("x-amz-decoded-content-length") ?? "") else { fail bad("MissingContentLength", "x-amz-decoded-content-length is missing") }
+        let .Some(n) = number(seen(h, "x-amz-decoded-content-length") ?? "") else { fail bad("MissingContentLength", "x-amz-decoded-content-length is missing") }
         b.want_len = .Some(n)
     }
     if b.signed {
@@ -187,7 +189,7 @@ priv fn claimed_sums(h: base.Head, trailing: bool, mut b: Body) fails { base.Fau
         if b.sum.is_some() { fail bad("InvalidRequest", "Expecting a single x-amz-checksum- header. Multiple checksum Types are not allowed.") }
         b.sum = .Some(sum_start(k, sum_value(k, x.1)?))
     }
-    if h.header("x-amz-trailer") is .Some(t) {
+    if seen(h, "x-amz-trailer") is .Some(t) {
         let .Some(k) = sum_kind(std.text.ascii_lower_str(t.trim())) else { fail bad("InvalidRequest", "The value specified in the x-amz-trailer header is not supported") }
         if !trailing { fail bad("InvalidRequest", "x-amz-trailer needs a -TRAILER value in x-amz-content-sha256") }
         if b.sum.is_some() { fail bad("InvalidRequest", "Expecting a single x-amz-checksum- header") }

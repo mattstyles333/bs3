@@ -101,6 +101,73 @@ priv fn parity_tables() -> [u8; 4096] {
     }
 }
 
+/// Each data shard is its own buffer, and so is each parity shard. Written from capacity, so no zero-fill.
+@overflow(wrap) priv fn encode4_parts(k: u64, data: [Vec<u8>], mut out: Vec<Vec<u8>>, size: u64)
+    requires (k == 4 || k == 8) && data.len() == k && out.len() == 4
+{
+    let t: [u8] = PARITY_T
+    let mask = std.simd.u8x64.splat(15)
+    let tmp: [u8; 64] = [0; 64]
+    let i: u64 = 0
+    while i + 64 <= size {
+        let a0 = std.simd.u8x64.splat(0)
+        let a1 = std.simd.u8x64.splat(0)
+        let a2 = std.simd.u8x64.splat(0)
+        let a3 = std.simd.u8x64.splat(0)
+        for d in 0..k {
+            let x = std.simd.u8x64.load_slice(data[d].view_of(), i)
+            let xl = x & mask
+            let xh = (x >> 4) & mask
+            a0 = a0 ^ std.simd.u8x64.swizzle(std.simd.u8x64.load_slice(t, d * 128), xl) ^ std.simd.u8x64.swizzle(std.simd.u8x64.load_slice(t, d * 128 + 64), xh)
+            a1 = a1 ^ std.simd.u8x64.swizzle(std.simd.u8x64.load_slice(t, (8 + d) * 128), xl) ^ std.simd.u8x64.swizzle(std.simd.u8x64.load_slice(t, (8 + d) * 128 + 64), xh)
+            a2 = a2 ^ std.simd.u8x64.swizzle(std.simd.u8x64.load_slice(t, (16 + d) * 128), xl) ^ std.simd.u8x64.swizzle(std.simd.u8x64.load_slice(t, (16 + d) * 128 + 64), xh)
+            a3 = a3 ^ std.simd.u8x64.swizzle(std.simd.u8x64.load_slice(t, (24 + d) * 128), xl) ^ std.simd.u8x64.swizzle(std.simd.u8x64.load_slice(t, (24 + d) * 128 + 64), xh)
+        }
+        std.simd.u8x64.store_slice(a0, mut tmp, 0)
+        out[0].push_bytes(tmp[0..64])
+        std.simd.u8x64.store_slice(a1, mut tmp, 0)
+        out[1].push_bytes(tmp[0..64])
+        std.simd.u8x64.store_slice(a2, mut tmp, 0)
+        out[2].push_bytes(tmp[0..64])
+        std.simd.u8x64.store_slice(a3, mut tmp, 0)
+        out[3].push_bytes(tmp[0..64])
+        i += 64
+    }
+    while i < size {
+        for p in 0..4 {
+            let x: u64 = 0
+            for d in 0..k { x = x ^ gf_mul(coefficient(p, d), data[d].view_of()[i].to_u64()) }
+            out[p].push_byte(x.to_u8())
+        }
+        i += 1
+    }
+}
+
+/// One parity shard only, for a retried send after the first copy was handed to a disk.
+@overflow(wrap) priv fn encode_one(p: u64, k: u64, data: [Vec<u8>], size: u64) -> Vec<u8>
+    requires (k == 4 || k == 8) && data.len() == k && p < 4
+{
+    let t = Vec.with_capacity<u8>(8 * 128)
+    for d in 0..k { gf_table_into(coefficient(p, d), mut t) }
+    let out = Vec.with_capacity<u8>(size)
+    let tmp: [u8; 64] = [0; 64]
+    let i: u64 = 0
+    while i + 64 <= size {
+        let a = std.simd.u8x64.splat(0)
+        for d in 0..k { a = a ^ mul64(t, d, std.simd.u8x64.load_slice(data[d].view_of(), i)) }
+        std.simd.u8x64.store_slice(a, mut tmp, 0)
+        out.push_bytes(tmp[0..64])
+        i += 64
+    }
+    while i < size {
+        let x: u64 = 0
+        for d in 0..k { x = x ^ gf_mul(coefficient(p, d), data[d].view_of()[i].to_u64()) }
+        out.push_byte(x.to_u8())
+        i += 1
+    }
+    out
+}
+
 @overflow(wrap) priv fn mix_into(mix: [u64], have: [(u8, Vec<u8>)], sel: [u64], mut out: [u8], size: u64)
     requires (mix.len() == 4 || mix.len() == 8) && mix.len() == sel.len() && out.len() == size
 {
