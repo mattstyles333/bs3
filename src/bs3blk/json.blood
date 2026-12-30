@@ -1,0 +1,899 @@
+namespace bs3blk
+
+/// Control-plane pending operation entry persisted in `root.json`.
+@derive(Eq, Show)
+pub struct PendingOp {
+    pub id: str
+    pub op: str
+    pub phase: str
+    pub vol_uuid: str
+    pub src_vol_uuid: str
+    pub src_snap_name: str
+    pub target_key: str
+    pub cond_mode: str
+    pub if_match: str
+    pub commit_id: str
+    pub at_ms: u64
+}
+
+/// `root.json` format and GC control-plane CAS fence document.
+@derive(Eq, Show)
+pub struct RootDoc {
+    pub format: u32
+    pub gc_state: str
+    pub gc_epoch: u64
+    pub gc_holder: str
+    pub gc_commit_id: str
+    pub pending_ops: Vec<PendingOp>
+}
+
+/// `names/<vol_name>.json` persistent generation-stamped name mapping.
+@derive(Eq, Show)
+pub struct NameDoc {
+    pub format: u32
+    pub gen: u64
+    pub state: str
+    pub name: str
+    pub vol_uuid: str
+    pub commit_id: str
+}
+
+/// `volumes/<vol_uuid>/head.json` volume Raft CAS anchor.
+@derive(Eq, Show)
+pub struct HeadDoc {
+    pub format: u32
+    pub state: str
+    pub uuid: str
+    pub name: str
+    pub size_bytes: u64
+    pub chunk_bytes: u32
+    pub epoch: u64
+    pub rev: u64
+    pub data_rev: u64
+    pub commit_id: str
+    pub holder: str
+    pub lease_ttl_ms: u64
+    pub base_root: str
+    pub base_wal_seq: u64
+    pub wal_epoch: u64
+    pub wal_seq: u64
+    pub wal_tail: Vec<WalRef>
+    pub next_chunk_seq: u64
+    pub created_ms: u64
+    pub parent_snapshot: str
+}
+
+/// `snapshots/<vol_uuid>/<snap_name>.json` persistent generation-stamped snapshot descriptor.
+@derive(Eq, Show)
+pub struct SnapDoc {
+    pub format: u32
+    pub gen: u64
+    pub state: str
+    pub snap_name: str
+    pub vol_uuid: str
+    pub vol_name: str
+    pub size_bytes: u64
+    pub chunk_bytes: u32
+    pub base_root: str
+    pub wal_epoch: u64
+    pub wal_tail: Vec<WalRef>
+    pub commit_id: str
+    pub created_ms: u64
+}
+
+/// `snap_pins/...` and `ro_pins/...` durable read-only pin descriptor.
+@derive(Eq, Show)
+pub struct PinDoc {
+    pub format: u32
+    pub state: str
+    pub pin_id: str
+    pub commit_id: str
+    pub holder: str
+    pub vol_uuid: str
+    pub snap_name: str
+    pub size_bytes: u64
+    pub chunk_bytes: u32
+    pub base_root: str
+    pub wal_epoch: u64
+    pub wal_tail: Vec<WalRef>
+    pub created_ms: u64
+}
+
+priv fn push_kv_str(mut out: std.bytes.Bytes, comma: bool, key: str, val: str) {
+    if comma { out.push_str(",") }
+    std.json.push_str(mut out, key)
+    out.push_str(":")
+    std.json.push_str(mut out, val)
+}
+
+priv fn push_kv_u64(mut out: std.bytes.Bytes, comma: bool, key: str, val: u64) {
+    if comma { out.push_str(",") }
+    std.json.push_str(mut out, key)
+    out.push_str(":$val")
+}
+
+priv fn push_wal_tail(mut out: std.bytes.Bytes, tail: [WalRef]) {
+    out.push_str("[")
+    let i: u64 = 0
+    while i < tail.len() {
+        if i > 0 { out.push_str(",") }
+        let w = tail[i]
+        let uh = u64_to_hex16(w.uid)
+        out.push_str("{\"s\":${w.seq},\"u\":")
+        std.json.push_str(mut out, uh)
+        out.push_str("}")
+        i += 1
+    }
+    out.push_str("]")
+}
+
+priv fn validate_wal_tail(tail: [WalRef], errno: i32) fails { BlkErr } {
+    if tail.len() > MAX_WAL_TAIL {
+        fail BlkErr { errno, msg: "wal_tail exceeds MAX_WAL_TAIL" }
+    }
+    let prev_seq: u64 = 0
+    let i: u64 = 0
+    while i < tail.len() {
+        let seq = tail[i].seq
+        if seq == 0 {
+            fail BlkErr { errno, msg: "wal_tail seq must be > 0" }
+        }
+        if i > 0 && seq <= prev_seq {
+            fail BlkErr { errno, msg: "wal_tail seq must be strictly increasing" }
+        }
+        prev_seq = seq
+        i += 1
+    }
+}
+
+priv fn validate_head_wal_bounds(
+    state: str,
+    base_wal_seq: u64,
+    wal_seq: u64,
+    tail: [WalRef],
+    errno: i32,
+) fails { BlkErr } {
+    if state == "aborted" || state == "deleted" {
+        return
+    }
+    if tail.len() > 0 {
+        if tail[0].seq <= base_wal_seq {
+            fail BlkErr { errno, msg: "wal_tail[0].seq must be > base_wal_seq" }
+        }
+        if tail[tail.len() - 1].seq != wal_seq {
+            fail BlkErr { errno, msg: "wal_tail[last].seq must equal wal_seq" }
+        }
+    } else if wal_seq != base_wal_seq {
+        fail BlkErr { errno, msg: "wal_seq must equal base_wal_seq when wal_tail is empty" }
+    }
+}
+
+priv fn checked_chunk_bytes_u64(raw: u64) -> u32 fails { BlkErr } {
+    if raw == CHUNK_64K.to_u64() { return CHUNK_64K }
+    if raw == CHUNK_256K.to_u64() { return CHUNK_256K }
+    if raw == CHUNK_1M.to_u64() { return CHUNK_1M }
+    fail bad_json("invalid chunk_bytes")
+}
+
+priv fn decode_wal_tail(move arr: std.json.Cursor) -> Vec<WalRef> fails { std.json.Bad, BlkErr } {
+    let c = move arr
+    let out: Vec<WalRef> = []
+    while c.next_elem()? is .Some(elem) {
+        if out.len() >= MAX_WAL_TAIL {
+            fail BlkErr { errno: EIO, msg: "wal_tail exceeds MAX_WAL_TAIL" }
+        }
+        let e = elem
+        let seq: u64 = 0
+        let has_s = false
+        let uid: u64 = 0
+        let has_u = false
+        while e.next_field()? is .Some(f) {
+            if f.key_eq("s") {
+                seq = f.value.as_u64() ?? fail BlkErr { errno: EIO, msg: "wal_tail.s must be integer" }
+                has_s = true
+            } else if f.key_eq("u") {
+                let us = f.value.as_str() ?? fail BlkErr { errno: EIO, msg: "wal_tail.u must be string" }
+                uid = hex16_to_u64(us)?
+                has_u = true
+            }
+        }
+        if !has_s || !has_u {
+            fail BlkErr { errno: EIO, msg: "wal_tail entry missing s or u" }
+        }
+        out.push(WalRef { seq, uid })
+    }
+    validate_wal_tail(out.view_of(), EIO)?
+    out
+}
+
+priv fn req_str(v: std.json.Cursor, msg: str) -> str fails { BlkErr } {
+    v.as_str() ?? fail BlkErr { errno: EIO, msg: msg.clone() }
+}
+
+priv fn req_u64(v: std.json.Cursor, msg: str) -> u64 fails { BlkErr } {
+    v.as_u64() ?? fail BlkErr { errno: EIO, msg: msg.clone() }
+}
+
+priv fn bad_json(msg: str) -> BlkErr {
+    BlkErr { errno: EIO, msg: msg.clone() }
+}
+
+priv fn encode_pending_op(mut out: std.bytes.Bytes, op: PendingOp) {
+    out.push_str("{")
+    push_kv_str(mut out, false, "id", op.id)
+    push_kv_str(mut out, true, "op", op.op)
+    push_kv_str(mut out, true, "phase", op.phase)
+    push_kv_str(mut out, true, "vol_uuid", op.vol_uuid)
+    push_kv_str(mut out, true, "src_vol_uuid", op.src_vol_uuid)
+    push_kv_str(mut out, true, "src_snap_name", op.src_snap_name)
+    push_kv_str(mut out, true, "target_key", op.target_key)
+    push_kv_str(mut out, true, "cond_mode", op.cond_mode)
+    push_kv_str(mut out, true, "if_match", op.if_match)
+    push_kv_str(mut out, true, "commit_id", op.commit_id)
+    push_kv_u64(mut out, true, "at_ms", op.at_ms)
+    out.push_str("}")
+}
+
+priv fn decode_pending_op(move obj: std.json.Cursor) -> PendingOp fails { std.json.Bad, BlkErr } {
+    let c = move obj
+    let op = PendingOp {
+        id: "", op: "", phase: "", vol_uuid: "", src_vol_uuid: "",
+        src_snap_name: "", target_key: "", cond_mode: "", if_match: "",
+        commit_id: "", at_ms: 0,
+    }
+    let has_id = false
+    let has_op = false
+    let has_phase = false
+    let has_vol_uuid = false
+    let has_src_vol_uuid = false
+    let has_src_snap_name = false
+    let has_target_key = false
+    let has_cond_mode = false
+    let has_if_match = false
+    let has_commit_id = false
+    let has_at_ms = false
+    while c.next_field()? is .Some(f) {
+        if f.key_eq("id") { op.id = req_str(f.value, "pending_op.id must be string")?; has_id = true }
+        else if f.key_eq("op") { op.op = req_str(f.value, "pending_op.op must be string")?; has_op = true }
+        else if f.key_eq("phase") { op.phase = req_str(f.value, "pending_op.phase must be string")?; has_phase = true }
+        else if f.key_eq("vol_uuid") { op.vol_uuid = req_str(f.value, "pending_op.vol_uuid must be string")?; has_vol_uuid = true }
+        else if f.key_eq("src_vol_uuid") { op.src_vol_uuid = req_str(f.value, "pending_op.src_vol_uuid must be string")?; has_src_vol_uuid = true }
+        else if f.key_eq("src_snap_name") { op.src_snap_name = req_str(f.value, "pending_op.src_snap_name must be string")?; has_src_snap_name = true }
+        else if f.key_eq("target_key") { op.target_key = req_str(f.value, "pending_op.target_key must be string")?; has_target_key = true }
+        else if f.key_eq("cond_mode") { op.cond_mode = req_str(f.value, "pending_op.cond_mode must be string")?; has_cond_mode = true }
+        else if f.key_eq("if_match") { op.if_match = req_str(f.value, "pending_op.if_match must be string")?; has_if_match = true }
+        else if f.key_eq("commit_id") { op.commit_id = req_str(f.value, "pending_op.commit_id must be string")?; has_commit_id = true }
+        else if f.key_eq("at_ms") { op.at_ms = req_u64(f.value, "pending_op.at_ms must be integer")?; has_at_ms = true }
+    }
+    if !has_id || !has_op || !has_phase || !has_vol_uuid || !has_src_vol_uuid
+        || !has_src_snap_name || !has_target_key || !has_cond_mode
+        || !has_if_match || !has_commit_id || !has_at_ms {
+        fail bad_json("missing required pending_op field")
+    }
+    if op.phase != "preparing" && op.phase != "committing" {
+        fail bad_json("invalid pending_op.phase")
+    }
+    if op.cond_mode != "none" && op.cond_mode != "if_none_match" && op.cond_mode != "if_match" {
+        fail bad_json("invalid pending_op.cond_mode")
+    }
+    op
+}
+
+/// Encodes `RootDoc` as JSON bytes.
+pub fn encode_root_doc(doc: RootDoc) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("{")
+    push_kv_u64(mut out, false, "format", doc.format.to_u64())
+    push_kv_str(mut out, true, "gc_state", doc.gc_state)
+    push_kv_u64(mut out, true, "gc_epoch", doc.gc_epoch)
+    push_kv_str(mut out, true, "gc_holder", doc.gc_holder)
+    push_kv_str(mut out, true, "gc_commit_id", doc.gc_commit_id)
+    out.push_str(",\"pending_ops\":[")
+    let i: u64 = 0
+    while i < doc.pending_ops.len() {
+        if i > 0 { out.push_str(",") }
+        encode_pending_op(mut out, doc.pending_ops[i].clone())
+        i += 1
+    }
+    out.push_str("]}")
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Strictly decodes `RootDoc` from JSON bytes.
+pub fn decode_root_doc(body: [u8]) -> RootDoc fails { BlkErr } {
+    try {
+        let c = std.json.Cursor.new(body)
+        let doc = RootDoc {
+            format: 0, gc_state: "", gc_epoch: 0, gc_holder: "",
+            gc_commit_id: "", pending_ops: [],
+        }
+        let has_format = false
+        let has_gc_state = false
+        let has_gc_epoch = false
+        let has_gc_holder = false
+        let has_gc_commit_id = false
+        let has_pending_ops = false
+        while c.next_field()? is .Some(f) {
+            if f.key_eq("format") {
+                let v = req_u64(f.value, "root.format must be integer")?
+                if v != FORMAT_VERSION.to_u64() { fail bad_json("unsupported root.format") }
+                doc.format = v.to_u32()
+                has_format = true
+            } else if f.key_eq("gc_state") {
+                doc.gc_state = req_str(f.value, "root.gc_state must be string")?
+                has_gc_state = true
+            } else if f.key_eq("gc_epoch") {
+                doc.gc_epoch = req_u64(f.value, "root.gc_epoch must be integer")?
+                has_gc_epoch = true
+            } else if f.key_eq("gc_holder") {
+                doc.gc_holder = req_str(f.value, "root.gc_holder must be string")?
+                has_gc_holder = true
+            } else if f.key_eq("gc_commit_id") {
+                doc.gc_commit_id = req_str(f.value, "root.gc_commit_id must be string")?
+                has_gc_commit_id = true
+            } else if f.key_eq("pending_ops") {
+                let arr = f.value
+                while arr.next_elem()? is .Some(elem) {
+                    doc.pending_ops.push(decode_pending_op(elem)?)
+                }
+                has_pending_ops = true
+            }
+        }
+        if !has_format || doc.format != FORMAT_VERSION {
+            fail bad_json("missing or invalid root.format")
+        }
+        if !has_gc_state || !has_gc_epoch || !has_gc_holder
+            || !has_gc_commit_id || !has_pending_ops {
+            fail bad_json("missing required root.json field")
+        }
+        if doc.gc_state != "idle" && doc.gc_state != "locked" {
+            fail bad_json("invalid root.gc_state")
+        }
+        doc
+    } catch {
+        std.json.Bad { .. } => fail bad_json("malformed root.json"),
+        _ => ?,
+    }
+}
+
+/// Encodes `NameDoc` as JSON bytes.
+pub fn encode_name_doc(doc: NameDoc) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(256)
+    if doc.state == "aborted" {
+        out.push_str("{")
+        push_kv_u64(mut out, false, "format", FORMAT_VERSION.to_u64())
+        push_kv_u64(mut out, true, "gen", doc.gen)
+        push_kv_str(mut out, true, "state", "aborted")
+        push_kv_str(mut out, true, "commit_id", doc.commit_id)
+        out.push_str("}")
+        return std.bytes.Bytes.into_vec(move out)
+    }
+    out.push_str("{")
+    push_kv_u64(mut out, false, "format", doc.format.to_u64())
+    push_kv_u64(mut out, true, "gen", doc.gen)
+    push_kv_str(mut out, true, "state", doc.state)
+    push_kv_str(mut out, true, "name", doc.name)
+    push_kv_str(mut out, true, "vol_uuid", doc.vol_uuid)
+    push_kv_str(mut out, true, "commit_id", doc.commit_id)
+    out.push_str("}")
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Strictly decodes `NameDoc`, accepting minimal `"aborted"` tombstones.
+pub fn decode_name_doc(body: [u8]) -> NameDoc fails { BlkErr } {
+    try {
+        let c = std.json.Cursor.new(body)
+        let doc = NameDoc { format: 0, gen: 0, state: "", name: "", vol_uuid: "", commit_id: "" }
+        let has_format = false
+        let has_gen = false
+        let has_state = false
+        let has_name = false
+        let has_vol_uuid = false
+        let has_commit_id = false
+        while c.next_field()? is .Some(f) {
+            if f.key_eq("format") {
+                let v = req_u64(f.value, "name.format must be integer")?
+                if v != FORMAT_VERSION.to_u64() { fail bad_json("unsupported name.format") }
+                doc.format = v.to_u32()
+                has_format = true
+            } else if f.key_eq("gen") {
+                doc.gen = req_u64(f.value, "name.gen must be integer")?
+                has_gen = true
+            } else if f.key_eq("state") {
+                doc.state = req_str(f.value, "name.state must be string")?
+                has_state = true
+            } else if f.key_eq("name") {
+                doc.name = req_str(f.value, "name.name must be string")?
+                has_name = true
+            } else if f.key_eq("vol_uuid") {
+                doc.vol_uuid = req_str(f.value, "name.vol_uuid must be string")?
+                has_vol_uuid = true
+            } else if f.key_eq("commit_id") {
+                doc.commit_id = req_str(f.value, "name.commit_id must be string")?
+                has_commit_id = true
+            }
+        }
+        if !has_format || doc.format != FORMAT_VERSION {
+            fail bad_json("missing or invalid name.format")
+        }
+        if !has_gen || doc.gen < 1 || !has_state || !has_commit_id {
+            fail bad_json("missing required NameDoc field")
+        }
+        if doc.state == "aborted" {
+            return doc
+        }
+        if doc.state != "active" && doc.state != "deleted" {
+            fail bad_json("invalid name.state")
+        }
+        if !has_name || !has_vol_uuid {
+            fail bad_json("missing required NameDoc field")
+        }
+        if !valid_name(doc.name) {
+            fail bad_json("invalid name.name")
+        }
+        if doc.state == "active" && !is_hex_lower(doc.vol_uuid, 32) {
+            fail bad_json("active NameDoc requires 32-hex vol_uuid")
+        }
+        if doc.state == "deleted" && doc.vol_uuid != "" {
+            fail bad_json("deleted NameDoc requires empty vol_uuid")
+        }
+        doc
+    } catch {
+        std.json.Bad { .. } => fail bad_json("malformed NameDoc json"),
+        _ => ?,
+    }
+}
+
+/// Encodes `HeadDoc` as JSON bytes.
+pub fn encode_head_doc(doc: HeadDoc) -> Vec<u8> fails { BlkErr } {
+    if doc.state == "aborted" {
+        let out = std.bytes.Bytes.with_capacity(128)
+        out.push_str("{")
+        push_kv_u64(mut out, false, "format", FORMAT_VERSION.to_u64())
+        push_kv_str(mut out, true, "state", "aborted")
+        push_kv_str(mut out, true, "commit_id", doc.commit_id)
+        out.push_str("}")
+        return std.bytes.Bytes.into_vec(move out)
+    }
+    validate_wal_tail(doc.wal_tail.view_of(), EINVAL)?
+    validate_head_wal_bounds(doc.state, doc.base_wal_seq, doc.wal_seq, doc.wal_tail.view_of(), EINVAL)?
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str("{")
+    push_kv_u64(mut out, false, "format", doc.format.to_u64())
+    push_kv_str(mut out, true, "state", doc.state)
+    push_kv_str(mut out, true, "uuid", doc.uuid)
+    push_kv_str(mut out, true, "name", doc.name)
+    push_kv_u64(mut out, true, "size_bytes", doc.size_bytes)
+    push_kv_u64(mut out, true, "chunk_bytes", doc.chunk_bytes.to_u64())
+    push_kv_u64(mut out, true, "epoch", doc.epoch)
+    push_kv_u64(mut out, true, "rev", doc.rev)
+    push_kv_u64(mut out, true, "data_rev", doc.data_rev)
+    push_kv_str(mut out, true, "commit_id", doc.commit_id)
+    push_kv_str(mut out, true, "holder", doc.holder)
+    push_kv_u64(mut out, true, "lease_ttl_ms", doc.lease_ttl_ms)
+    push_kv_str(mut out, true, "base_root", doc.base_root)
+    push_kv_u64(mut out, true, "base_wal_seq", doc.base_wal_seq)
+    push_kv_u64(mut out, true, "wal_epoch", doc.wal_epoch)
+    push_kv_u64(mut out, true, "wal_seq", doc.wal_seq)
+    out.push_str(",\"wal_tail\":")
+    push_wal_tail(mut out, doc.wal_tail.view_of())
+    push_kv_u64(mut out, true, "next_chunk_seq", doc.next_chunk_seq)
+    push_kv_u64(mut out, true, "created_ms", doc.created_ms)
+    push_kv_str(mut out, true, "parent_snapshot", doc.parent_snapshot)
+    out.push_str("}")
+    let bytes = std.bytes.Bytes.into_vec(move out)
+    if bytes.len() > HEAD_MAX_BYTES {
+        fail BlkErr { errno: EINVAL, msg: "HeadDoc exceeds HEAD_MAX_BYTES" }
+    }
+    bytes
+}
+
+/// Strictly decodes `HeadDoc`, accepting minimal `"aborted"` tombstones.
+pub fn decode_head_doc(body: [u8]) -> HeadDoc fails { BlkErr } {
+    if body.len() > HEAD_MAX_BYTES {
+        fail bad_json("HeadDoc exceeds HEAD_MAX_BYTES")
+    }
+    try {
+        let c = std.json.Cursor.new(body)
+        let doc = HeadDoc {
+            format: 0, state: "", uuid: "", name: "",
+            size_bytes: 0, chunk_bytes: 0, epoch: 0, rev: 0, data_rev: 0,
+            commit_id: "", holder: "", lease_ttl_ms: 0, base_root: "",
+            base_wal_seq: 0, wal_epoch: 0, wal_seq: 0, wal_tail: [],
+            next_chunk_seq: 0, created_ms: 0, parent_snapshot: "",
+        }
+        let has_format = false
+        let has_state = false
+        let has_uuid = false
+        let has_name = false
+        let has_size_bytes = false
+        let has_chunk_bytes = false
+        let chunk_bytes_raw: u64 = 0
+        let has_epoch = false
+        let has_rev = false
+        let has_data_rev = false
+        let has_commit_id = false
+        let has_holder = false
+        let has_lease_ttl_ms = false
+        let has_base_root = false
+        let has_base_wal_seq = false
+        let has_wal_epoch = false
+        let has_wal_seq = false
+        let has_wal_tail = false
+        let has_next_chunk_seq = false
+        let has_created_ms = false
+        let has_parent_snapshot = false
+        while c.next_field()? is .Some(f) {
+            if f.key_eq("format") {
+                let v = req_u64(f.value, "head.format must be integer")?
+                if v != FORMAT_VERSION.to_u64() { fail bad_json("unsupported head.format") }
+                doc.format = v.to_u32()
+                has_format = true
+            } else if f.key_eq("state") {
+                doc.state = req_str(f.value, "head.state must be string")?
+                has_state = true
+            } else if f.key_eq("uuid") {
+                doc.uuid = req_str(f.value, "head.uuid must be string")?
+                has_uuid = true
+            } else if f.key_eq("name") {
+                doc.name = req_str(f.value, "head.name must be string")?
+                has_name = true
+            } else if f.key_eq("size_bytes") {
+                doc.size_bytes = req_u64(f.value, "head.size_bytes must be integer")?
+                has_size_bytes = true
+            } else if f.key_eq("chunk_bytes") {
+                chunk_bytes_raw = req_u64(f.value, "head.chunk_bytes must be integer")?
+                has_chunk_bytes = true
+            } else if f.key_eq("epoch") {
+                doc.epoch = req_u64(f.value, "head.epoch must be integer")?
+                has_epoch = true
+            } else if f.key_eq("rev") {
+                doc.rev = req_u64(f.value, "head.rev must be integer")?
+                has_rev = true
+            } else if f.key_eq("data_rev") {
+                doc.data_rev = req_u64(f.value, "head.data_rev must be integer")?
+                has_data_rev = true
+            } else if f.key_eq("commit_id") {
+                doc.commit_id = req_str(f.value, "head.commit_id must be string")?
+                has_commit_id = true
+            } else if f.key_eq("holder") {
+                doc.holder = req_str(f.value, "head.holder must be string")?
+                has_holder = true
+            } else if f.key_eq("lease_ttl_ms") {
+                doc.lease_ttl_ms = req_u64(f.value, "head.lease_ttl_ms must be integer")?
+                has_lease_ttl_ms = true
+            } else if f.key_eq("base_root") {
+                doc.base_root = req_str(f.value, "head.base_root must be string")?
+                has_base_root = true
+            } else if f.key_eq("base_wal_seq") {
+                doc.base_wal_seq = req_u64(f.value, "head.base_wal_seq must be integer")?
+                has_base_wal_seq = true
+            } else if f.key_eq("wal_epoch") {
+                doc.wal_epoch = req_u64(f.value, "head.wal_epoch must be integer")?
+                has_wal_epoch = true
+            } else if f.key_eq("wal_seq") {
+                doc.wal_seq = req_u64(f.value, "head.wal_seq must be integer")?
+                has_wal_seq = true
+            } else if f.key_eq("wal_tail") {
+                doc.wal_tail = decode_wal_tail(f.value)?
+                has_wal_tail = true
+            } else if f.key_eq("next_chunk_seq") {
+                doc.next_chunk_seq = req_u64(f.value, "head.next_chunk_seq must be integer")?
+                has_next_chunk_seq = true
+            } else if f.key_eq("created_ms") {
+                doc.created_ms = req_u64(f.value, "head.created_ms must be integer")?
+                has_created_ms = true
+            } else if f.key_eq("parent_snapshot") {
+                doc.parent_snapshot = req_str(f.value, "head.parent_snapshot must be string")?
+                has_parent_snapshot = true
+            }
+        }
+        if !has_format || doc.format != FORMAT_VERSION {
+            fail bad_json("missing or invalid head.format")
+        }
+        if !has_state || !has_commit_id {
+            fail bad_json("missing required HeadDoc field")
+        }
+        if doc.state == "aborted" {
+            return doc
+        }
+        if doc.state != "staging" && doc.state != "active" && doc.state != "deleted" {
+            fail bad_json("invalid head.state")
+        }
+        if !has_uuid || !has_name || !has_size_bytes || !has_chunk_bytes
+            || !has_epoch || !has_rev || !has_data_rev || !has_holder
+            || !has_lease_ttl_ms || !has_base_root || !has_base_wal_seq
+            || !has_wal_epoch || !has_wal_seq || !has_wal_tail
+            || !has_next_chunk_seq || !has_created_ms || !has_parent_snapshot {
+            fail bad_json("missing required HeadDoc field")
+        }
+        doc.chunk_bytes = checked_chunk_bytes_u64(chunk_bytes_raw)?
+        if !is_hex_lower(doc.uuid, 32) {
+            fail bad_json("head.uuid must be 32 lowercase hex chars")
+        }
+        if !valid_name(doc.name) {
+            fail bad_json("invalid head.name")
+        }
+        validate_wal_tail(doc.wal_tail.view_of(), EIO)?
+        if doc.state == "staging" || doc.state == "active" {
+            let _ = validate_volume_size_eio(doc.size_bytes, doc.chunk_bytes)?
+            if doc.holder != "" && !valid_lease_ttl(doc.lease_ttl_ms) {
+                fail bad_json("invalid head.lease_ttl_ms for held volume")
+            }
+            validate_head_wal_bounds(doc.state, doc.base_wal_seq, doc.wal_seq, doc.wal_tail.view_of(), EIO)?
+        }
+        doc
+    } catch {
+        std.json.Bad { .. } => fail bad_json("malformed HeadDoc json"),
+        _ => ?,
+    }
+}
+
+/// Encodes `SnapDoc` as JSON bytes.
+pub fn encode_snap_doc(doc: SnapDoc) -> Vec<u8> fails { BlkErr } {
+    if doc.state == "aborted" {
+        let out = std.bytes.Bytes.with_capacity(128)
+        out.push_str("{")
+        push_kv_u64(mut out, false, "format", FORMAT_VERSION.to_u64())
+        push_kv_u64(mut out, true, "gen", doc.gen)
+        push_kv_str(mut out, true, "state", "aborted")
+        push_kv_str(mut out, true, "commit_id", doc.commit_id)
+        out.push_str("}")
+        return std.bytes.Bytes.into_vec(move out)
+    }
+    validate_wal_tail(doc.wal_tail.view_of(), EINVAL)?
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str("{")
+    push_kv_u64(mut out, false, "format", doc.format.to_u64())
+    push_kv_u64(mut out, true, "gen", doc.gen)
+    push_kv_str(mut out, true, "state", doc.state)
+    push_kv_str(mut out, true, "snap_name", doc.snap_name)
+    push_kv_str(mut out, true, "vol_uuid", doc.vol_uuid)
+    push_kv_str(mut out, true, "vol_name", doc.vol_name)
+    push_kv_u64(mut out, true, "size_bytes", doc.size_bytes)
+    push_kv_u64(mut out, true, "chunk_bytes", doc.chunk_bytes.to_u64())
+    push_kv_str(mut out, true, "base_root", doc.base_root)
+    push_kv_u64(mut out, true, "wal_epoch", doc.wal_epoch)
+    out.push_str(",\"wal_tail\":")
+    push_wal_tail(mut out, doc.wal_tail.view_of())
+    push_kv_str(mut out, true, "commit_id", doc.commit_id)
+    push_kv_u64(mut out, true, "created_ms", doc.created_ms)
+    out.push_str("}")
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Strictly decodes `SnapDoc`, accepting minimal `"aborted"` tombstones.
+pub fn decode_snap_doc(body: [u8]) -> SnapDoc fails { BlkErr } {
+    try {
+        let c = std.json.Cursor.new(body)
+        let doc = SnapDoc {
+            format: 0, gen: 0, state: "", snap_name: "", vol_uuid: "", vol_name: "",
+            size_bytes: 0, chunk_bytes: 0, base_root: "", wal_epoch: 0, wal_tail: [],
+            commit_id: "", created_ms: 0,
+        }
+        let has_format = false
+        let has_gen = false
+        let has_state = false
+        let has_snap_name = false
+        let has_vol_uuid = false
+        let has_vol_name = false
+        let has_size_bytes = false
+        let has_chunk_bytes = false
+        let chunk_bytes_raw: u64 = 0
+        let has_base_root = false
+        let has_wal_epoch = false
+        let has_wal_tail = false
+        let has_commit_id = false
+        let has_created_ms = false
+        while c.next_field()? is .Some(f) {
+            if f.key_eq("format") {
+                let v = req_u64(f.value, "snap.format must be integer")?
+                if v != FORMAT_VERSION.to_u64() { fail bad_json("unsupported snap.format") }
+                doc.format = v.to_u32()
+                has_format = true
+            } else if f.key_eq("gen") {
+                doc.gen = req_u64(f.value, "snap.gen must be integer")?
+                has_gen = true
+            } else if f.key_eq("state") {
+                doc.state = req_str(f.value, "snap.state must be string")?
+                has_state = true
+            } else if f.key_eq("snap_name") {
+                doc.snap_name = req_str(f.value, "snap.snap_name must be string")?
+                has_snap_name = true
+            } else if f.key_eq("vol_uuid") {
+                doc.vol_uuid = req_str(f.value, "snap.vol_uuid must be string")?
+                has_vol_uuid = true
+            } else if f.key_eq("vol_name") {
+                doc.vol_name = req_str(f.value, "snap.vol_name must be string")?
+                has_vol_name = true
+            } else if f.key_eq("size_bytes") {
+                doc.size_bytes = req_u64(f.value, "snap.size_bytes must be integer")?
+                has_size_bytes = true
+            } else if f.key_eq("chunk_bytes") {
+                chunk_bytes_raw = req_u64(f.value, "snap.chunk_bytes must be integer")?
+                has_chunk_bytes = true
+            } else if f.key_eq("base_root") {
+                doc.base_root = req_str(f.value, "snap.base_root must be string")?
+                has_base_root = true
+            } else if f.key_eq("wal_epoch") {
+                doc.wal_epoch = req_u64(f.value, "snap.wal_epoch must be integer")?
+                has_wal_epoch = true
+            } else if f.key_eq("wal_tail") {
+                doc.wal_tail = decode_wal_tail(f.value)?
+                has_wal_tail = true
+            } else if f.key_eq("commit_id") {
+                doc.commit_id = req_str(f.value, "snap.commit_id must be string")?
+                has_commit_id = true
+            } else if f.key_eq("created_ms") {
+                doc.created_ms = req_u64(f.value, "snap.created_ms must be integer")?
+                has_created_ms = true
+            }
+        }
+        if !has_format || doc.format != FORMAT_VERSION {
+            fail bad_json("missing or invalid snap.format")
+        }
+        if !has_gen || doc.gen < 1 || !has_state || !has_commit_id {
+            fail bad_json("missing required SnapDoc field")
+        }
+        if doc.state == "aborted" {
+            return doc
+        }
+        if doc.state != "active" && doc.state != "deleted" {
+            fail bad_json("invalid snap.state")
+        }
+        if !has_snap_name || !has_vol_uuid || !has_vol_name || !has_size_bytes
+            || !has_chunk_bytes || !has_base_root || !has_wal_epoch
+            || !has_wal_tail || !has_created_ms {
+            fail bad_json("missing required SnapDoc field")
+        }
+        doc.chunk_bytes = checked_chunk_bytes_u64(chunk_bytes_raw)?
+        if !valid_name(doc.snap_name) {
+            fail bad_json("invalid snap.snap_name")
+        }
+        if !is_hex_lower(doc.vol_uuid, 32) {
+            fail bad_json("snap.vol_uuid must be 32 lowercase hex chars")
+        }
+        validate_wal_tail(doc.wal_tail.view_of(), EIO)?
+        if doc.state == "active" {
+            let _ = validate_volume_size_eio(doc.size_bytes, doc.chunk_bytes)?
+        }
+        doc
+    } catch {
+        std.json.Bad { .. } => fail bad_json("malformed SnapDoc json"),
+        _ => ?,
+    }
+}
+
+/// Encodes `PinDoc` as JSON bytes.
+pub fn encode_pin_doc(doc: PinDoc) -> Vec<u8> fails { BlkErr } {
+    if doc.state == "aborted" {
+        let out = std.bytes.Bytes.with_capacity(128)
+        out.push_str("{")
+        push_kv_u64(mut out, false, "format", FORMAT_VERSION.to_u64())
+        push_kv_str(mut out, true, "state", "aborted")
+        push_kv_str(mut out, true, "commit_id", doc.commit_id)
+        out.push_str("}")
+        return std.bytes.Bytes.into_vec(move out)
+    }
+    validate_wal_tail(doc.wal_tail.view_of(), EINVAL)?
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str("{")
+    push_kv_u64(mut out, false, "format", doc.format.to_u64())
+    push_kv_str(mut out, true, "state", doc.state)
+    push_kv_str(mut out, true, "pin_id", doc.pin_id)
+    push_kv_str(mut out, true, "commit_id", doc.commit_id)
+    push_kv_str(mut out, true, "holder", doc.holder)
+    push_kv_str(mut out, true, "vol_uuid", doc.vol_uuid)
+    push_kv_str(mut out, true, "snap_name", doc.snap_name)
+    push_kv_u64(mut out, true, "size_bytes", doc.size_bytes)
+    push_kv_u64(mut out, true, "chunk_bytes", doc.chunk_bytes.to_u64())
+    push_kv_str(mut out, true, "base_root", doc.base_root)
+    push_kv_u64(mut out, true, "wal_epoch", doc.wal_epoch)
+    out.push_str(",\"wal_tail\":")
+    push_wal_tail(mut out, doc.wal_tail.view_of())
+    push_kv_u64(mut out, true, "created_ms", doc.created_ms)
+    out.push_str("}")
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Strictly decodes `PinDoc`, accepting minimal `"aborted"` tombstones.
+pub fn decode_pin_doc(body: [u8]) -> PinDoc fails { BlkErr } {
+    try {
+        let c = std.json.Cursor.new(body)
+        let doc = PinDoc {
+            format: 0, state: "", pin_id: "", commit_id: "", holder: "",
+            vol_uuid: "", snap_name: "", size_bytes: 0, chunk_bytes: 0,
+            base_root: "", wal_epoch: 0, wal_tail: [], created_ms: 0,
+        }
+        let has_format = false
+        let has_state = false
+        let has_pin_id = false
+        let has_commit_id = false
+        let has_holder = false
+        let has_vol_uuid = false
+        let has_snap_name = false
+        let has_size_bytes = false
+        let has_chunk_bytes = false
+        let chunk_bytes_raw: u64 = 0
+        let has_base_root = false
+        let has_wal_epoch = false
+        let has_wal_tail = false
+        let has_created_ms = false
+        while c.next_field()? is .Some(f) {
+            if f.key_eq("format") {
+                let v = req_u64(f.value, "pin.format must be integer")?
+                if v != FORMAT_VERSION.to_u64() { fail bad_json("unsupported pin.format") }
+                doc.format = v.to_u32()
+                has_format = true
+            } else if f.key_eq("state") {
+                doc.state = req_str(f.value, "pin.state must be string")?
+                has_state = true
+            } else if f.key_eq("pin_id") {
+                doc.pin_id = req_str(f.value, "pin.pin_id must be string")?
+                has_pin_id = true
+            } else if f.key_eq("commit_id") {
+                doc.commit_id = req_str(f.value, "pin.commit_id must be string")?
+                has_commit_id = true
+            } else if f.key_eq("holder") {
+                doc.holder = req_str(f.value, "pin.holder must be string")?
+                has_holder = true
+            } else if f.key_eq("vol_uuid") {
+                doc.vol_uuid = req_str(f.value, "pin.vol_uuid must be string")?
+                has_vol_uuid = true
+            } else if f.key_eq("snap_name") {
+                doc.snap_name = req_str(f.value, "pin.snap_name must be string")?
+                has_snap_name = true
+            } else if f.key_eq("size_bytes") {
+                doc.size_bytes = req_u64(f.value, "pin.size_bytes must be integer")?
+                has_size_bytes = true
+            } else if f.key_eq("chunk_bytes") {
+                chunk_bytes_raw = req_u64(f.value, "pin.chunk_bytes must be integer")?
+                has_chunk_bytes = true
+            } else if f.key_eq("base_root") {
+                doc.base_root = req_str(f.value, "pin.base_root must be string")?
+                has_base_root = true
+            } else if f.key_eq("wal_epoch") {
+                doc.wal_epoch = req_u64(f.value, "pin.wal_epoch must be integer")?
+                has_wal_epoch = true
+            } else if f.key_eq("wal_tail") {
+                doc.wal_tail = decode_wal_tail(f.value)?
+                has_wal_tail = true
+            } else if f.key_eq("created_ms") {
+                doc.created_ms = req_u64(f.value, "pin.created_ms must be integer")?
+                has_created_ms = true
+            }
+        }
+        if !has_format || doc.format != FORMAT_VERSION {
+            fail bad_json("missing or invalid pin.format")
+        }
+        if !has_state || !has_commit_id {
+            fail bad_json("missing required PinDoc field")
+        }
+        if doc.state == "aborted" {
+            return doc
+        }
+        if doc.state != "active" && doc.state != "released" {
+            fail bad_json("invalid pin.state")
+        }
+        if !has_pin_id || !has_holder || !has_vol_uuid || !has_snap_name
+            || !has_size_bytes || !has_chunk_bytes || !has_base_root
+            || !has_wal_epoch || !has_wal_tail || !has_created_ms {
+            fail bad_json("missing required PinDoc field")
+        }
+        doc.chunk_bytes = checked_chunk_bytes_u64(chunk_bytes_raw)?
+        if !is_hex_lower(doc.pin_id, 32) {
+            fail bad_json("pin.pin_id must be 32 lowercase hex chars")
+        }
+        if !is_hex_lower(doc.vol_uuid, 32) {
+            fail bad_json("pin.vol_uuid must be 32 lowercase hex chars")
+        }
+        validate_wal_tail(doc.wal_tail.view_of(), EIO)?
+        if doc.state == "active" {
+            let _ = validate_volume_size_eio(doc.size_bytes, doc.chunk_bytes)?
+        }
+        doc
+    } catch {
+        std.json.Bad { .. } => fail bad_json("malformed PinDoc json"),
+        _ => ?,
+    }
+}

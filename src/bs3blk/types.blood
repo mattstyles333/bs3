@@ -1,0 +1,314 @@
+namespace bs3blk
+
+/// Linux errno constants returned by `bs3blk` operations.
+pub const ENOENT: i32 = 2
+pub const EIO: i32 = 5
+pub const EBUSY: i32 = 16
+pub const EEXIST: i32 = 17
+pub const EINVAL: i32 = 22
+pub const EROFS: i32 = 30
+
+/// Format version, geometry, transport, and lease constants.
+pub const FORMAT_VERSION: u32 = 1
+pub const SECTOR_BYTES: u64 = 512
+pub const MIN_ALIGN_BYTES: u64 = 4_096
+
+pub const CHUNK_64K: u32 = 65_536
+pub const CHUNK_256K: u32 = 262_144
+pub const CHUNK_1M: u32 = 1_048_576
+
+pub const SHARD_CHUNKS: u64 = 16_384
+pub const MAX_SHARDS: u64 = 4_096
+pub const MAX_CHUNKS: u64 = 67_108_864
+
+pub const MAX_WAL_TAIL: u64 = 64
+pub const HEAD_MAX_BYTES: u64 = 4_096
+pub const MAX_DIRTY_ENTRIES: u64 = 32_768
+pub const MAX_WAL_ENTRIES: u64 = 32_768
+pub const MAX_RECOVERY_DIRTY_ENTRIES: u64 = 65_536
+
+pub const MAX_RESP_BYTES: u64 = 16_777_216
+
+pub const MIN_LEASE_TTL_MS: u64 = 15_000
+pub const DEFAULT_LEASE_TTL_MS: u64 = 30_000
+pub const MAX_LEASE_TTL_MS: u64 = 120_000
+
+pub const COMPLETION_GUARD_MS: u64 = 500
+pub const HEAD_HTTP_TIMEOUT_MS: u64 = 3_000
+pub const DATA_HTTP_TIMEOUT_MS: u64 = 8_000
+
+/// Fault carried by all `bs3blk` operations.
+@derive(std.Show)
+pub struct BlkErr {
+    pub errno: i32
+    pub msg: str
+}
+
+/// Foreign clock shim in `c/boottime.c`.
+pub shareable extern service BootClock {
+    fn boottime_ms() -> u64 = "bs3_boottime_ms"
+}
+
+/// Monotonic milliseconds since boot (`CLOCK_BOOTTIME`). Fails `EIO` if C returns `0`.
+pub fn boottime_ms() -> u64 needs { bs3blk.BootClock } fails { BlkErr } {
+    let ms = BootClock.boottime_ms()
+    if ms == 0 {
+        fail BlkErr { errno: EIO, msg: "clock_gettime failed" }
+    }
+    ms
+}
+
+/// Drift-derived lease safety margin: `max(5_000, ttl_ms / 5)`.
+pub fn safety_margin_ms(ttl_ms: u64) -> u64 {
+    let frac = ttl_ms / 5
+    if frac > 5_000 { frac } else { 5_000 }
+}
+
+/// Drift-derived takeover observation guard: `max(2_000, ttl_ms / 15)`.
+pub fn takeover_guard_ms(ttl_ms: u64) -> u64 {
+    let frac = ttl_ms / 15
+    if frac > 2_000 { frac } else { 2_000 }
+}
+
+/// Lease renewal cadence: `ttl_ms / 3`.
+pub fn renew_interval_ms(ttl_ms: u64) -> u64 {
+    ttl_ms / 3
+}
+
+pub fn valid_chunk_bytes(n: u32) -> bool {
+    n == CHUNK_64K || n == CHUNK_256K || n == CHUNK_1M
+}
+
+pub fn valid_lease_ttl(ms: u64) -> bool {
+    ms >= MIN_LEASE_TTL_MS && ms <= MAX_LEASE_TTL_MS
+}
+
+/// Validates volume size and chunk size, returning the chunk count.
+/// Checks `valid_chunk_bytes`, `size_bytes >= chunk_bytes`, 4 KiB alignment,
+/// and overflow-safe chunk count `<= MAX_CHUNKS`.
+pub fn validate_volume_size(size_bytes: u64, chunk_bytes: u32) -> u64 fails { BlkErr } {
+    if !valid_chunk_bytes(chunk_bytes) {
+        fail BlkErr { errno: EINVAL, msg: "invalid chunk_bytes" }
+    }
+    let cb = chunk_bytes.to_u64()
+    if size_bytes < cb {
+        fail BlkErr { errno: EINVAL, msg: "size_bytes smaller than chunk_bytes" }
+    }
+    if size_bytes % MIN_ALIGN_BYTES != 0 {
+        fail BlkErr { errno: EINVAL, msg: "size_bytes not 4096-byte aligned" }
+    }
+    // Overflow-safe ceiling division: (size_bytes - 1) / cb + 1
+    let chunks = (size_bytes - 1) / cb + 1
+    if chunks > MAX_CHUNKS {
+        fail BlkErr { errno: EINVAL, msg: "volume exceeds MAX_CHUNKS" }
+    }
+    chunks
+}
+
+/// Validates decoded volume geometry, mapping any failure to `EIO`.
+pub fn validate_volume_size_eio(size_bytes: u64, chunk_bytes: u32) -> u64 fails { BlkErr } {
+    try {
+        validate_volume_size(size_bytes, chunk_bytes)?
+    } catch {
+        BlkErr { msg, .. } => fail BlkErr { errno: EIO, msg },
+    }
+}
+
+/// Validates a block I/O range against volume size and 512-byte sector alignment.
+pub fn validate_io_range(size_bytes: u64, off: u64, len: u64) fails { BlkErr } {
+    if off % SECTOR_BYTES != 0 || len % SECTOR_BYTES != 0 {
+        fail BlkErr { errno: EINVAL, msg: "I/O offset or length not 512-byte aligned" }
+    }
+    if off > size_bytes || len > size_bytes - off {
+        fail BlkErr { errno: EINVAL, msg: "I/O range out of bounds" }
+    }
+}
+
+/// Number of shards covering `chunk_count` chunks.
+pub fn shard_count_for(chunk_count: u64) -> u64 {
+    if chunk_count == 0 { return 0 }
+    (chunk_count - 1) / SHARD_CHUNKS + 1
+}
+
+/// Validates volume / snapshot names: 1..=64 chars of `[a-zA-Z0-9._-]`, not `.` or `..`.
+pub fn valid_name(s: str) -> bool {
+    let n = s.len()
+    if n == 0 || n > 64 { return false }
+    if s == "." || s == ".." { return false }
+    let i: u64 = 0
+    while i < n {
+        let c = s.byte(i)
+        let ok = (c >= 97 && c <= 122)      // a-z
+            || (c >= 65 && c <= 90)         // A-Z
+            || (c >= 48 && c <= 57)         // 0-9
+            || c == 46 || c == 95 || c == 45 // . _ -
+        if !ok { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn hex_digit_lower(v: u64) -> u8 {
+    let d = (v & 15).to_u8()
+    if d < 10 { 48 + d } else { 87 + d }
+}
+
+priv fn parse_hex_nibble(c: u8) -> Option<u64> {
+    if c >= 48 && c <= 57 { return .Some((c - 48).to_u64()) }
+    if c >= 97 && c <= 102 { return .Some((c - 87).to_u64()) }
+    .None
+}
+
+/// True iff `s` has exact length `exact_len` and contains only lowercase hex `[0-9a-f]`.
+pub fn is_hex_lower(s: str, exact_len: u64) -> bool {
+    let n = s.len()
+    if n != exact_len { return false }
+    let i: u64 = 0
+    while i < n {
+        if parse_hex_nibble(s.byte(i)) is .None { return false }
+        i += 1
+    }
+    true
+}
+
+/// Formats a `u64` as exactly 16 lowercase hex characters.
+pub fn u64_to_hex16(v: u64) -> str {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < 16 {
+        let shift = (60 - i * 4)
+        out.push(hex_digit_lower(v >> shift))
+        i += 1
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Parses exactly 16 lowercase hex characters into a `u64`.
+pub fn hex16_to_u64(s: str) -> u64 fails { BlkErr } {
+    if s.len() != 16 {
+        fail BlkErr { errno: EINVAL, msg: "expected 16 lowercase hex chars" }
+    }
+    let val: u64 = 0
+    let i: u64 = 0
+    while i < 16 {
+        let .Some(n) = parse_hex_nibble(s.byte(i)) else {
+            fail BlkErr { errno: EINVAL, msg: "invalid lowercase hex char" }
+        }
+        val = (val << 4) | n
+        i += 1
+    }
+    val
+}
+
+/// 128-bit volume/owner identifier.
+@derive(Copy, Eq, Show)
+pub struct Uuid128 {
+    pub hi: u64
+    pub lo: u64
+}
+
+pub fn Uuid128.is_zero(u: Uuid128) -> bool {
+    u.hi == 0 && u.lo == 0
+}
+
+pub fn Uuid128.to_hex(u: Uuid128) -> str {
+    let h = u64_to_hex16(u.hi)
+    let l = u64_to_hex16(u.lo)
+    "$h$l"
+}
+
+pub fn Uuid128.from_hex(s: str) -> Uuid128 fails { BlkErr } {
+    if s.len() != 32 {
+        fail BlkErr { errno: EINVAL, msg: "expected 32 lowercase hex chars for Uuid128" }
+    }
+    let hi = hex16_to_u64(s[0..16])?
+    let lo = hex16_to_u64(s[16..32])?
+    Uuid128 { hi, lo }
+}
+
+/// Globally unique immutable chunk identifier. All-zero is the TRIM/zero sentinel in WAL entries.
+@derive(Copy, Eq, Show)
+pub struct ChunkId {
+    pub owner: Uuid128
+    pub epoch: u64
+    pub seq: u64
+    pub uid: u64
+}
+
+pub fn ChunkId.zero() -> ChunkId {
+    ChunkId { owner: Uuid128 { hi: 0, lo: 0 }, epoch: 0, seq: 0, uid: 0 }
+}
+
+pub fn ChunkId.is_zero(c: ChunkId) -> bool {
+    c.owner.is_zero() && c.epoch == 0 && c.seq == 0 && c.uid == 0
+}
+
+pub fn ChunkId.key(c: ChunkId, prefix: str) -> str {
+    let oh = c.owner.to_hex()
+    let uh = u64_to_hex16(c.uid)
+    "${prefix}chunks/${oh}/${c.epoch}-${c.seq}-${uh}.blk"
+}
+
+/// Reference to an immutable shard page (`.shd`).
+@derive(Copy, Eq, Show)
+pub struct ShardRef {
+    pub shard_idx: u32
+    pub owner: Uuid128
+    pub epoch: u64
+    pub rev: u64
+    pub uid: u64
+}
+
+pub fn ShardRef.key(s: ShardRef, prefix: str) -> str {
+    let oh = s.owner.to_hex()
+    let uh = u64_to_hex16(s.uid)
+    "${prefix}shards/${oh}/${s.epoch}-${s.rev}-${s.shard_idx}-${uh}.shd"
+}
+
+/// Reference to an immutable WAL delta (`.wal`).
+@derive(Copy, Eq, Show)
+pub struct WalRef {
+    pub seq: u64
+    pub uid: u64
+}
+
+pub fn WalRef.key(w: WalRef, prefix: str, vol_uuid: Uuid128, wal_epoch: u64) -> str {
+    let vh = vol_uuid.to_hex()
+    let uh = u64_to_hex16(w.uid)
+    "${prefix}wals/${vh}/${wal_epoch}-${w.seq}-${uh}.wal"
+}
+
+/// Object key constructors under `<prefix>` (caller includes trailing `/` if non-empty).
+pub fn root_doc_key(prefix: str) -> str {
+    "${prefix}root.json"
+}
+
+pub fn name_doc_key(prefix: str, name: str) -> str {
+    "${prefix}names/${name}.json"
+}
+
+pub fn head_doc_key(prefix: str, vol_uuid: Uuid128) -> str {
+    let vh = vol_uuid.to_hex()
+    "${prefix}volumes/${vh}/head.json"
+}
+
+pub fn snap_doc_key(prefix: str, vol_uuid: Uuid128, snap_name: str) -> str {
+    let vh = vol_uuid.to_hex()
+    "${prefix}snapshots/${vh}/${snap_name}.json"
+}
+
+pub fn snap_pin_key(prefix: str, vol_uuid: Uuid128, snap_name: str, pin_id: str) -> str {
+    let vh = vol_uuid.to_hex()
+    "${prefix}snap_pins/${vh}/${snap_name}/${pin_id}.json"
+}
+
+pub fn ro_pin_key(prefix: str, vol_uuid: Uuid128, pin_id: str) -> str {
+    let vh = vol_uuid.to_hex()
+    "${prefix}ro_pins/${vh}/${pin_id}.json"
+}
+
+pub fn root_map_key(prefix: str, owner: Uuid128, epoch: u64, rev: u64, uid: u64) -> str {
+    let oh = owner.to_hex()
+    let uh = u64_to_hex16(uid)
+    "${prefix}roots/${oh}/${epoch}-${rev}-${uh}.root"
+}
