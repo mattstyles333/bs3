@@ -71,9 +71,10 @@ const H2_PREFACE: [u8; 24] = [
 ]
 
 // Transient Linux errno values from accept4(2) that should retry instead of exiting the accept loop.
-const ERRNO_ECONNABORTED: i32 = 103
+const ERRNO_EINTR: i32 = 4
 const ERRNO_EAGAIN: i32 = 11
 const ERRNO_EPROTO: i32 = 71
+const ERRNO_ECONNABORTED: i32 = 103
 
 /// Reply returned by a unary gRPC handler.
 pub struct GrpcReply {
@@ -99,6 +100,7 @@ pub shareable service GrpcHandler {
 pub shareable extern service UnixSock {
     fn listen(@ptr path: [u8], path_len: u64, mode: i32) -> i32 fails { std.os.Errno } = "bs3_csi_unix_listen"
     fn accept(listen_fd: i32) -> i32 fails { std.os.Errno } = "bs3_csi_unix_accept"
+    fn accept_timeout(listen_fd: i32, timeout_ms: i32) -> i32 fails { std.os.Errno } = "bs3_csi_unix_accept_timeout"
     fn unlink(@ptr path: [u8], path_len: u64) -> i32 fails { std.os.Errno } = "bs3_csi_unix_unlink"
     fn recv_some(fd: i32, @ptr mut buf: [u8], len: u64) -> i64 fails { std.os.Errno } = "bs3_csi_recv_some"
     fn send_all(fd: i32, @ptr buf: [u8], len: u64) -> i32 fails { std.os.Errno } = "bs3_csi_send_all"
@@ -1565,7 +1567,7 @@ priv fn close_quiet(fd: i32) needs { UnixSock, std.sys.Stdio } {
 }
 
 priv fn is_transient_accept_errno(code: i32) -> bool {
-    code == ERRNO_EAGAIN || code == ERRNO_ECONNABORTED || code == ERRNO_EPROTO
+    code == ERRNO_EINTR || code == ERRNO_EAGAIN || code == ERRNO_ECONNABORTED || code == ERRNO_EPROTO
 }
 
 /// Binds a Unix domain socket and serves HTTP/2 (h2c) unary gRPC requests using default config.
@@ -1586,6 +1588,7 @@ pub fn serve_unix_with(sock_path: str, cfg: H2Config) -> u8 needs { GrpcHandler,
     }
     let worker_count = std.num.min(std.num.max(cfg.workers, 1), 64)
     let conns = std.sync.Channel.new<i32>(worker_count * 2)
+    let exit_code: u8 = 0
     scope {
         let pool = fork {
             std.tasks.parallel_for(worker_count) { _w =>
@@ -1618,6 +1621,8 @@ pub fn serve_unix_with(sock_path: str, cfg: H2Config) -> u8 needs { GrpcHandler,
                     if is_transient_accept_errno(code) {
                         continue()
                     }
+                    std.sys.Stdio.eprintln("csi: accept failed: errno $code")
+                    exit_code = 1
                     break
                 }
             }
@@ -1630,5 +1635,78 @@ pub fn serve_unix_with(sock_path: str, cfg: H2Config) -> u8 needs { GrpcHandler,
     std.sync.Channel.release(move conns)
     close_quiet(listen_fd)
     try { let _ = UnixSock.unlink(path_view, path_view.len())? } catch { std.os.Errno { code } => std.sys.Stdio.eprintln("csi: unlink $sock_path: errno $code") }
-    0
+    exit_code
+}
+
+priv fn csi_stop_requested(stop: std.sync.Shared<std.sync.Atomic<bool>>) -> bool {
+    std.sync.Shared.with(stop) { a => a.load(.Acquire) }
+}
+
+/// Binds a Unix domain socket and serves concurrent HTTP/2 (h2c) unary gRPC connections
+/// until `stop` is set, polling every 100 ms, then draining workers, closing the listener
+/// and unlinking the socket before returning 0.
+pub fn serve_unix_stoppable(
+    sock_path: str,
+    cfg: H2Config,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+) -> u8 needs { GrpcHandler, UnixSock, std.tasks.Tasks, std.sys.Stdio } {
+    let path_bytes = std.bytes.of_str(sock_path)
+    let path_view = path_bytes.view_of()
+    let listen_fd = match try UnixSock.listen(path_view, path_view.len(), cfg.sock_mode) {
+        .Ok(fd) => fd,
+        .Err(std.os.Errno { code }) => {
+            std.sys.Stdio.eprintln("csi: cannot listen on $sock_path: errno $code")
+            return 1
+        }
+    }
+    let worker_count = std.num.min(std.num.max(cfg.workers, 1), 64)
+    let conns = std.sync.Channel.new<i32>(worker_count * 2)
+    let exit_code: u8 = 0
+    scope {
+        let pool = fork {
+            std.tasks.parallel_for(worker_count) { _w =>
+                loop {
+                    match try std.sync.Channel.recv(conns) {
+                        .Ok(cfd) => {
+                            if cfd < 0 {
+                                break
+                            }
+                            serve_conn_with(cfd, cfg)
+                            close_quiet(cfd)
+                        }
+                        .Err(_) => break,
+                    }
+                }
+            }
+        }
+        let listening = true
+        while listening && !csi_stop_requested(stop) {
+            match try UnixSock.accept_timeout(listen_fd, 100) {
+                .Ok(cfd) => {
+                    if cfd < 0 {
+                        listening = false
+                    } else if std.sync.Channel.send(conns, cfd) is .Err(_) {
+                        close_quiet(cfd)
+                        listening = false
+                    }
+                }
+                .Err(std.os.Errno { code }) => {
+                    if is_transient_accept_errno(code) {
+                        continue()
+                    }
+                    std.sys.Stdio.eprintln("csi: accept failed: errno $code")
+                    exit_code = 1
+                    listening = false
+                }
+            }
+        }
+        for _ in 0..worker_count {
+            let _ = std.sync.Channel.send(conns, -1)
+        }
+        std.tasks.Task.join_ok(move pool)
+    }
+    std.sync.Channel.release(move conns)
+    close_quiet(listen_fd)
+    try { let _ = UnixSock.unlink(path_view, path_view.len())? } catch { std.os.Errno { code } => std.sys.Stdio.eprintln("csi: unlink $sock_path: errno $code") }
+    exit_code
 }

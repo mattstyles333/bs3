@@ -1003,6 +1003,19 @@ priv const MAX_BACKEND_WORKERS: u64 = 32
 /// Returns the kernel-assigned device id after a clean stop; fails with `UblkErr` otherwise.
 /// All configuration and parameter validation happen before `/dev/ublk-control` is opened.
 pub fn attach_and_run(cfg: DriverConfig, stop: Shared<Atomic<bool>>) -> i32 needs { BlockBackend, UblkSys, std.sys.Threads, std.sys.Clock, std.tasks.Tasks } fails { UblkErr } {
+    let attached_id = Shared.new_atomic<i32>(-1)
+    defer Shared.release_atomic(move attached_id)
+    attach_and_run_with_id(cfg, stop, attached_id)?
+}
+
+/// Like `attach_and_run`, also publishing the kernel-assigned device id into `attached_id`
+/// (`.Release`) right after `START_DEV` succeeds.
+pub fn attach_and_run_with_id(
+    cfg: DriverConfig,
+    stop: Shared<Atomic<bool>>,
+    attached_id: Shared<Atomic<i32>>,
+) -> i32 needs { BlockBackend, UblkSys, std.sys.Threads, std.sys.Clock, std.tasks.Tasks } fails { UblkErr } {
+    Shared.with(attached_id) { a => a.store(-1, .Release) }
     match validate_config(cfg) {
         .Some(e) => fail e,
         .None => {}
@@ -1106,7 +1119,7 @@ pub fn attach_and_run(cfg: DriverConfig, stop: Shared<Atomic<bool>>) -> i32 need
                 backend_worker(req_ch)
             }
         }
-        outcome = drive_attached(move ctrl, dev_id, stop, move dev_s, move state_s, move threads, spawn_failed, actual_queues)
+        outcome = drive_attached(move ctrl, dev_id, stop, move dev_s, move state_s, move threads, spawn_failed, actual_queues, attached_id)
         // All queue threads have exited and released their sinks: release ours to close `req_ch`
         // so the backend workers drain any leftovers and exit, then join them.
         std.sync.Sink.release(move controller_req_sink)
@@ -1137,6 +1150,7 @@ priv fn drive_attached(
     move threads: Vec<std.sys.Thread<()>>,
     spawn_failed: bool,
     actual_queues: u16,
+    attached_id: Shared<Atomic<i32>>,
 ) -> std.Result<i32, UblkErr> needs { UblkSys, std.sys.Threads, std.sys.Clock } {
     if spawn_failed {
         Shared.with_mutex(state_s) { mut st => {
@@ -1226,6 +1240,7 @@ priv fn drive_attached(
         let _ = finish_with_del(move ctrl_after_start, dev_id, move dev_s, move state_s, move threads)
         return .Err(UblkErr { errno: start_errno })
     }
+    Shared.with(attached_id) { a => a.store(dev_id, .Release) }
 
     let result = run_and_finish(move ctrl_after_start, dev_id, stop, move dev_s, move state_s, move threads)
     if result != 0 {

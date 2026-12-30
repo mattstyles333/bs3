@@ -2,6 +2,7 @@
    Zero external C library dependencies. */
 #define _GNU_SOURCE
 #include <errno.h>
+#include <poll.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
@@ -44,7 +45,7 @@ int bs3_csi_unix_listen(const uint8_t *path_bytes, size_t len, int mode) {
         return -1;
     }
 
-    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
     if (fd < 0) {
         return -1;
     }
@@ -83,13 +84,56 @@ int bs3_csi_unix_listen(const uint8_t *path_bytes, size_t len, int mode) {
     return fd;
 }
 
-/* Accepts one connection on `listen_fd`, retrying on EINTR. Returns >= 0 fd or -1. */
+/* Accepts one connection on the non-blocking `listen_fd`, waiting with poll when idle,
+   retrying on EINTR. Returns >= 0 fd or -1. */
 int bs3_csi_unix_accept(int listen_fd) {
-    int conn;
-    do {
-        conn = accept4(listen_fd, NULL, NULL, SOCK_CLOEXEC);
-    } while (conn < 0 && errno == EINTR);
-    return conn;
+    for (;;) {
+        int conn = accept4(listen_fd, NULL, NULL, SOCK_CLOEXEC);
+        if (conn >= 0) {
+            return conn;
+        }
+        if (errno == EINTR) {
+            continue;
+        }
+        if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            struct pollfd pfd;
+            pfd.fd = listen_fd;
+            pfd.events = POLLIN;
+            pfd.revents = 0;
+            int rc = poll(&pfd, 1, -1);
+            if (rc < 0) {
+                if (errno == EINTR) {
+                    continue;
+                }
+                return -1;
+            }
+            continue;
+        }
+        return -1;
+    }
+}
+
+/* Polls the non-blocking `listen_fd` for up to `timeout_ms` and accepts one connection.
+   Returns >= 0 fd, or -1 with errno EAGAIN on timeout, EINTR on signal, or
+   the accept error. */
+int bs3_csi_unix_accept_timeout(int listen_fd, int timeout_ms) {
+    struct pollfd pfd;
+    pfd.fd = listen_fd;
+    pfd.events = POLLIN;
+    pfd.revents = 0;
+    int rc = poll(&pfd, 1, timeout_ms);
+    if (rc < 0) {
+        return -1;
+    }
+    if (rc == 0) {
+        errno = EAGAIN;
+        return -1;
+    }
+    if (!(pfd.revents & (POLLIN | POLLERR | POLLHUP | POLLNVAL))) {
+        errno = EAGAIN;
+        return -1;
+    }
+    return accept4(listen_fd, NULL, NULL, SOCK_CLOEXEC);
 }
 
 /* Unlinks `path` only if it exists and is a socket. */

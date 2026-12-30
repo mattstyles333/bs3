@@ -3,7 +3,7 @@ Package {
     version: "0.1.0"
     entry: "server.main"
     /// For `std.os.Libc` and the system calls in `disk`.
-    ffi: Ffi { symbols: ["getrlimit", "setrlimit"] }
+    ffi: Ffi { symbols: ["getrlimit", "setrlimit", "connect", "waitpid", "getenv", "setenv", "unsetenv"] }
     deps: [
         Dep { name: "base" }
         Dep { name: "wire", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Env, .Stdio, .Tty] }
@@ -30,6 +30,9 @@ Package {
         Dep { name: "fuse", allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Env, .Stdio, .Tty] }
         Dep { name: "bs3fs", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Env, .Stdio, .Tty] }
         Dep { name: "bs3blk", allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Env, .Stdio, .Tty] }
+        Dep { name: "nbd", allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Env, .Stdio, .Tty] }
+        Dep { name: "ublk", allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Env, .Stdio, .Tty] }
+        Dep { name: "csi", allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Env, .Stdio, .Tty] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Env, .Stdio, .Tty] }
         Dep { name: "tls", source: .Blood, caps: [.Fs] }
         Dep { name: "tls.awslc", source: .Blood, allow_ffi: true, caps: [.Fs, .Random] }

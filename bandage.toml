@@ -7,18 +7,18 @@ public_packages = ["bs3blk", "nbd", "ublk", "csi"]
 # Package layers from the top down: each may use only the packages after it.
 # Computed from the workspace dependency graph (including test_deps).
 layers = [
-    "ublk",
     "tools",
     "suite",
     "speed",
     "bench",
-    "nbd",
     "fuzz",
-    "csi",
     "crash_suite",
     "crash",
     "sim",
     "server",
+    "ublk",
+    "nbd",
+    "csi",
     "fuse",
     "replicate",
     "migrate",

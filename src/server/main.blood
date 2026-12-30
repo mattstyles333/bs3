@@ -11,7 +11,20 @@ pub fn main() -> u8 needs { std.sys.Host, std.os.Libc } {
         std.sys.Stdio.eprintln("s0 $RELEASE")
         return 0
     }
-    if !args.is_empty() && args[0] == "block" { return provide { tls.awslc.Sys, tls.awslc.Live, bs3blk.BootClock, std.tasks.PoolTasks, std.sys.Threads.Live, bs3blk.Outbound.Bounded } { run_block(args) } }
+    if !args.is_empty() && args[0] == "block" {
+        let pool = bs3blk.BoundedPool.new()
+        defer bs3blk.BoundedPool.close(move pool)
+        return provide { tls.awslc.Sys, bs3blk.BootClock, bs3blk.BlkSlots, std.tasks.PoolTasks, std.sys.Threads.Live, PooledOutbound, nbd.NbdSys, ublk.UblkSys, csi.UnixSock, UnixConnect, WaitPid } {
+            if !bs3blk.BoundedPool.box_handle(pool) {
+                std.sys.Stdio.eprintln("bs3: cannot register outbound pool")
+                1
+            } else {
+                let code = run_block(args)
+                bs3blk.BoundedPool.unbox_close()
+                code
+            }
+        }
+    }
     if !args.is_empty() && args[0] == "mount" { return provide { tls.awslc.Sys, tls.awslc.Live, fuse.Scm, std.tasks.PoolTasks } { run_mount(args) } }
     if args.is_empty() || args[0] != "server" {
         return provide { tls.awslc.Sys, tls.awslc.Live, http.DnsLookup, http.ClientFetch(cli.DIRECT), cli.Outbound.Direct } { cli.run_command(args) }
