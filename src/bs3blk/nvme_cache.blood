@@ -77,6 +77,40 @@ pub struct NvmeCache {
     dir: str
     max_bytes: u64
     state: std.sync.Shared<std.sync.Mutex<NvmeState>>
+    hits: std.sync.Shared<std.sync.Atomic<u64>>
+    misses: std.sync.Shared<std.sync.Atomic<u64>>
+    puts: std.sync.Shared<std.sync.Atomic<u64>>
+    evictions: std.sync.Shared<std.sync.Atomic<u64>>
+    corrupt_evictions: std.sync.Shared<std.sync.Atomic<u64>>
+    entries: std.sync.Shared<std.sync.Atomic<u64>>
+    used_bytes: std.sync.Shared<std.sync.Atomic<u64>>
+}
+
+/// Creates a zero-initialised atomic mirror counter.
+priv fn nvme_atomic_new(value: u64) -> std.sync.Shared<std.sync.Atomic<u64>> {
+    std.sync.Shared.new_atomic<u64>(value)
+}
+
+/// Stores a mirror counter value with relaxed ordering.
+priv fn nvme_atomic_store(a: std.sync.Shared<std.sync.Atomic<u64>>, value: u64) {
+    std.sync.Shared.with(a) { x => x.store(value, .Relaxed) }
+}
+
+/// Loads a mirror counter value with relaxed ordering.
+priv fn nvme_atomic_load(a: std.sync.Shared<std.sync.Atomic<u64>>) -> u64 {
+    std.sync.Shared.with(a) { x => x.load(.Relaxed) }
+}
+
+/// Publishes the current locked state counters to the lock-free mirror.
+/// Must be called while holding `c.state` after any counter or occupancy change.
+priv fn nvme_sync_stats(c: NvmeCache, s: NvmeState) {
+    nvme_atomic_store(c.hits, s.hits)
+    nvme_atomic_store(c.misses, s.misses)
+    nvme_atomic_store(c.puts, s.puts)
+    nvme_atomic_store(c.evictions, s.evictions)
+    nvme_atomic_store(c.corrupt_evictions, s.corrupt_evictions)
+    nvme_atomic_store(c.entries, s.index.len())
+    nvme_atomic_store(c.used_bytes, s.used_bytes)
 }
 
 /// Fetches authoritative immutable chunk bytes for background hydration.
@@ -551,10 +585,25 @@ pub fn NvmeCache.open(dir: str, max_bytes: u64) -> NvmeCache needs { std.sys.Fs 
         .Some(x) => std.sys.Fs.Lock.release(move x),
         .None => (),
     }
+    let init_hits = state.hits
+    let init_misses = state.misses
+    let init_puts = state.puts
+    let init_evictions = state.evictions
+    let init_corrupt = state.corrupt_evictions
+    let init_entries = state.index.len()
+    let init_used = state.used_bytes
+    // Atomics are created after every fallible step, so no fail path can leak them.
     NvmeCache {
         dir: dir.clone(),
         max_bytes,
         state: std.sync.Shared.new_mutex<NvmeState>(move state),
+        hits: nvme_atomic_new(init_hits),
+        misses: nvme_atomic_new(init_misses),
+        puts: nvme_atomic_new(init_puts),
+        evictions: nvme_atomic_new(init_evictions),
+        corrupt_evictions: nvme_atomic_new(init_corrupt),
+        entries: nvme_atomic_new(init_entries),
+        used_bytes: nvme_atomic_new(init_used),
     }
 }
 
@@ -569,8 +618,25 @@ priv fn nvme_state_release(move inner: NvmeState) needs { std.sys.Fs } {
 
 /// Closes the cache, consuming its shared state and releasing the directory lock.
 pub fn NvmeCache.close(move c: NvmeCache) needs { std.sys.Fs } {
-    let NvmeCache { state, .. } = move c
+    let NvmeCache {
+        state,
+        hits,
+        misses,
+        puts,
+        evictions,
+        corrupt_evictions,
+        entries,
+        used_bytes,
+        ..
+    } = move c
     std.sync.Shared.release_mutex_with(move state, { move inner => nvme_state_release(move inner) })
+    std.sync.Shared.release_atomic(move hits)
+    std.sync.Shared.release_atomic(move misses)
+    std.sync.Shared.release_atomic(move puts)
+    std.sync.Shared.release_atomic(move evictions)
+    std.sync.Shared.release_atomic(move corrupt_evictions)
+    std.sync.Shared.release_atomic(move entries)
+    std.sync.Shared.release_atomic(move used_bytes)
 }
 
 /// True iff `cid` is present in the in-memory index.
@@ -607,6 +673,21 @@ pub fn NvmeCache.stats(c: NvmeCache) -> NvmeCacheStats {
     }
 }
 
+/// Lock-free snapshot of cache counters and occupancy from the atomic mirror.
+/// Never acquires the cache mutex, so slow disk work cannot stall metrics scrapes.
+pub fn NvmeCache.stats_nonblocking(c: NvmeCache) -> NvmeCacheStats {
+    NvmeCacheStats {
+        hits: nvme_atomic_load(c.hits),
+        misses: nvme_atomic_load(c.misses),
+        puts: nvme_atomic_load(c.puts),
+        evictions: nvme_atomic_load(c.evictions),
+        corrupt_evictions: nvme_atomic_load(c.corrupt_evictions),
+        entries: nvme_atomic_load(c.entries),
+        used_bytes: nvme_atomic_load(c.used_bytes),
+        max_bytes: c.max_bytes,
+    }
+}
+
 /// Removes `cid` from the index and unlinks its file under the cache mutex.
 /// If the unlink fails with anything other than `NotFound`, the entry and its
 /// bytes stay in the index.
@@ -621,6 +702,7 @@ pub fn NvmeCache.remove(c: NvmeCache, cid: ChunkId) -> bool needs { std.sys.Fs }
                 false
             } else {
                 let _ = state_drop(mut s, name)
+                nvme_sync_stats(c, s)
                 true
             }
         } else {
@@ -699,15 +781,18 @@ pub fn NvmeCache.put_view(c: NvmeCache, cid: ChunkId, data: [u8]) -> bool
                 }
             }
             if !evict_ok {
+                nvme_sync_stats(c, s)
                 if remove_ok(tmp_path) { 2 } else { 3 }
             } else {
                 let renamed = try { std.sys.Fs.rename(tmp_path, final_path)?; true } catch {
                     std.sys.IoError { .. } => false,
                 }
                 if !renamed {
+                    nvme_sync_stats(c, s)
                     if remove_ok(tmp_path) { 0 } else { 3 }
                 } else {
                     state_add(mut s, name, chunk_bytes, true)
+                    nvme_sync_stats(c, s)
                     1
                 }
             }
@@ -784,6 +869,7 @@ pub fn NvmeCache.put_if_fits_view(c: NvmeCache, cid: ChunkId, data: [u8]) -> boo
                 if remove_ok(tmp_path) { 0 } else { 2 }
             } else {
                 state_add(mut s, name, chunk_bytes, true)
+                nvme_sync_stats(c, s)
                 1
             }
         }
@@ -814,6 +900,7 @@ priv fn drop_corrupt_gen(c: NvmeCache, name: str, expected_gen: u64) needs { std
         } else {
             s.misses += 1
         }
+        nvme_sync_stats(c, s)
     }
 }
 
@@ -830,6 +917,7 @@ pub fn NvmeCache.get(c: NvmeCache, cid: ChunkId, expected_chunk_bytes: u32) -> O
             e.gen
         } else {
             s.misses += 1
+            nvme_sync_stats(c, s)
             0
         }
     }
@@ -848,6 +936,7 @@ pub fn NvmeCache.get(c: NvmeCache, cid: ChunkId, expected_chunk_bytes: u32) -> O
             }
         }
         s.hits += 1
+        nvme_sync_stats(c, s)
     }
     .Some(payload)
 }

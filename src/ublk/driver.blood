@@ -276,11 +276,48 @@ struct RunState {
     alive: u64,
 }
 
+/// Shared live-capacity handle for an attached ublk device.
+///
+/// Holds the lock-free capacity atomic read by every queue worker plus the mutex that
+/// serialises online growth so concurrent `update_size_live` calls cannot race.
+pub struct LiveSize {
+    size: std.sync.Shared<std.sync.Atomic<u64>>
+    mu: std.sync.Shared<std.sync.Mutex<()>>
+}
+
+/// Creates a live-capacity handle at `initial` bytes.
+pub fn LiveSize.new(initial: u64) -> LiveSize {
+    LiveSize {
+        size: Shared.new_atomic<u64>(initial),
+        mu: Shared.new_mutex<()>(()),
+    }
+}
+
+/// Returns another handle to the same live capacity; the original remains usable.
+pub fn LiveSize.clone_handle(s: LiveSize) -> LiveSize {
+    LiveSize {
+        size: Shared.share(s.size),
+        mu: Shared.share(s.mu),
+    }
+}
+
+/// Releases one handle to the live capacity, dropping shared state at the last handle.
+pub fn LiveSize.close(move s: LiveSize) {
+    let LiveSize { size, mu } = move s
+    Shared.release_atomic(move size)
+    Shared.release_mutex(move mu)
+}
+
+/// Reads the current capacity lock-free.
+pub fn LiveSize.load(s: LiveSize) -> u64 {
+    Shared.with(s.size) { a => a.load(.Acquire) }
+}
+
 /// One queue worker's movable argument bundle. Every linear field is released by the worker.
 struct QueueArg {
     q_id: u16,
     queue_depth: u16,
-    dev_size_bytes: u64,
+    live_size_bytes: Shared<Atomic<u64>>,
     read_only: bool,
     max_io_buf_bytes: u32,
     dev_s: Shared<Mutex<Dev>>,
@@ -369,7 +406,7 @@ priv fn start_request(
     state_s: Shared<Mutex<RunState>>,
     req_sink: std.sync.Sink<WorkReq>,
     rsp_producer: std.sync.Sink<WorkRsp>,
-    dev_size_bytes: u64,
+    live_size_bytes: Shared<Atomic<u64>>,
     read_only: bool,
     max_io_buf_bytes: u32,
     mut scratch: Vec<std.bytes.Bytes>,
@@ -381,6 +418,8 @@ priv fn start_request(
             .Err(UblkErr { errno }) => return .Err(errno),
         }
     }
+    // Load the live capacity per request so online growth applies to queued I/O immediately.
+    let dev_size_bytes = Shared.with(live_size_bytes) { a => a.load(.Acquire) }
     let verdict = check_io_req(req, dev_size_bytes, read_only, max_io_buf_bytes)
     if verdict != 0 {
         match try Queue.commit(q, req.tag, verdict) {
@@ -439,12 +478,12 @@ priv fn handle_req_sync(
     req_sink: std.sync.Sink<WorkReq>,
     rsp_ch: std.sync.Channel<WorkRsp>,
     rsp_producer: std.sync.Sink<WorkRsp>,
-    dev_size_bytes: u64,
+    live_size_bytes: Shared<Atomic<u64>>,
     read_only: bool,
     max_io_buf_bytes: u32,
     mut scratch: Vec<std.bytes.Bytes>,
 ) -> i32 needs { UblkSys } {
-    let dispatched = match start_request(q, req, state_s, req_sink, rsp_producer, dev_size_bytes, read_only, max_io_buf_bytes, mut scratch) {
+    let dispatched = match start_request(q, req, state_s, req_sink, rsp_producer, live_size_bytes, read_only, max_io_buf_bytes, mut scratch) {
         .Ok(v) => v,
         .Err(errno) => return errno,
     }
@@ -463,7 +502,7 @@ priv fn close_after_abort(
     req_sink: std.sync.Sink<WorkReq>,
     rsp_ch: std.sync.Channel<WorkRsp>,
     rsp_producer: std.sync.Sink<WorkRsp>,
-    dev_size_bytes: u64,
+    live_size_bytes: Shared<Atomic<u64>>,
     read_only: bool,
     max_io_buf_bytes: u32,
     mut wire: std.bytes.Bytes,
@@ -478,7 +517,7 @@ priv fn close_after_abort(
                     match try Queue.wait_into(left, mut wire) {
                         .Ok(.None) => continue(left),
                         .Ok(.Some(req)) => {
-                            let f = handle_req_sync(left, req, state_s, req_sink, rsp_ch, rsp_producer, dev_size_bytes, read_only, max_io_buf_bytes, mut scratch)
+                            let f = handle_req_sync(left, req, state_s, req_sink, rsp_ch, rsp_producer, live_size_bytes, read_only, max_io_buf_bytes, mut scratch)
                             if f != 0 {
                                 fatal = f
                                 abandon_queue(move left)
@@ -508,7 +547,8 @@ priv fn close_after_abort(
 /// concurrent requests into the parallel backend pool, and keeps serving until the kernel
 /// aborts the queue or a fatal ring error occurs.
 priv fn queue_worker(move arg: QueueArg) needs { UblkSys, std.sys.Clock } {
-    let QueueArg { q_id, queue_depth, dev_size_bytes, read_only, max_io_buf_bytes, dev_s, state_s, req_sink, rsp_ch } = move arg
+    let QueueArg { q_id, queue_depth, live_size_bytes, read_only, max_io_buf_bytes, dev_s, state_s, req_sink, rsp_ch } = move arg
+    defer Shared.release_atomic(move live_size_bytes)
     defer worker_exit(move state_s)
     defer close_shared_dev(move dev_s)
     defer std.sync.Channel.release(move rsp_ch)
@@ -577,7 +617,7 @@ priv fn queue_worker(move arg: QueueArg) needs { UblkSys, std.sys.Clock } {
         while polling && running {
             match try Queue.try_wait_into(q, mut wire) {
                 .Ok(.Request(req)) => {
-                    match start_request(q, req, state_s, req_sink, rsp_producer, dev_size_bytes, read_only, max_io_buf_bytes, mut scratch) {
+                    match start_request(q, req, state_s, req_sink, rsp_producer, live_size_bytes, read_only, max_io_buf_bytes, mut scratch) {
                         .Ok(true) => { inflight += 1 }
                         .Ok(false) => {}
                         .Err(f) => {
@@ -603,7 +643,7 @@ priv fn queue_worker(move arg: QueueArg) needs { UblkSys, std.sys.Clock } {
             // Idle queue: block on the kernel ring with no busy polling.
             match try Queue.wait_into(q, mut wire) {
                 .Ok(.Some(req)) => {
-                    match start_request(q, req, state_s, req_sink, rsp_producer, dev_size_bytes, read_only, max_io_buf_bytes, mut scratch) {
+                    match start_request(q, req, state_s, req_sink, rsp_producer, live_size_bytes, read_only, max_io_buf_bytes, mut scratch) {
                         .Ok(true) => { inflight += 1 }
                         .Ok(false) => {}
                         .Err(f) => {
@@ -687,7 +727,7 @@ priv fn queue_worker(move arg: QueueArg) needs { UblkSys, std.sys.Clock } {
                 record_worker_fatal(state_s, drain_fatal)
                 close_or_abandon(move q)
             } else {
-                let drain_errno = close_after_abort(move q, state_s, req_sink, rsp_ch, rsp_producer, dev_size_bytes, read_only, max_io_buf_bytes, mut wire, mut scratch)
+                let drain_errno = close_after_abort(move q, state_s, req_sink, rsp_ch, rsp_producer, live_size_bytes, read_only, max_io_buf_bytes, mut wire, mut scratch)
                 if drain_errno != 0 {
                     record_worker_fatal(state_s, drain_errno)
                 }
@@ -1010,10 +1050,30 @@ pub fn attach_and_run(cfg: DriverConfig, stop: Shared<Atomic<bool>>) -> i32 need
 
 /// Like `attach_and_run`, also publishing the kernel-assigned device id into `attached_id`
 /// (`.Release`) right after `START_DEV` succeeds.
+///
+/// Uses a private live-capacity handle initialised from `BlockBackend.size_bytes()`; callers
+/// that need online growth use `attach_and_run_resizable` and `update_size_live`.
 pub fn attach_and_run_with_id(
     cfg: DriverConfig,
     stop: Shared<Atomic<bool>>,
     attached_id: Shared<Atomic<i32>>,
+) -> i32 needs { BlockBackend, UblkSys, std.sys.Threads, std.sys.Clock, std.tasks.Tasks } fails { UblkErr } {
+    let live_size = LiveSize.new(0)
+    defer LiveSize.close(move live_size)
+    attach_and_run_resizable(cfg, stop, attached_id, live_size)?
+}
+
+/// Like `attach_and_run_with_id`, but shares a caller-owned `LiveSize` capacity handle
+/// with every queue worker so `update_size_live` can grow the device without a restart.
+///
+/// The validated initial size is published under `live_size.mu` (`.Release`) before any
+/// queue is spawned, and each queue worker takes its own `Shared` reference to the capacity
+/// atomic (released on worker exit).
+pub fn attach_and_run_resizable(
+    cfg: DriverConfig,
+    stop: Shared<Atomic<bool>>,
+    attached_id: Shared<Atomic<i32>>,
+    live_size: LiveSize,
 ) -> i32 needs { BlockBackend, UblkSys, std.sys.Threads, std.sys.Clock, std.tasks.Tasks } fails { UblkErr } {
     Shared.with(attached_id) { a => a.store(-1, .Release) }
     match validate_config(cfg) {
@@ -1026,6 +1086,10 @@ pub fn attach_and_run_with_id(
     let preferred_bs = BlockBackend.preferred_block_size()
     let read_only = BlockBackend.is_read_only()
     let _ = build_params(size_bytes, preferred_bs, cfg.max_io_buf_bytes, read_only)?
+    // Publish the validated initial capacity before any queue worker can validate I/O.
+    Shared.with_mutex(live_size.mu) { mut _u =>
+        Shared.with(live_size.size) { a => a.store(size_bytes, .Release) }
+    }
 
     let ctrl = Ctrl.open()?
 
@@ -1089,7 +1153,7 @@ pub fn attach_and_run_with_id(
         let arg = QueueArg {
             q_id,
             queue_depth: actual_depth,
-            dev_size_bytes: size_bytes,
+            live_size_bytes: Shared.share(live_size.size),
             read_only,
             max_io_buf_bytes: actual_max_buf,
             dev_s: dev_s.share(),
@@ -1106,6 +1170,7 @@ pub fn attach_and_run_with_id(
                 let leftover = e.arg
                 std.sync.Sink.release(move leftover.req_sink)
                 std.sync.Channel.release(move leftover.rsp_ch)
+                Shared.release_atomic(move leftover.live_size_bytes)
                 close_shared_dev(move leftover.dev_s)
                 Shared.release_mutex(move leftover.state_s)
             }
@@ -1129,6 +1194,49 @@ pub fn attach_and_run_with_id(
     match outcome {
         .Ok(id) => id,
         .Err(e) => fail e,
+    }
+}
+
+/// Grows a live attached ublk device to `new_size_bytes` and publishes the new capacity to
+/// its queue workers.
+///
+/// Holds `live_size.mu` across the whole read-check-publish-command-rollback critical
+/// section so concurrent resizes serialise: an equal size is an idempotent no-op that does
+/// not touch `/dev/ublk-control`. Rejects negative device ids, sizes below/unaligned to 512
+/// bytes, sizes beyond the kernel `loff_t` range, and shrinking with `EINVAL`. Ordering
+/// invariant: the capacity atomic is raised *before* issuing `UBLK_U_CMD_UPDATE_SIZE`,
+/// because the kernel continues rejecting I/O beyond the old capacity until the command
+/// succeeds; this way no request at the new tail can race ahead of the kernel update and
+/// fail local range validation. If opening the control ring or the kernel command fails
+/// (for instance an older kernel returning `EOPNOTSUPP`), the atomic is rolled back so the
+/// published size never exceeds kernel capacity.
+pub fn update_size_live(
+    dev_id: i32,
+    new_size_bytes: u64,
+    live_size: LiveSize,
+) -> () needs { UblkSys } fails { UblkErr } {
+    if dev_id < 0 || new_size_bytes < 512 || new_size_bytes % 512 != 0 || new_size_bytes > std.i64.MAX.to_u64() {
+        fail UblkErr { errno: EINVAL }
+    }
+    Shared.with_mutex(live_size.mu) { mut _u =>
+        let current_size = Shared.with(live_size.size) { a => a.load(.Acquire) }
+        if new_size_bytes < current_size {
+            fail UblkErr { errno: EINVAL }
+        }
+        if new_size_bytes > current_size {
+            Shared.with(live_size.size) { a => a.store(new_size_bytes, .Release) }
+            match try {
+                let ctrl = Ctrl.open()?
+                defer Ctrl.close(move ctrl)
+                ctrl.update_size(dev_id, new_size_bytes)?
+            } {
+                .Ok(_) => {}
+                .Err(e) => {
+                    Shared.with(live_size.size) { a => a.store(current_size, .Release) }
+                    fail e
+                }
+            }
+        }
     }
 }
 
