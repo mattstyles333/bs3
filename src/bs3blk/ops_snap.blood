@@ -184,11 +184,17 @@ priv fn snap_parse_ro_pin_key(
     pid
 }
 
-/// Parses any canonical snapshot pin key under `snap_pins/<vol>/` into `(snap_name, pin_id)`.
+/// Canonical parts of a snapshot pin key, named to prevent tuple reversal.
+priv struct SnapPinKeyParts {
+    snap_name: str
+    pin_id: str
+}
+
+/// Parses any canonical snapshot pin key under `snap_pins/<vol>/` into its named parts.
 priv fn snap_parse_any_snap_pin_key(
     key: str,
     expected_vol_hex: str,
-) -> (str, str) fails { BlkErr } {
+) -> SnapPinKeyParts fails { BlkErr } {
     if !is_hex_lower(expected_vol_hex, 32) {
         fail BlkErr { errno: EIO, msg: "invalid expected snapshot pin identity" }
     }
@@ -203,7 +209,7 @@ priv fn snap_parse_any_snap_pin_key(
         fail BlkErr { errno: EIO, msg: "invalid snapshot name in pin key" }
     }
     let pid = snap_parse_snap_pin_key(key, expected_vol_hex, snap.clone())?
-    (snap, pid)
+    SnapPinKeyParts { snap_name: snap, pin_id: pid }
 }
 
 /// Parses any canonical pin key (`snap_pins/...` or `ro_pins/...`) into
@@ -737,76 +743,110 @@ priv fn snap_tombstone_staging_fail(
     loss_errno: i32,
     loss_msg: str,
 ) -> () needs { base.Outbound, bs3blk.BootClock, std.sys.Clock, std.sys.Random } fails { BlkErr } {
-    let tomb_cid = rand_commit_id()
-    let tomb = HeadDoc {
-        format: FORMAT_VERSION,
-        state: "deleted",
-        uuid: staging.uuid.clone(),
-        name: staging.name.clone(),
-        size_bytes: staging.size_bytes,
-        chunk_bytes: staging.chunk_bytes,
-        epoch: staging.epoch,
-        rev: staging.rev + 1,
-        data_rev: staging.data_rev + 1,
-        commit_id: tomb_cid.clone(),
-        holder: "",
-        lease_ttl_ms: staging.lease_ttl_ms,
-        base_root: "",
-        base_wal_seq: 0,
-        wal_epoch: 0,
-        wal_seq: 0,
-        wal_tail: [],
-        next_chunk_seq: 0,
-        created_ms: staging.created_ms,
-        parent_snapshot: staging.parent_snapshot.clone(),
-    }
-    let body = try { snap_encode_head(tomb.clone())? } catch {
-        BlkErr { errno, msg } => {
-            snap_unreg(store, ticket, deadline_ms)?
-            fail BlkErr { errno, msg }
-        },
-    }
-    let ticket2 = snap_set_committing(
-        store,
-        ticket,
-        head_key.clone(),
-        "if_match",
-        staging_etag.clone(),
-        tomb_cid.clone(),
-        deadline_ms,
-    )?
     let none: Option<std.sync.Shared<std.sync.Atomic<bool>>> = Option.None
     defer match move none {
         .None => (),
         .Some(f) => std.sync.Shared.release(move f),
     }
-    let outcome = cas_put_if_match(
-        store,
-        head_key,
-        staging_etag,
-        body,
-        tomb_cid,
-        snap_budget(deadline_ms),
-        none,
-        CasMatch.Head(tomb.clone()),
-    )?
-    match outcome {
-        .Committed { .. } => {
-            snap_unreg(store, ticket2, deadline_ms)?
-            fail BlkErr { errno: loss_errno, msg: loss_msg.clone() }
-        },
-        .Conflict => {
-            snap_unreg(store, ticket2, deadline_ms)?
-            fail BlkErr { errno: loss_errno, msg: loss_msg.clone() }
-        },
-        .Rejected { errno, msg, .. } => {
-            // Retain the fence: an earlier timed-out PUT may still be in flight.
-            let final_errno = if errno == 0 { EIO } else { errno }
-            fail BlkErr { errno: final_errno, msg }
-        },
-        .Uncertain { msg } => {
-            fail BlkErr { errno: EIO, msg: "conditional write outcome uncertain: $msg" }
-        },
+    let cur_ticket = ticket.clone()
+    let cur_head = staging.clone()
+    let cur_etag = staging_etag.clone()
+    let dst_hex = cur_head.uuid.clone()
+    loop {
+        let _rem = manifest_remaining(deadline_ms)?
+        let tomb_cid = rand_commit_id()
+        let tomb = HeadDoc {
+            format: FORMAT_VERSION,
+            state: "deleted",
+            uuid: cur_head.uuid.clone(),
+            name: cur_head.name.clone(),
+            size_bytes: cur_head.size_bytes,
+            chunk_bytes: cur_head.chunk_bytes,
+            epoch: cur_head.epoch,
+            rev: cur_head.rev + 1,
+            data_rev: cur_head.data_rev + 1,
+            commit_id: tomb_cid.clone(),
+            holder: "",
+            lease_ttl_ms: cur_head.lease_ttl_ms,
+            base_root: "",
+            base_wal_seq: 0,
+            wal_epoch: 0,
+            wal_seq: 0,
+            wal_tail: [],
+            next_chunk_seq: 0,
+            created_ms: cur_head.created_ms,
+            parent_snapshot: cur_head.parent_snapshot.clone(),
+        }
+        let body = try { snap_encode_head(tomb.clone())? } catch {
+            BlkErr { errno, msg } => {
+                snap_unreg(store, cur_ticket, deadline_ms)?
+                fail BlkErr { errno, msg }
+            },
+        }
+        cur_ticket = snap_set_committing(
+            store,
+            cur_ticket,
+            head_key.clone(),
+            "if_match",
+            cur_etag.clone(),
+            tomb_cid.clone(),
+            deadline_ms,
+        )?
+        let outcome = cas_put_if_match(
+            store,
+            head_key.clone(),
+            cur_etag.clone(),
+            body,
+            tomb_cid,
+            snap_budget(deadline_ms),
+            none,
+            CasMatch.Head(tomb.clone()),
+        )?
+        match outcome {
+            .Committed { .. } => {
+                snap_unreg(store, cur_ticket, deadline_ms)?
+                fail BlkErr { errno: loss_errno, msg: loss_msg.clone() }
+            },
+            .Conflict => {
+                // Re-read the head: a reconciler may have bumped the ETag while
+                // the head is still `"staging"` (retry) or already tombstoned.
+                let got = try { snap_get(store, head_key.clone(), deadline_ms)? } catch {
+                    BlkErr { errno, msg } => fail BlkErr { errno, msg },
+                }
+                let (fresh_head, fresh_etag) = match got {
+                    .NotFound => {
+                        fail BlkErr { errno: EIO, msg: "orphan staging head vanished after conflict" }
+                    },
+                    .Found { body: fresh_body, etag } => {
+                        let h = try { snap_decode_head(fresh_body.view_of())? } catch {
+                            BlkErr { errno, msg } => fail BlkErr { errno, msg },
+                        }
+                        (h, etag)
+                    },
+                }
+                if fresh_head.uuid != dst_hex {
+                    fail BlkErr { errno: EIO, msg: "orphan staging head identity mismatch after conflict" }
+                }
+                if fresh_head.state == "deleted" || fresh_head.state == "aborted" {
+                    snap_unreg(store, cur_ticket, deadline_ms)?
+                    fail BlkErr { errno: loss_errno, msg: loss_msg.clone() }
+                }
+                if fresh_head.state != "staging" {
+                    fail BlkErr { errno: EIO, msg: "orphan staging head in unexpected state after conflict" }
+                }
+                cur_head = fresh_head
+                cur_etag = fresh_etag
+                manifest_backoff(deadline_ms, 10)?
+            },
+            .Rejected { errno, msg, .. } => {
+                // Retain the fence: an earlier timed-out PUT may still be in flight.
+                let final_errno = if errno == 0 { EIO } else { errno }
+                fail BlkErr { errno: final_errno, msg }
+            },
+            .Uncertain { msg } => {
+                fail BlkErr { errno: EIO, msg: "conditional write outcome uncertain: $msg" }
+            },
+        }
     }
 }
 
@@ -1396,11 +1436,16 @@ pub fn list_pins(
             let ei: u64 = 0
             while ei < entries.len() {
                 let key = entries[ei].rel_key.clone()
-                let (expected_pin_id, expected_snap) = if pi == 0 {
+                let parts = if pi == 0 {
                     snap_parse_any_snap_pin_key(key, vol_uuid_hex)?
                 } else {
-                    (snap_parse_ro_pin_key(key, vol_uuid_hex)?, "")
+                    SnapPinKeyParts {
+                        snap_name: "",
+                        pin_id: snap_parse_ro_pin_key(key, vol_uuid_hex)?,
+                    }
                 }
+                let expected_pin_id = parts.pin_id
+                let expected_snap = parts.snap_name
                 let got = snap_get(store, key, deadline_ms)?
                 let body = match got {
                     .NotFound => fail BlkErr { errno: EIO, msg: "listed pin disappeared" },
