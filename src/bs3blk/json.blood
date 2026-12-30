@@ -100,31 +100,46 @@ pub struct PinDoc {
 }
 
 priv fn push_kv_str(mut out: std.bytes.Bytes, comma: bool, key: str, val: str) {
-    if comma { out.push_str(",") }
-    std.json.push_str(mut out, key)
-    out.push_str(":")
+    if comma { out.push_byte(',') }
+    out.push_byte('"')
+    out.push_str(key)
+    out.push_str("\":")
     std.json.push_str(mut out, val)
 }
 
+priv fn push_kv_ascii(mut out: std.bytes.Bytes, comma: bool, key: str, val: str) {
+    if comma { out.push_byte(',') }
+    out.push_byte('"')
+    out.push_str(key)
+    out.push_str("\":\"")
+    out.push_str(val)
+    out.push_byte('"')
+}
+
 priv fn push_kv_u64(mut out: std.bytes.Bytes, comma: bool, key: str, val: u64) {
-    if comma { out.push_str(",") }
-    std.json.push_str(mut out, key)
-    out.push_str(":$val")
+    if comma { out.push_byte(',') }
+    out.push_byte('"')
+    out.push_str(key)
+    out.push_str("\":")
+    out.push_u64(val)
 }
 
 priv fn push_wal_tail(mut out: std.bytes.Bytes, tail: [WalRef]) {
-    out.push_str("[")
+    out.push_byte('[')
     let i: u64 = 0
     while i < tail.len() {
-        if i > 0 { out.push_str(",") }
+        if i > 0 { out.push_byte(',') }
         let w = tail[i]
         let uh = u64_to_hex16(w.uid)
-        out.push_str("{\"s\":${w.seq},\"u\":")
-        std.json.push_str(mut out, uh)
-        out.push_str("}")
+        out.push_str("{\"s\":")
+        out.push_u64(w.seq)
+        out.push_str(",\"u\":\"")
+        out.push_str(uh)
+        out.push_byte('"')
+        out.push_byte('}')
         i += 1
     }
-    out.push_str("]")
+    out.push_byte(']')
 }
 
 priv fn validate_wal_tail(tail: [WalRef], errno: i32) fails { BlkErr } {
@@ -292,7 +307,7 @@ pub fn encode_root_doc(doc: RootDoc) -> Vec<u8> {
     let i: u64 = 0
     while i < doc.pending_ops.len() {
         if i > 0 { out.push_str(",") }
-        encode_pending_op(mut out, doc.pending_ops[i].clone())
+        encode_pending_op(mut out, doc.pending_ops[i])
         i += 1
     }
     out.push_str("]}")
@@ -363,7 +378,7 @@ pub fn encode_name_doc(doc: NameDoc) -> Vec<u8> {
         out.push_str("{")
         push_kv_u64(mut out, false, "format", FORMAT_VERSION.to_u64())
         push_kv_u64(mut out, true, "gen", doc.gen)
-        push_kv_str(mut out, true, "state", "aborted")
+        push_kv_ascii(mut out, true, "state", "aborted")
         push_kv_str(mut out, true, "commit_id", doc.commit_id)
         out.push_str("}")
         return std.bytes.Bytes.into_vec(move out)
@@ -450,7 +465,7 @@ pub fn encode_head_doc(doc: HeadDoc) -> Vec<u8> fails { BlkErr } {
         let out = std.bytes.Bytes.with_capacity(128)
         out.push_str("{")
         push_kv_u64(mut out, false, "format", FORMAT_VERSION.to_u64())
-        push_kv_str(mut out, true, "state", "aborted")
+        push_kv_ascii(mut out, true, "state", "aborted")
         push_kv_str(mut out, true, "commit_id", doc.commit_id)
         out.push_str("}")
         return std.bytes.Bytes.into_vec(move out)
@@ -636,7 +651,7 @@ pub fn encode_snap_doc(doc: SnapDoc) -> Vec<u8> fails { BlkErr } {
         out.push_str("{")
         push_kv_u64(mut out, false, "format", FORMAT_VERSION.to_u64())
         push_kv_u64(mut out, true, "gen", doc.gen)
-        push_kv_str(mut out, true, "state", "aborted")
+        push_kv_ascii(mut out, true, "state", "aborted")
         push_kv_str(mut out, true, "commit_id", doc.commit_id)
         out.push_str("}")
         return std.bytes.Bytes.into_vec(move out)
@@ -770,7 +785,7 @@ pub fn encode_pin_doc(doc: PinDoc) -> Vec<u8> fails { BlkErr } {
         let out = std.bytes.Bytes.with_capacity(128)
         out.push_str("{")
         push_kv_u64(mut out, false, "format", FORMAT_VERSION.to_u64())
-        push_kv_str(mut out, true, "state", "aborted")
+        push_kv_ascii(mut out, true, "state", "aborted")
         push_kv_str(mut out, true, "commit_id", doc.commit_id)
         out.push_str("}")
         return std.bytes.Bytes.into_vec(move out)
