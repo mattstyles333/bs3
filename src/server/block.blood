@@ -1,0 +1,1308 @@
+namespace server
+
+// `bs3 block`: control-plane commands for bs3blk volumes, snapshots, ops and GC.
+
+priv struct BadUsage { why: str }
+
+priv struct Target {
+    bucket: str
+    vol: str
+}
+
+priv struct CloneSrc {
+    bucket: str
+    vol: str
+    snap: str
+}
+
+priv struct BlockOpts {
+    server: Option<str>,
+    access: Option<str>,
+    secret: Option<str>,
+    r#region: Option<str>,
+    prefix: Option<str>,
+    timeout_ms: Option<u64>,
+    size: Option<u64>,
+    chunk_kb: Option<u64>,
+    min_age_ms: Option<u64>,
+    vol_uuid: Option<str>,
+    op_id: Option<str>,
+    snapshot: Option<str>,
+    holder: Option<str>,
+    json: bool,
+    plain_http: bool,
+    allow_shrink: bool,
+    force_fenced: bool,
+    dry_run: bool,
+    reconcile_stale: bool,
+    takeover_gc: bool,
+    confirm_prior_gc_stopped: bool,
+    help: bool,
+    words: Vec<str>,
+    seen: Vec<str>,
+}
+
+priv fn blank_opts() -> BlockOpts {
+    BlockOpts {
+        server: .None,
+        access: .None,
+        secret: .None,
+        r#region: .None,
+        prefix: .None,
+        timeout_ms: .None,
+        size: .None,
+        chunk_kb: .None,
+        min_age_ms: .None,
+        vol_uuid: .None,
+        op_id: .None,
+        snapshot: .None,
+        holder: .None,
+        json: false,
+        plain_http: false,
+        allow_shrink: false,
+        force_fenced: false,
+        dry_run: false,
+        reconcile_stale: false,
+        takeover_gc: false,
+        confirm_prior_gc_stopped: false,
+        help: false,
+        words: [],
+        seen: [],
+    }
+}
+
+priv fn is_bool_flag(n: str) -> bool {
+    n == "json"
+        || n == "plain-http"
+        || n == "allow-shrink"
+        || n == "force-fenced"
+        || n == "dry-run"
+        || n == "reconcile-stale"
+        || n == "takeover-gc"
+        || n == "confirm-prior-gc-stopped"
+}
+
+priv fn is_value_flag(n: str) -> bool {
+    n == "server"
+        || n == "access"
+        || n == "secret"
+        || n == "region"
+        || n == "prefix"
+        || n == "timeout-ms"
+        || n == "size"
+        || n == "chunk-kb"
+        || n == "min-age-ms"
+        || n == "vol-uuid"
+        || n == "op-id"
+        || n == "snapshot"
+        || n == "holder"
+}
+
+priv fn parse_u64_value(flag: str, v: str) -> u64 fails { BadUsage } {
+    std.num.parse_u64(v.trim()) catch {
+        _ => fail BadUsage { why: "--$flag needs a non-negative integer, got '$v'" }
+    }
+}
+
+/// Parses `N`, `NK`, `NM`, `NG` or `NT` (powers of 1024), with overflow checks.
+priv fn parse_size(raw: str) -> u64 fails { BadUsage } {
+    let t = raw.trim().clone()
+    if t.is_empty() {
+        fail BadUsage { why: "--size needs a value like 10G, 100M, 512K, 1T or raw bytes" }
+    }
+    let last = t.byte(t.len() - 1)
+    let mult: u64 = 1
+    let has_unit = false
+    if last == 'K' || last == 'k' {
+        mult = 1024
+        has_unit = true
+    } else if last == 'M' || last == 'm' {
+        mult = 1024 * 1024
+        has_unit = true
+    } else if last == 'G' || last == 'g' {
+        mult = 1024 * 1024 * 1024
+        has_unit = true
+    } else if last == 'T' || last == 't' {
+        mult = 1024 * 1024 * 1024 * 1024
+        has_unit = true
+    }
+    let num = if has_unit { t[..t.len() - 1].trim().clone() } else { t.clone() }
+    if num.is_empty() {
+        fail BadUsage { why: "invalid size '$raw': expected a number, optionally followed by K, M, G or T" }
+    }
+    let n = std.num.parse_u64(num) catch {
+        _ => fail BadUsage { why: "invalid size '$raw': expected a number, optionally followed by K, M, G or T" }
+    }
+    if n == 0 {
+        fail BadUsage { why: "size '$raw' must be positive" }
+    }
+    if mult > 1 && n > std.u64.MAX / mult {
+        fail BadUsage { why: "size '$raw' is too large" }
+    }
+    n * mult
+}
+
+priv fn parse_opts(args: [str]) -> BlockOpts fails { BadUsage } {
+    let o = blank_opts()
+    let i: u64 = if args.len() > 0 && args[0] == "block" { 1 } else { 0 }
+    let plain = false
+    while i < args.len() {
+        let a = args[i].clone()
+        i += 1
+        if plain {
+            o.words.push(a)
+            continue
+        }
+        if a == "--" {
+            plain = true
+            continue
+        }
+        if a == "--help" || a == "-h" {
+            o.help = true
+            continue
+        }
+        if a == "-" || !a.starts_with("-") {
+            o.words.push(a)
+            continue
+        }
+        if !a.starts_with("--") {
+            fail BadUsage { why: "unknown option $a" }
+        }
+        let body = a[2..].clone()
+        let eq = body.find("=") ?? body.len()
+        let name = body[..eq].clone()
+        let inline: Option<str> = if eq < body.len() { .Some(body[eq + 1..].clone()) } else { .None }
+        if is_bool_flag(name) {
+            if inline.is_some() {
+                fail BadUsage { why: "--$name takes no value" }
+            }
+            if name == "json" {
+                o.json = true
+            } else if name == "plain-http" {
+                o.plain_http = true
+            } else if name == "allow-shrink" {
+                o.allow_shrink = true
+            } else if name == "force-fenced" {
+                o.force_fenced = true
+            } else if name == "dry-run" {
+                o.dry_run = true
+            } else if name == "reconcile-stale" {
+                o.reconcile_stale = true
+            } else if name == "takeover-gc" {
+                o.takeover_gc = true
+            } else {
+                o.confirm_prior_gc_stopped = true
+            }
+            o.seen.push(name)
+            continue
+        }
+        if !is_value_flag(name) {
+            fail BadUsage { why: "unknown option --$name" }
+        }
+        let v: str = match inline {
+            .Some(x) => x.clone(),
+            .None => {
+                if i >= args.len() {
+                    fail BadUsage { why: "--$name needs a value" }
+                }
+                let raw = args[i].clone()
+                if raw.starts_with("-") {
+                    fail BadUsage { why: "--$name needs a value (use --$name=<value> if the value starts with '-')" }
+                }
+                i += 1
+                raw
+            }
+        }
+        if name == "server" {
+            if v.trim().is_empty() {
+                fail BadUsage { why: "--server must not be empty" }
+            }
+            o.server = .Some(v.clone())
+        } else if name == "access" {
+            o.access = .Some(v.clone())
+        } else if name == "secret" {
+            o.secret = .Some(v.clone())
+        } else if name == "region" {
+            if v.trim().is_empty() {
+                fail BadUsage { why: "--region must not be empty" }
+            }
+            o.r#region = .Some(v.clone())
+        } else if name == "prefix" {
+            if v.trim().is_empty() {
+                fail BadUsage { why: "--prefix must not be empty" }
+            }
+            o.prefix = .Some(v.clone())
+        } else if name == "timeout-ms" {
+            let n = parse_u64_value(name.clone(), v.clone())?
+            if n == 0 {
+                fail BadUsage { why: "--timeout-ms must be positive" }
+            }
+            o.timeout_ms = .Some(n)
+        } else if name == "size" {
+            o.size = .Some(parse_size(v.clone())?)
+        } else if name == "chunk-kb" {
+            o.chunk_kb = .Some(parse_u64_value(name.clone(), v.clone())?)
+        } else if name == "min-age-ms" {
+            let n = parse_u64_value(name.clone(), v.clone())?
+            if n == 0 {
+                fail BadUsage { why: "--min-age-ms must be positive" }
+            }
+            o.min_age_ms = .Some(n)
+        } else if name == "vol-uuid" {
+            o.vol_uuid = .Some(v.clone())
+        } else if name == "op-id" {
+            o.op_id = .Some(v.clone())
+        } else if name == "snapshot" {
+            o.snapshot = .Some(v.clone())
+        } else if name == "holder" {
+            if v.trim().is_empty() {
+                fail BadUsage { why: "--holder must not be empty" }
+            }
+            o.holder = .Some(v.clone())
+        } else {
+            fail BadUsage { why: "unknown option --$name" }
+        }
+        o.seen.push(name)
+    }
+    o
+}
+
+priv fn valid_bucket_name(b: str) -> bool {
+    let n = b.len()
+    if n == 0 || n > 255 { return false }
+    if b == "." || b == ".." { return false }
+    for i in 0..n {
+        let c = b.byte(i)
+        let ok = (c >= 'a' && c <= 'z')
+            || (c >= 'A' && c <= 'Z')
+            || (c >= '0' && c <= '9')
+            || c == '.'
+            || c == '_'
+            || c == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn require_name(s: str, what: str) fails { BadUsage } {
+    if !bs3blk.valid_name(s) {
+        fail BadUsage { why: "invalid $what name '$s' (use 1-64 characters of letters, digits, '.', '_' or '-')" }
+    }
+}
+
+priv fn parse_bucket(raw: str) -> str fails { BadUsage } {
+    let bucket = raw.trim().clone()
+    if !valid_bucket_name(bucket) {
+        fail BadUsage { why: "invalid bucket name '$raw'" }
+    }
+    bucket
+}
+
+fn parse_target(raw: str) -> Target fails { BadUsage } {
+    let slash: u64 = raw.find("/") ?? (fail BadUsage { why: "expected <bucket>/<volume>, got '$raw'" })
+    let bucket = raw[..slash].clone()
+    let vol = raw[slash + 1..].clone()
+    if !valid_bucket_name(bucket) {
+        fail BadUsage { why: "invalid bucket name '$bucket'" }
+    }
+    if vol.contains("/") || !bs3blk.valid_name(vol) {
+        fail BadUsage { why: "invalid volume name '$vol' (use 1-64 characters of letters, digits, '.', '_' or '-')" }
+    }
+    Target { bucket, vol }
+}
+
+priv fn parse_clone_src(raw: str) -> CloneSrc fails { BadUsage } {
+    let slash: u64 = raw.find("/") ?? (fail BadUsage { why: "expected <bucket>/<volume>@<snapshot>, got '$raw'" })
+    let bucket = raw[..slash].clone()
+    let rest = raw[slash + 1..].clone()
+    if rest.contains("/") {
+        fail BadUsage { why: "expected <bucket>/<volume>@<snapshot>, got '$raw'" }
+    }
+    let at: u64 = rest.find("@") ?? (fail BadUsage { why: "expected <bucket>/<volume>@<snapshot>, got '$raw'" })
+    let vol = rest[..at].clone()
+    let snap = rest[at + 1..].clone()
+    if snap.contains("@") {
+        fail BadUsage { why: "expected <bucket>/<volume>@<snapshot>, got '$raw'" }
+    }
+    if !valid_bucket_name(bucket) {
+        fail BadUsage { why: "invalid bucket name '$bucket'" }
+    }
+    require_name(vol.clone(), "volume")?
+    require_name(snap.clone(), "snapshot")?
+    CloneSrc { bucket, vol, snap }
+}
+
+priv fn check_flags(seen: [str], specific: [str]) -> () fails { BadUsage } {
+    for s in seen {
+        if s is "server" | "access" | "secret" | "region" | "prefix" | "timeout-ms" | "json" | "plain-http" {
+            continue
+        }
+        let ok = false
+        for a in specific {
+            if s == a { ok = true }
+        }
+        if !ok {
+            fail BadUsage { why: "option --$s is not valid for this command" }
+        }
+    }
+}
+
+priv fn env_or(names: [str], fallback: str) -> str needs { std.sys.Env } {
+    for n in names {
+        if std.sys.Env.var_non_empty(n) is .Some(v) {
+            return v.clone()
+        }
+    }
+    fallback.clone()
+}
+
+priv fn chunk_bytes_from_kb(kb: u64) -> u32 fails { BadUsage } {
+    if kb == 64 { return bs3blk.CHUNK_64K }
+    if kb == 256 { return bs3blk.CHUNK_256K }
+    if kb == 1024 { return bs3blk.CHUNK_1M }
+    fail BadUsage { why: "--chunk-kb must be 64, 256 or 1024" }
+}
+
+priv fn build_store(o: BlockOpts, bucket: str, default_timeout_ms: u64) -> (bs3blk.Store, u64) needs { std.sys.Env } fails { BadUsage } {
+    let server_raw = match o.server.clone() {
+        .Some(v) => v.clone(),
+        .None => env_or(["BS3_SERVER", "S0_SERVER"], "http://127.0.0.1:9000"),
+    }
+    let access = match o.access.clone() {
+        .Some(v) => v.clone(),
+        .None => env_or(["BS3_ACCESS_KEY", "S0_ACCESS_KEY", "AWS_ACCESS_KEY_ID", "MINIO_ROOT_USER"], ""),
+    }
+    let secret = match o.secret.clone() {
+        .Some(v) => v.clone(),
+        .None => env_or(["BS3_SECRET_KEY", "S0_SECRET_KEY", "AWS_SECRET_ACCESS_KEY", "MINIO_ROOT_PASSWORD"], ""),
+    }
+    if access.is_empty() || secret.is_empty() {
+        fail BadUsage { why: "no S3 key. Set --access and --secret, or BS3_ACCESS_KEY and BS3_SECRET_KEY (or S0_*, AWS_*, MINIO_ROOT_*)" }
+    }
+    let session_token = env_or(["BS3_SESSION_TOKEN", "S0_SESSION_TOKEN", "AWS_SESSION_TOKEN"], "")
+    let region_value = match o.r#region.clone() {
+        .Some(v) => v.clone(),
+        .None => env_or(["BS3_REGION", "S0_REGION", "AWS_REGION"], "us-east-1"),
+    }
+    if region_value.trim().is_empty() {
+        fail BadUsage { why: "--region must not be empty (or unset BS3_REGION / AWS_REGION)" }
+    }
+    let prefix_raw = match o.prefix.clone() {
+        .Some(v) => v.clone(),
+        .None => bs3blk.DEFAULT_PREFIX.clone(),
+    }
+    let server = try { bs3blk.normalize_server_url(server_raw, o.plain_http)? } catch {
+        bs3blk.BlkErr { msg, .. } => fail BadUsage { why: msg },
+    }
+    let prefix = try { bs3blk.normalize_prefix(prefix_raw)? } catch {
+        bs3blk.BlkErr { msg, .. } => fail BadUsage { why: msg },
+    }
+    let cfg = bs3blk.StoreConfig {
+        server,
+        bucket: bucket.clone(),
+        prefix,
+        access,
+        secret,
+        session_token,
+        r#region: region_value,
+        plain_http: o.plain_http,
+    }
+    let timeout_ms = o.timeout_ms ?? default_timeout_ms
+    (bs3blk.Store.new(cfg), timeout_ms)
+}
+
+priv fn now_wall_ms() -> u64 needs { std.sys.Clock } fails { bs3blk.BlkErr } {
+    let ns = std.sys.Clock.wall().ns
+    if ns < 0 {
+        fail bs3blk.BlkErr { errno: bs3blk.EIO, msg: "host wall clock is before Unix epoch" }
+    }
+    (ns / 1_000_000).to_u64()
+}
+
+priv fn say(s: str) -> bool needs { std.sys.Stdio } { (try std.sys.Stdio.write_out(s)).is_ok() }
+
+priv fn human_size(n: u64) -> str {
+    let unit: u64 = 1
+    let suffix = ""
+    if n >= 1024 * 1024 * 1024 * 1024 {
+        unit = 1024 * 1024 * 1024 * 1024
+        suffix = "T"
+    } else if n >= 1024 * 1024 * 1024 {
+        unit = 1024 * 1024 * 1024
+        suffix = "G"
+    } else if n >= 1024 * 1024 {
+        unit = 1024 * 1024
+        suffix = "M"
+    } else if n >= 1024 {
+        unit = 1024
+        suffix = "K"
+    }
+    if unit == 1 { return "$n" }
+    let whole = n / unit
+    let frac = (n % unit) * 10 / unit
+    if frac == 0 { return "$whole$suffix" }
+    "$whole.$frac$suffix"
+}
+
+priv fn table_line(cells: [str], widths: [u64]) -> str {
+    let out = ""
+    for i in 0..cells.len() {
+        if i > 0 { out.push("  ") }
+        let c = cells[i]
+        out.push(c)
+        if i + 1 < cells.len() {
+            let w = if i < widths.len() { widths[i] } else { 0 }
+            let n = if c.len() < w { w - c.len() } else { 0 }
+            let k: u64 = 0
+            while k < n {
+                out.push(" ")
+                k += 1
+            }
+        }
+    }
+    out.push("\n")
+    out
+}
+
+priv fn render_table(headers: Vec<str>, rows: Vec<Vec<str>>) -> str {
+    let widths: Vec<u64> = []
+    for i in 0..headers.len() {
+        widths.push(headers[i].len())
+    }
+    for r in 0..rows.len() {
+        let row = rows[r]
+        for i in 0..row.len() {
+            if i < widths.len() && row[i].len() > widths[i] {
+                widths[i] = row[i].len()
+            }
+        }
+    }
+    let out = table_line(headers.view_of(), widths.view_of())
+    for r in 0..rows.len() {
+        let row = rows[r]
+        out.push(table_line(row.view_of(), widths.view_of()))
+    }
+    out
+}
+
+priv fn json_key(mut out: std.bytes.Bytes, comma: bool, key: str) {
+    if comma { out.push_byte(',') }
+    out.push_byte('"')
+    out.push_str(key)
+    out.push_str("\":")
+}
+
+priv fn json_str(mut out: std.bytes.Bytes, comma: bool, key: str, val: str) {
+    json_key(mut out, comma, key)
+    std.json.push_str(mut out, val)
+}
+
+priv fn json_u64(mut out: std.bytes.Bytes, comma: bool, key: str, val: u64) {
+    json_key(mut out, comma, key)
+    out.push_u64(val)
+}
+
+priv fn json_bool(mut out: std.bytes.Bytes, comma: bool, key: str, val: bool) {
+    json_key(mut out, comma, key)
+    out.push_str(if val { "true" } else { "false" })
+}
+
+priv fn volumes_table(vols: [bs3blk.VolumeSummary]) -> str {
+    let headers: Vec<str> = ["NAME", "UUID", "STATE", "SIZE", "CHUNK_KB", "EPOCH", "REV", "HOLDER"]
+    let rows: Vec<Vec<str>> = []
+    for i in 0..vols.len() {
+        let v = vols[i]
+        let row: Vec<str> = [
+            v.name.clone(),
+            v.uuid.clone(),
+            v.state.clone(),
+            human_size(v.size_bytes),
+            "${v.chunk_bytes.to_u64() / 1024}",
+            "${v.epoch}",
+            "${v.rev}",
+            v.holder.clone(),
+        ]
+        rows.push(move row)
+    }
+    render_table(headers, rows)
+}
+
+priv fn volumes_json(vols: [bs3blk.VolumeSummary]) -> str {
+    let out = std.bytes.Bytes.with_capacity(vols.len() * 256 + 4)
+    out.push_byte('[')
+    for i in 0..vols.len() {
+        if i > 0 { out.push_byte(',') }
+        let v = vols[i]
+        out.push_byte('{')
+        json_str(mut out, false, "name", v.name.clone())
+        json_str(mut out, true, "uuid", v.uuid.clone())
+        json_str(mut out, true, "state", v.state.clone())
+        json_u64(mut out, true, "size", v.size_bytes)
+        json_u64(mut out, true, "size_bytes", v.size_bytes)
+        json_u64(mut out, true, "chunk_kb", v.chunk_bytes.to_u64() / 1024)
+        json_u64(mut out, true, "chunk_bytes", v.chunk_bytes.to_u64())
+        json_u64(mut out, true, "epoch", v.epoch)
+        json_u64(mut out, true, "rev", v.rev)
+        json_str(mut out, true, "holder", v.holder.clone())
+        json_u64(mut out, true, "created_ms", v.created_ms)
+        json_str(mut out, true, "parent_snapshot", v.parent_snapshot.clone())
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+    out.push_byte('\n')
+    out.into_str_lossy()
+}
+
+priv fn head_info_text(hd: bs3blk.HeadDoc) -> str {
+    let tail = ""
+    for i in 0..hd.wal_tail.len() {
+        if i > 0 { tail.push(", ") }
+        let w = hd.wal_tail[i]
+        tail.push("${w.seq}:${bs3blk.u64_to_hex16(w.uid)}")
+    }
+    let out = ""
+    out.push("name: ${hd.name}\n")
+    out.push("uuid: ${hd.uuid}\n")
+    out.push("state: ${hd.state}\n")
+    out.push("size_bytes: ${hd.size_bytes} (${human_size(hd.size_bytes)})\n")
+    out.push("chunk_bytes: ${hd.chunk_bytes} (${hd.chunk_bytes.to_u64() / 1024}K)\n")
+    out.push("chunk_kb: ${hd.chunk_bytes.to_u64() / 1024}\n")
+    out.push("epoch: ${hd.epoch}\n")
+    out.push("rev: ${hd.rev}\n")
+    out.push("data_rev: ${hd.data_rev}\n")
+    out.push("commit_id: ${hd.commit_id}\n")
+    out.push("holder: ${hd.holder}\n")
+    out.push("lease_ttl_ms: ${hd.lease_ttl_ms}\n")
+    out.push("base_root: ${hd.base_root}\n")
+    out.push("base_wal_seq: ${hd.base_wal_seq}\n")
+    out.push("wal_epoch: ${hd.wal_epoch}\n")
+    out.push("wal_seq: ${hd.wal_seq}\n")
+    out.push("wal_tail: [$tail]\n")
+    out.push("next_chunk_seq: ${hd.next_chunk_seq}\n")
+    out.push("created_ms: ${hd.created_ms}\n")
+    out.push("parent_snapshot: ${hd.parent_snapshot}\n")
+    out
+}
+
+priv fn head_out(hd: bs3blk.HeadDoc, verb: str, json: bool) -> str fails { bs3blk.BlkErr } {
+    if json {
+        let body = bs3blk.encode_head_doc(hd)?
+        return "${std.text.from_utf8_lossy(body.view_of())}\n"
+    }
+    "$verb volume ${hd.name} uuid=${hd.uuid} state=${hd.state} size_bytes=${hd.size_bytes} chunk_bytes=${hd.chunk_bytes} rev=${hd.rev}\n"
+}
+
+priv fn snapshots_table(snaps: [bs3blk.SnapDoc]) -> str {
+    let headers: Vec<str> = ["SNAPSHOT", "STATE", "SIZE", "CHUNK_KB", "GEN", "CREATED_MS"]
+    let rows: Vec<Vec<str>> = []
+    for i in 0..snaps.len() {
+        let s = snaps[i]
+        let row: Vec<str> = [
+            s.snap_name.clone(),
+            s.state.clone(),
+            human_size(s.size_bytes),
+            "${s.chunk_bytes.to_u64() / 1024}",
+            "${s.gen}",
+            "${s.created_ms}",
+        ]
+        rows.push(move row)
+    }
+    render_table(headers, rows)
+}
+
+priv fn snapshots_json(snaps: [bs3blk.SnapDoc]) -> str fails { bs3blk.BlkErr } {
+    let out = std.bytes.Bytes.with_capacity(snaps.len() * 256 + 4)
+    out.push_byte('[')
+    for i in 0..snaps.len() {
+        if i > 0 { out.push_byte(',') }
+        let body = bs3blk.encode_snap_doc(snaps[i])?
+        out.push_str(std.text.from_utf8_lossy(body.view_of()))
+    }
+    out.push_byte(']')
+    out.push_byte('\n')
+    out.into_str_lossy()
+}
+
+priv fn snap_out(sd: bs3blk.SnapDoc, json: bool) -> str fails { bs3blk.BlkErr } {
+    if json {
+        let body = bs3blk.encode_snap_doc(sd)?
+        return "${std.text.from_utf8_lossy(body.view_of())}\n"
+    }
+    "created snapshot ${sd.snap_name} of volume ${sd.vol_name} size_bytes=${sd.size_bytes} chunk_bytes=${sd.chunk_bytes} gen=${sd.gen}\n"
+}
+
+priv fn ops_table(ops: [bs3blk.PendingOp]) -> str {
+    let headers: Vec<str> = ["ID", "OP", "PHASE", "VOL_UUID", "VOL_NAME", "SRC_VOL_UUID", "SRC_SNAP_NAME", "TARGET_KEY", "COND_MODE", "COMMIT_ID", "AT_MS"]
+    let rows: Vec<Vec<str>> = []
+    for i in 0..ops.len() {
+        let o = ops[i]
+        let row: Vec<str> = [
+            o.id.clone(),
+            o.op.clone(),
+            o.phase.clone(),
+            o.vol_uuid.clone(),
+            o.vol_name.clone(),
+            o.src_vol_uuid.clone(),
+            o.src_snap_name.clone(),
+            o.target_key.clone(),
+            o.cond_mode.clone(),
+            o.commit_id.clone(),
+            "${o.at_ms}",
+        ]
+        rows.push(move row)
+    }
+    render_table(headers, rows)
+}
+
+priv fn ops_json(ops: [bs3blk.PendingOp]) -> str {
+    let out = std.bytes.Bytes.with_capacity(ops.len() * 384 + 4)
+    out.push_byte('[')
+    for i in 0..ops.len() {
+        if i > 0 { out.push_byte(',') }
+        let o = ops[i]
+        out.push_byte('{')
+        json_str(mut out, false, "id", o.id.clone())
+        json_str(mut out, true, "op", o.op.clone())
+        json_str(mut out, true, "phase", o.phase.clone())
+        json_str(mut out, true, "vol_uuid", o.vol_uuid.clone())
+        json_str(mut out, true, "vol_name", o.vol_name.clone())
+        json_str(mut out, true, "src_vol_uuid", o.src_vol_uuid.clone())
+        json_str(mut out, true, "src_snap_name", o.src_snap_name.clone())
+        json_str(mut out, true, "target_key", o.target_key.clone())
+        json_str(mut out, true, "cond_mode", o.cond_mode.clone())
+        json_str(mut out, true, "if_match", o.if_match.clone())
+        json_str(mut out, true, "commit_id", o.commit_id.clone())
+        json_u64(mut out, true, "at_ms", o.at_ms)
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+    out.push_byte('\n')
+    out.into_str_lossy()
+}
+
+priv fn outcome_name(outcome: bs3blk.ReconcileOutcome) -> str {
+    match outcome {
+        .RemovedPreparing => "removed_preparing",
+        .FencedAborted => "fenced_aborted",
+        .ConfirmedCommitted => "confirmed_committed",
+        .ConfirmedReleased => "confirmed_released",
+        .ConfirmedSuperseded => "confirmed_superseded",
+        .BumpedEtag => "bumped_etag",
+        .AlreadySuperseded => "already_superseded",
+    }
+}
+
+priv fn reconcile_table(entries: [bs3blk.ReconcileEntry]) -> str {
+    let headers: Vec<str> = ["ID", "OP", "TARGET_KEY", "OUTCOME"]
+    let rows: Vec<Vec<str>> = []
+    for i in 0..entries.len() {
+        let e = entries[i]
+        let row: Vec<str> = [
+            e.id.clone(),
+            e.op.clone(),
+            e.target_key.clone(),
+            outcome_name(e.outcome).clone(),
+        ]
+        rows.push(move row)
+    }
+    render_table(headers, rows)
+}
+
+priv fn reconcile_json(entries: [bs3blk.ReconcileEntry]) -> str {
+    let out = std.bytes.Bytes.with_capacity(entries.len() * 192 + 4)
+    out.push_byte('[')
+    for i in 0..entries.len() {
+        if i > 0 { out.push_byte(',') }
+        let e = entries[i]
+        out.push_byte('{')
+        json_str(mut out, false, "id", e.id.clone())
+        json_str(mut out, true, "op", e.op.clone())
+        json_str(mut out, true, "target_key", e.target_key.clone())
+        json_str(mut out, true, "outcome", outcome_name(e.outcome).clone())
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+    out.push_byte('\n')
+    out.into_str_lossy()
+}
+
+priv fn pin_out(pd: bs3blk.PinDoc, json: bool) -> str fails { bs3blk.BlkErr } {
+    if json {
+        let body = bs3blk.encode_pin_doc(pd)?
+        return "${std.text.from_utf8_lossy(body.view_of())}\n"
+    }
+    "released pin ${pd.pin_id} state=${pd.state} vol_uuid=${pd.vol_uuid}\n"
+}
+
+priv fn removed_output(kind: str, bucket: str, vol: str, snap: str, json: bool) -> str {
+    if !json {
+        if snap.is_empty() {
+            return "removed $kind $vol\n"
+        }
+        return "removed $kind $snap of volume $vol\n"
+    }
+    let out = std.bytes.Bytes.with_capacity(128)
+    out.push_str("{\"removed\":true")
+    json_str(mut out, true, "kind", kind)
+    json_str(mut out, true, "bucket", bucket)
+    json_str(mut out, true, "volume", vol)
+    if !snap.is_empty() {
+        json_str(mut out, true, "snapshot", snap)
+    }
+    out.push_byte('}')
+    out.push_byte('\n')
+    out.into_str_lossy()
+}
+
+priv fn gc_output(report: bs3blk.GcReport, json: bool) -> str {
+    if json {
+        let out = std.bytes.Bytes.with_capacity(256)
+        out.push_byte('{')
+        json_u64(mut out, false, "gc_epoch", report.gc_epoch)
+        json_bool(mut out, true, "dry_run", report.dry_run)
+        json_u64(mut out, true, "reconciled_ops", report.reconciled_ops)
+        json_u64(mut out, true, "marked_roots", report.marked_roots)
+        json_u64(mut out, true, "marked_shards", report.marked_shards)
+        json_u64(mut out, true, "marked_wals", report.marked_wals)
+        json_u64(mut out, true, "marked_chunks", report.marked_chunks)
+        json_u64(mut out, true, "swept_roots", report.swept_roots)
+        json_u64(mut out, true, "swept_shards", report.swept_shards)
+        json_u64(mut out, true, "swept_wals", report.swept_wals)
+        json_u64(mut out, true, "swept_chunks", report.swept_chunks)
+        json_u64(mut out, true, "swept_bytes", report.swept_bytes)
+        out.push_byte('}')
+        out.push_byte('\n')
+        return out.into_str_lossy()
+    }
+    let out = ""
+    out.push("gc_epoch: ${report.gc_epoch}\n")
+    out.push("dry_run: ${if report.dry_run { "true" } else { "false" }}\n")
+    out.push("reconciled_ops: ${report.reconciled_ops}\n")
+    out.push("marked_roots: ${report.marked_roots}\n")
+    out.push("marked_shards: ${report.marked_shards}\n")
+    out.push("marked_wals: ${report.marked_wals}\n")
+    out.push("marked_chunks: ${report.marked_chunks}\n")
+    out.push("swept_roots: ${report.swept_roots}\n")
+    out.push("swept_shards: ${report.swept_shards}\n")
+    out.push("swept_wals: ${report.swept_wals}\n")
+    out.push("swept_chunks: ${report.swept_chunks}\n")
+    out.push("swept_bytes: ${report.swept_bytes}\n")
+    out
+}
+
+priv fn dispatch(o: BlockOpts) -> u8 needs { std.sys.Host, base.Outbound, bs3blk.BootClock } fails { BadUsage, bs3blk.BlkErr } {
+    let w = o.words.clone()
+    if w.is_empty() {
+        fail BadUsage { why: "no block command given. Run: bs3 block --help" }
+    }
+    let cmd = w[0].clone()
+    let op = cmd.clone()
+    let bucket = ""
+    let vol = ""
+    let snap = ""
+    let dst = ""
+    let pin = ""
+    if cmd == "create" {
+        if w.len() != 2 {
+            fail BadUsage { why: "usage: bs3 block create <bucket>/<vol> --size <N>[K|M|G|T] [--chunk-kb 64|256|1024]" }
+        }
+        check_flags(o.seen.view_of(), ["size", "chunk-kb"])?
+        let t = parse_target(w[1].clone())?
+        bucket = t.bucket.clone()
+        vol = t.vol.clone()
+        if o.size.is_none() {
+            fail BadUsage { why: "create needs --size, for example --size 10G" }
+        }
+    } else if cmd == "recover" {
+        if w.len() != 2 {
+            fail BadUsage { why: "usage: bs3 block recover <bucket>/<vol> [--min-age-ms <N>]" }
+        }
+        check_flags(o.seen.view_of(), ["min-age-ms"])?
+        let t = parse_target(w[1].clone())?
+        bucket = t.bucket.clone()
+        vol = t.vol.clone()
+    } else if cmd == "list" {
+        if w.len() != 2 {
+            fail BadUsage { why: "usage: bs3 block list <bucket>" }
+        }
+        check_flags(o.seen.view_of(), [])?
+        bucket = parse_bucket(w[1].clone())?
+    } else if cmd == "info" {
+        if w.len() != 2 {
+            fail BadUsage { why: "usage: bs3 block info <bucket>/<vol>" }
+        }
+        check_flags(o.seen.view_of(), [])?
+        let t = parse_target(w[1].clone())?
+        bucket = t.bucket.clone()
+        vol = t.vol.clone()
+    } else if cmd == "resize" {
+        if w.len() != 2 {
+            fail BadUsage { why: "usage: bs3 block resize <bucket>/<vol> --size <N>[K|M|G|T] [--allow-shrink]" }
+        }
+        check_flags(o.seen.view_of(), ["size", "allow-shrink"])?
+        let t = parse_target(w[1].clone())?
+        bucket = t.bucket.clone()
+        vol = t.vol.clone()
+        if o.size.is_none() {
+            fail BadUsage { why: "resize needs --size, for example --size 10G" }
+        }
+    } else if cmd == "rm" {
+        if w.len() != 2 {
+            fail BadUsage { why: "usage: bs3 block rm <bucket>/<vol> [--force-fenced]" }
+        }
+        check_flags(o.seen.view_of(), ["force-fenced"])?
+        let t = parse_target(w[1].clone())?
+        bucket = t.bucket.clone()
+        vol = t.vol.clone()
+    } else if cmd == "snapshot" {
+        if w.len() < 2 {
+            fail BadUsage { why: "usage: bs3 block snapshot <create|list|rm> ..." }
+        }
+        let sub = w[1].clone()
+        if sub == "create" {
+            if w.len() != 4 {
+                fail BadUsage { why: "usage: bs3 block snapshot create <bucket>/<vol> <snap>" }
+            }
+            check_flags(o.seen.view_of(), [])?
+            let t = parse_target(w[2].clone())?
+            bucket = t.bucket.clone()
+            vol = t.vol.clone()
+            snap = w[3].clone()
+            require_name(snap.clone(), "snapshot")?
+            op = "snapshot_create"
+        } else if sub == "list" {
+            if w.len() != 3 {
+                fail BadUsage { why: "usage: bs3 block snapshot list <bucket>/<vol>" }
+            }
+            check_flags(o.seen.view_of(), [])?
+            let t = parse_target(w[2].clone())?
+            bucket = t.bucket.clone()
+            vol = t.vol.clone()
+            op = "snapshot_list"
+        } else if sub == "rm" {
+            if w.len() != 4 {
+                fail BadUsage { why: "usage: bs3 block snapshot rm <bucket>/<vol> <snap>" }
+            }
+            check_flags(o.seen.view_of(), [])?
+            let t = parse_target(w[2].clone())?
+            bucket = t.bucket.clone()
+            vol = t.vol.clone()
+            snap = w[3].clone()
+            require_name(snap.clone(), "snapshot")?
+            op = "snapshot_rm"
+        } else {
+            fail BadUsage { why: "unknown snapshot command '$sub'. Run: bs3 block snapshot --help" }
+        }
+    } else if cmd == "clone" {
+        if w.len() != 3 {
+            fail BadUsage { why: "usage: bs3 block clone <bucket>/<src>@<snap> <dst>" }
+        }
+        check_flags(o.seen.view_of(), [])?
+        let c = parse_clone_src(w[1].clone())?
+        bucket = c.bucket.clone()
+        vol = c.vol.clone()
+        snap = c.snap.clone()
+        dst = w[2].clone()
+        require_name(dst.clone(), "destination volume")?
+    } else if cmd == "ops" {
+        if w.len() < 2 {
+            fail BadUsage { why: "usage: bs3 block ops <list|reconcile> ..." }
+        }
+        let sub = w[1].clone()
+        if sub == "list" {
+            if w.len() != 3 {
+                fail BadUsage { why: "usage: bs3 block ops list <bucket>" }
+            }
+            check_flags(o.seen.view_of(), [])?
+            bucket = parse_bucket(w[2].clone())?
+            op = "ops_list"
+        } else if sub == "reconcile" {
+            if w.len() != 3 {
+                fail BadUsage { why: "usage: bs3 block ops reconcile <bucket> [--vol-uuid <32hex>] [--op-id <16hex>] [--min-age-ms <N>]" }
+            }
+            check_flags(o.seen.view_of(), ["vol-uuid", "op-id", "min-age-ms"])?
+            bucket = parse_bucket(w[2].clone())?
+            op = "ops_reconcile"
+        } else {
+            fail BadUsage { why: "unknown ops command '$sub'. Run: bs3 block ops --help" }
+        }
+    } else if cmd == "unpin" {
+        if w.len() != 3 {
+            fail BadUsage { why: "usage: bs3 block unpin <bucket>/<vol> <pin_id> [--snapshot <snap>]" }
+        }
+        check_flags(o.seen.view_of(), ["snapshot"])?
+        let t = parse_target(w[1].clone())?
+        bucket = t.bucket.clone()
+        vol = t.vol.clone()
+        pin = w[2].clone()
+        if !bs3blk.is_hex_lower(pin, 32) {
+            fail BadUsage { why: "pin id must be 32 lowercase hex characters" }
+        }
+    } else if cmd == "gc" {
+        if w.len() != 2 {
+            fail BadUsage { why: "usage: bs3 block gc <bucket> [--dry-run] [--reconcile-stale] [--takeover-gc --confirm-prior-gc-stopped] [--holder <id>]" }
+        }
+        check_flags(o.seen.view_of(), ["dry-run", "reconcile-stale", "takeover-gc", "confirm-prior-gc-stopped", "holder"])?
+        bucket = parse_bucket(w[1].clone())?
+        if o.dry_run && o.reconcile_stale {
+            fail BadUsage { why: "--dry-run cannot be combined with --reconcile-stale" }
+        }
+        if o.takeover_gc && !o.confirm_prior_gc_stopped {
+            fail BadUsage { why: "--takeover-gc requires --confirm-prior-gc-stopped" }
+        }
+        if o.confirm_prior_gc_stopped && !o.takeover_gc {
+            fail BadUsage { why: "--confirm-prior-gc-stopped requires --takeover-gc" }
+        }
+    } else {
+        fail BadUsage { why: "unknown block command '$cmd'. Run: bs3 block --help" }
+    }
+
+    let timeout_default: u64 = if op == "gc" { 300_000 } else { 30_000 }
+    let (store, timeout_ms) = build_store(o, bucket.clone(), timeout_default)?
+    defer bs3blk.Store.close(move store)
+    let json = o.json
+    let ok = false
+    if op == "create" {
+        let size_bytes = match o.size {
+            .Some(v) => v,
+            .None => fail BadUsage { why: "create needs --size, for example --size 10G" },
+        }
+        let chunk_bytes = chunk_bytes_from_kb(o.chunk_kb ?? 256)?
+        let hd = bs3blk.create_volume(store, vol.clone(), size_bytes, chunk_bytes, now_wall_ms()?, timeout_ms)?
+        ok = say(head_out(hd, "created", json)?)
+    } else if op == "recover" {
+        let min_age = o.min_age_ms ?? 60_000
+        let hd = bs3blk.recover_volume(store, vol.clone(), now_wall_ms()?, min_age, timeout_ms)?
+        ok = say(head_out(hd, "recovered", json)?)
+    } else if op == "list" {
+        let vols = bs3blk.list_volumes(store, timeout_ms)?
+        let text = if json { volumes_json(vols.view_of()) } else { volumes_table(vols.view_of()) }
+        ok = say(text)
+    } else if op == "info" {
+        let hd = bs3blk.volume_info(store, vol.clone(), timeout_ms)?
+        if json {
+            let body = bs3blk.encode_head_doc(hd)?
+            ok = say("${std.text.from_utf8_lossy(body.view_of())}\n")
+        } else {
+            ok = say(head_info_text(hd))
+        }
+    } else if op == "resize" {
+        let new_size = match o.size {
+            .Some(v) => v,
+            .None => fail BadUsage { why: "resize needs --size, for example --size 10G" },
+        }
+        let hd = bs3blk.resize_volume(store, vol.clone(), new_size, o.allow_shrink, now_wall_ms()?, timeout_ms)?
+        ok = say(head_out(hd, "resized", json)?)
+    } else if op == "rm" {
+        let _ = bs3blk.remove_volume(store, vol.clone(), o.force_fenced, now_wall_ms()?, timeout_ms)?
+        ok = say(removed_output("volume", bucket.clone(), vol.clone(), "", json))
+    } else if op == "snapshot_create" {
+        let sd = bs3blk.snapshot_create(store, vol.clone(), snap.clone(), now_wall_ms()?, timeout_ms)?
+        ok = say(snap_out(sd, json)?)
+    } else if op == "snapshot_list" {
+        let snaps = bs3blk.snapshot_list(store, vol.clone(), timeout_ms)?
+        let text = if json {
+            snapshots_json(snaps.view_of())?
+        } else {
+            snapshots_table(snaps.view_of())
+        }
+        ok = say(text)
+    } else if op == "snapshot_rm" {
+        let _ = bs3blk.snapshot_rm(store, vol.clone(), snap.clone(), now_wall_ms()?, timeout_ms)?
+        ok = say(removed_output("snapshot", bucket.clone(), vol.clone(), snap.clone(), json))
+    } else if op == "clone" {
+        let hd = bs3blk.clone_volume(store, vol.clone(), snap.clone(), dst.clone(), now_wall_ms()?, timeout_ms)?
+        ok = say(head_out(hd, "cloned", json)?)
+    } else if op == "ops_list" {
+        let ops = bs3blk.ops_list(store, timeout_ms)?
+        let text = if json { ops_json(ops.view_of()) } else { ops_table(ops.view_of()) }
+        ok = say(text)
+    } else if op == "ops_reconcile" {
+        let filter_vol: Option<str> = match o.vol_uuid.clone() {
+            .Some(v) => {
+                if !bs3blk.is_hex_lower(v, 32) {
+                    fail BadUsage { why: "--vol-uuid must be 32 lowercase hex characters" }
+                }
+                .Some(v.clone())
+            }
+            .None => .None,
+        }
+        let filter_op: Option<str> = match o.op_id.clone() {
+            .Some(v) => {
+                if !bs3blk.is_hex_lower(v, 16) {
+                    fail BadUsage { why: "--op-id must be 16 lowercase hex characters" }
+                }
+                .Some(v.clone())
+            }
+            .None => .None,
+        }
+        let min_age = o.min_age_ms ?? 60_000
+        let entries = bs3blk.ops_reconcile(store, filter_vol, filter_op, now_wall_ms()?, min_age, timeout_ms)?
+        let text = if json { reconcile_json(entries.view_of()) } else { reconcile_table(entries.view_of()) }
+        ok = say(text)
+    } else if op == "unpin" {
+        let snap_opt: Option<str> = match o.snapshot.clone() {
+            .Some(s) => {
+                require_name(s.clone(), "snapshot")?
+                .Some(s.clone())
+            }
+            .None => .None,
+        }
+        let pd: bs3blk.PinDoc = match snap_opt {
+            .Some(s) => bs3blk.unpin_snap(store, vol.clone(), s.clone(), pin.clone(), timeout_ms)?,
+            .None => bs3blk.unpin_ro(store, vol.clone(), pin.clone(), timeout_ms)?,
+        }
+        ok = say(pin_out(pd, json)?)
+    } else if op == "gc" {
+        let holder = match o.holder.clone() {
+            .Some(h) => {
+                if h.trim().is_empty() {
+                    fail BadUsage { why: "--holder must not be empty" }
+                }
+                h.clone()
+            }
+            .None => "gc:cli",
+        }
+        let opts = bs3blk.GcOptions {
+            holder,
+            dry_run: o.dry_run,
+            reconcile_stale: o.reconcile_stale,
+            takeover_gc: o.takeover_gc,
+            confirm_prior_gc_stopped: o.confirm_prior_gc_stopped,
+            timeout_ms,
+        }
+        let report = bs3blk.run_gc(store, opts)?
+        ok = say(gc_output(report, json))
+    } else {
+        fail BadUsage { why: "unknown block operation '$op'" }
+    }
+    if ok { 0 } else { 1 }
+}
+
+priv fn help_text(words: [str]) -> str {
+    if words.is_empty() {
+        return """
+usage: bs3 block <command> [options]
+
+Manage bs3 block volumes, snapshots, pending operations and garbage collection.
+
+Commands:
+  create <bucket>/<vol> --size <N>[K|M|G|T] [--chunk-kb 64|256|1024]
+  recover <bucket>/<vol> [--min-age-ms <N>]
+  list <bucket>
+  info <bucket>/<vol>
+  resize <bucket>/<vol> --size <N>[K|M|G|T] [--allow-shrink]
+  rm <bucket>/<vol> [--force-fenced]
+  snapshot create <bucket>/<vol> <snap>
+  snapshot list <bucket>/<vol>
+  snapshot rm <bucket>/<vol> <snap>
+  clone <bucket>/<src>@<snap> <dst>
+  ops list <bucket>
+  ops reconcile <bucket> [--vol-uuid <32hex>] [--op-id <16hex>] [--min-age-ms <N>]
+  unpin <bucket>/<vol> <pin_id> [--snapshot <snap>]
+  gc <bucket> [--dry-run] [--reconcile-stale] [--takeover-gc --confirm-prior-gc-stopped] [--holder <id>]
+
+Common options (before or after the command):
+  --server URL         server URL (default: BS3_SERVER, S0_SERVER, or http://127.0.0.1:9000)
+  --access KEY         access key (default: BS3_ACCESS_KEY, S0_ACCESS_KEY, AWS_ACCESS_KEY_ID, MINIO_ROOT_USER)
+  --secret KEY         secret key (default: BS3_SECRET_KEY, S0_SECRET_KEY, AWS_SECRET_ACCESS_KEY, MINIO_ROOT_PASSWORD)
+  --region REGION      signing region (default: BS3_REGION, AWS_REGION, or us-east-1)
+  --prefix PREFIX      metadata key prefix (default: _bs3blk/)
+  --timeout-ms MS      deadline in milliseconds (default: 30000; gc: 300000)
+  --json               machine-readable JSON output
+  --plain-http         allow plain http to a non-loopback server
+  -h, --help           show this help
+
+Sizes accept raw bytes or a K, M, G or T suffix (powers of 1024).
+Exit status: 0 ok, 1 failed, 2 wrong usage.
+"""
+    }
+    let a = words[0].clone()
+    if a == "create" {
+        return """
+usage: bs3 block create <bucket>/<vol> --size <N>[K|M|G|T] [--chunk-kb 64|256|1024]
+
+Create an empty active volume and publish its name.
+
+  --size SIZE          volume size in bytes or with K, M, G or T suffix
+  --chunk-kb KB        chunk size: 64, 256 (default) or 1024
+  --json               print the created HeadDoc as JSON
+"""
+    }
+    if a == "recover" {
+        return """
+usage: bs3 block recover <bucket>/<vol> [--min-age-ms <N>]
+
+Reconcile pending ops for the volume and recover an active or staging volume.
+
+  --min-age-ms MS      only reconcile ops at least this old (default: 60000)
+  --json               print the recovered HeadDoc as JSON
+"""
+    }
+    if a == "list" {
+        return """
+usage: bs3 block list <bucket>
+
+List active volumes in the bucket.
+
+  --json               print a JSON array of volumes
+"""
+    }
+    if a == "info" {
+        return """
+usage: bs3 block info <bucket>/<vol>
+
+Show the HeadDoc metadata of one volume.
+
+  --json               print the full HeadDoc as JSON
+"""
+    }
+    if a == "resize" {
+        return """
+usage: bs3 block resize <bucket>/<vol> --size <N>[K|M|G|T] [--allow-shrink]
+
+Resize a detached active volume.
+
+  --size SIZE          new volume size in bytes or with K, M, G or T suffix
+  --allow-shrink       permit shrinking the volume
+  --json               print the updated HeadDoc as JSON
+"""
+    }
+    if a == "rm" {
+        return """
+usage: bs3 block rm <bucket>/<vol> [--force-fenced]
+
+Tombstone a volume head and name mapping without deleting objects.
+
+  --force-fenced       remove even if the volume is attached
+  --json               print the result as JSON
+"""
+    }
+    if a == "snapshot" {
+        if words.len() >= 2 && words[1] == "create" {
+            return """
+usage: bs3 block snapshot create <bucket>/<vol> <snap>
+
+Create an O(1) point-in-time snapshot of a volume.
+
+  --json               print the created SnapDoc as JSON
+"""
+        }
+        if words.len() >= 2 && words[1] == "list" {
+            return """
+usage: bs3 block snapshot list <bucket>/<vol>
+
+List active snapshots of a volume.
+
+  --json               print a JSON array of SnapDocs
+"""
+        }
+        if words.len() >= 2 && words[1] == "rm" {
+            return """
+usage: bs3 block snapshot rm <bucket>/<vol> <snap>
+
+Tombstone an active snapshot descriptor.
+
+  --json               print the result as JSON
+"""
+        }
+        return """
+usage: bs3 block snapshot <create|list|rm> ...
+
+Commands:
+  snapshot create <bucket>/<vol> <snap>
+  snapshot list <bucket>/<vol>
+  snapshot rm <bucket>/<vol> <snap>
+"""
+    }
+    if a == "clone" {
+        return """
+usage: bs3 block clone <bucket>/<src>@<snap> <dst>
+
+Clone a snapshot into an independent active volume named <dst>.
+
+  --json               print the created HeadDoc as JSON
+"""
+    }
+    if a == "ops" {
+        if words.len() >= 2 && words[1] == "list" {
+            return """
+usage: bs3 block ops list <bucket>
+
+List pending operations in root.json.
+
+  --json               print a JSON array of pending ops
+"""
+        }
+        if words.len() >= 2 && words[1] == "reconcile" {
+            return """
+usage: bs3 block ops reconcile <bucket> [--vol-uuid <32hex>] [--op-id <16hex>] [--min-age-ms <N>]
+
+Reconcile stale pending operations.
+
+  --vol-uuid HEX       only ops for this 32-hex volume uuid
+  --op-id HEX          only this 16-hex op id
+  --min-age-ms MS      only ops at least this old (default: 60000)
+  --json               print reconciliation entries as JSON
+"""
+        }
+        return """
+usage: bs3 block ops <list|reconcile> ...
+
+Commands:
+  ops list <bucket>
+  ops reconcile <bucket> [--vol-uuid <32hex>] [--op-id <16hex>] [--min-age-ms <N>]
+"""
+    }
+    if a == "unpin" {
+        return """
+usage: bs3 block unpin <bucket>/<vol> <pin_id> [--snapshot <snap>]
+
+Release a read-only or snapshot pin (active to released).
+
+  --snapshot SNAP      release a snapshot pin instead of a read-only pin
+  --json               print the released PinDoc as JSON
+"""
+    }
+    if a == "gc" {
+        return """
+usage: bs3 block gc <bucket> [--dry-run] [--reconcile-stale] [--takeover-gc --confirm-prior-gc-stopped] [--holder <id>]
+
+Run one coordinated offline mark-and-sweep GC pass.
+
+  --dry-run            mark only, do not delete
+  --reconcile-stale    reconcile pending ops while holding the GC lock
+  --takeover-gc        take over a GC lock held by another collector
+  --confirm-prior-gc-stopped  confirm the prior GC collector has stopped
+  --holder ID          GC lock holder (default: gc:cli)
+  --json               print the GC report as JSON
+"""
+    }
+    """
+usage: bs3 block <command> [options]
+
+Run `bs3 block --help` for the command list.
+"""
+}
+
+priv fn run_block(args: [str]) -> u8 needs { std.sys.Host, base.Outbound, bs3blk.BootClock } {
+    try {
+        let o = parse_opts(args)?
+        if o.help {
+            let h = help_text(o.words.view_of()).clone()
+            h.push("\n")
+            if say(h) { 0 } else { 1 }
+        } else {
+            dispatch(o)?
+        }
+    } catch {
+        BadUsage { why } => {
+            std.sys.Stdio.eprintln("bs3: $why")
+            2
+        }
+        bs3blk.BlkErr { msg, .. } => {
+            std.sys.Stdio.eprintln("bs3: $msg")
+            1
+        }
+    }
+}
