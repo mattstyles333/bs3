@@ -123,7 +123,16 @@ priv fn lease_resolve_active_name(
     if doc.state != "active" {
         fail BlkErr { errno: ENOENT, msg: "volume name is not active" }
     }
-    let uuid = Uuid128.from_hex(doc.vol_uuid)?
+    let uuid_res: Result<Uuid128, BlkErr> = try { Result.Ok(Uuid128.from_hex(doc.vol_uuid)?) } catch {
+        e => Result.Err(e),
+    }
+    let uuid = match uuid_res {
+        .Ok(u) => u,
+        .Err(_) => fail BlkErr { errno: EIO, msg: "volume name document has invalid vol_uuid" },
+    }
+    if doc.name != vol_name || uuid.is_zero() {
+        fail BlkErr { errno: EIO, msg: "volume name document identity mismatch" }
+    }
     (doc, uuid)
 }
 
@@ -146,6 +155,9 @@ priv fn lease_get_head(
         .Found { body, etag } => (body, etag),
     }
     let head = decode_head_doc(body_etag.0.view_of())?
+    if head.uuid != vol_uuid.to_hex() {
+        fail BlkErr { errno: EIO, msg: "head uuid mismatch" }
+    }
     lease_HeadGet { head, etag: body_etag.1, after_ms: after }
 }
 
@@ -192,6 +204,9 @@ priv fn lease_attach_prepare(
     if first.head.state != "active" {
         fail BlkErr { errno: ENOENT, msg: "volume head is not active" }
     }
+    if first.head.uuid != vol_uuid_hex {
+        fail BlkErr { errno: EIO, msg: "head uuid mismatch" }
+    }
     let current = first.head
     let etag = first.etag
     let last_get_ms = first.after_ms
@@ -203,6 +218,9 @@ priv fn lease_attach_prepare(
         } else {
             while true {
                 let ttl = current.lease_ttl_ms
+                if !valid_lease_ttl(ttl) {
+                    fail BlkErr { errno: EINVAL, msg: "invalid lease_ttl_ms in head during takeover observation" }
+                }
                 let guard = takeover_guard_ms(ttl)
                 let obs = if ttl > std.u64.MAX - guard { std.u64.MAX } else { ttl + guard }
                 let obs_until = if last_get_ms > std.u64.MAX - obs {
@@ -301,8 +319,27 @@ priv fn lease_cas_head_locked(
     store: Store,
     mut snap: HeadSnap,
     new_head: HeadDoc,
+    extend_deadline: bool,
 ) -> HeadSnap needs { base.Outbound, bs3blk.BootClock, std.sys.Clock } fails { BlkErr } {
     l.check_valid()?
+    if snap.head.state != "active" {
+        fail BlkErr { errno: EIO, msg: "head is not active" }
+    }
+    if snap.head.holder != l.holder {
+        fail BlkErr { errno: EIO, msg: "head holder does not match lease" }
+    }
+    if new_head.uuid != snap.head.uuid {
+        fail BlkErr { errno: EIO, msg: "head uuid mismatch in CAS update" }
+    }
+    if new_head.epoch != snap.head.epoch {
+        fail BlkErr { errno: EINVAL, msg: "head epoch must not change" }
+    }
+    if snap.head.rev == std.u64.MAX {
+        fail BlkErr { errno: EIO, msg: "head rev overflow" }
+    }
+    if new_head.rev != snap.head.rev + 1 {
+        fail BlkErr { errno: EINVAL, msg: "head rev must advance by exactly one" }
+    }
     let now = boottime_ms()?
     let deadline = std.sync.Shared.with(l.local_deadline_ms) { a => a.load(.Acquire) }
     let budget = CasBudget.for_lease(now, deadline)?
@@ -328,7 +365,18 @@ priv fn lease_cas_head_locked(
             if l.is_fenced() {
                 fail BlkErr { errno: EIO, msg: "lease fenced before commit was accepted" }
             }
-            let next_deadline = compute_lease_deadline_ms(first_send_ms, l.ttl_ms)?
+            let deadline_res: Result<u64, BlkErr> = try {
+                Result.Ok(compute_lease_deadline_ms(first_send_ms, l.ttl_ms)?)
+            } catch {
+                e => Result.Err(e),
+            }
+            let next_deadline = match deadline_res {
+                .Ok(d) => d,
+                .Err(_) => {
+                    l.trip_fence()
+                    fail BlkErr { errno: EIO, msg: "lease deadline computation failed after commit" }
+                }
+            }
             let now_after = boottime_ms() ?? 0u64
             if now_after == 0u64
                 || next_deadline <= COMPLETION_GUARD_MS
@@ -337,9 +385,14 @@ priv fn lease_cas_head_locked(
                 l.trip_fence()
                 fail BlkErr { errno: EIO, msg: "lease deadline passed before commit was accepted" }
             }
-            let old_deadline = std.sync.Shared.with(l.local_deadline_ms) { a => a.load(.Acquire) }
-            let new_deadline = if next_deadline > old_deadline { next_deadline } else { old_deadline }
-            std.sync.Shared.with(l.local_deadline_ms) { a => a.store(new_deadline, .Release) }
+            if extend_deadline {
+                let old_deadline = std.sync.Shared.with(l.local_deadline_ms) { a => a.load(.Acquire) }
+                let new_deadline = if next_deadline > old_deadline { next_deadline } else { old_deadline }
+                std.sync.Shared.with(l.local_deadline_ms) { a => a.store(new_deadline, .Release) }
+            }
+            if l.is_fenced() {
+                fail BlkErr { errno: EIO, msg: "lease fenced before commit was accepted" }
+            }
             snap.head = lease_clone_head(new_head)
             snap.etag = etag
             HeadSnap { head: lease_clone_head(snap.head), etag: snap.etag.clone() }
@@ -472,18 +525,11 @@ pub fn attach_rw(
             fail e
         }
     }
-    let budget_res: Result<CasBudget, BlkErr> = try {
-        Result.Ok(CasBudget.for_lease(now_pre, deadline_ms)?)
-    } catch {
-        e => Result.Err(e),
+    if now_pre >= deadline_ms {
+        lease_cancel_quiet(store, ticket2, deadline_ms)
+        fail BlkErr { errno: EIO, msg: "attach deadline exceeded" }
     }
-    let budget = match budget_res {
-        .Ok(b) => b,
-        .Err(e) => {
-            lease_cancel_quiet(store, ticket2, deadline_ms)
-            fail e
-        }
-    }
+    let budget = lease_control_budget(deadline_ms)
     let fenced = std.sync.Shared.new_atomic<bool>(false)
     let cas_fence: Option<std.sync.Shared<std.sync.Atomic<bool>>> = .Some(std.sync.Shared.share(fenced))
     defer match move cas_fence {
@@ -508,7 +554,6 @@ pub fn attach_rw(
         .Ok(o) => o,
         .Err(e) => {
             std.sync.Shared.release_atomic(move fenced)
-            lease_cancel_quiet(store, ticket2, deadline_ms)
             fail e
         }
     }
@@ -548,6 +593,11 @@ pub fn attach_rw(
                     std.sync.Shared.release_atomic(move fenced)
                     fail e
                 }
+            }
+            let now_final = boottime_ms() ?? 0u64
+            if now_final == 0u64 || now_final >= initial_deadline - COMPLETION_GUARD_MS {
+                std.sync.Shared.release_atomic(move fenced)
+                fail BlkErr { errno: EIO, msg: "lease deadline passed after fence unregister" }
             }
             let local_deadline_ms = std.sync.Shared.new_atomic<u64>(initial_deadline)
             let stop = std.sync.Shared.new_atomic<bool>(false)
@@ -603,7 +653,6 @@ pub fn attach_rw(
         }
         .Rejected { errno, msg } => {
             std.sync.Shared.release_atomic(move fenced)
-            lease_cancel_quiet(store, ticket2, deadline_ms)
             fail BlkErr { errno: if errno == 0 { EIO } else { errno }, msg }
         }
         .Uncertain { msg } => {
@@ -660,7 +709,16 @@ pub fn RwLease.check_valid(l: RwLease) -> () needs { bs3blk.BootClock } fails { 
     if l.is_fenced() {
         fail BlkErr { errno: EIO, msg: "lease is fenced" }
     }
-    let now = boottime_ms()?
+    let now_res: Result<u64, BlkErr> = try { Result.Ok(boottime_ms()?) } catch {
+        e => Result.Err(e),
+    }
+    let now = match now_res {
+        .Ok(n) => n,
+        .Err(_) => {
+            l.trip_fence()
+            fail BlkErr { errno: EIO, msg: "boottime_ms failed; lease fenced" }
+        }
+    }
     let deadline = std.sync.Shared.with(l.local_deadline_ms) { a => a.load(.Acquire) }
     if deadline <= COMPLETION_GUARD_MS || now >= deadline - COMPLETION_GUARD_MS {
         l.trip_fence()
@@ -681,9 +739,23 @@ pub fn RwLease.cas_head(
     l: RwLease,
     store: Store,
     new_head: HeadDoc,
-) -> HeadSnap needs { base.Outbound, bs3blk.BootClock, std.sys.Clock, std.sys.Random } fails { BlkErr } {
+) -> HeadSnap needs { base.Outbound, bs3blk.BootClock, std.sys.Clock } fails { BlkErr } {
     std.sync.Shared.with_mutex(l.head_mu) { mut snap =>
-        lease_cas_head_locked(l, store, mut snap, new_head)?
+        lease_cas_head_locked(l, store, mut snap, new_head, true)?
+    }
+}
+
+/// CAS-updates `head.json` under `head_mu` by building the next document from the
+/// exact locked `HeadDoc`, then validating and committing it with the lease budget.
+pub fn RwLease.cas_head_with(
+    l: RwLease,
+    store: Store,
+    build: (HeadDoc) -> HeadDoc fails E,
+) -> HeadSnap needs { base.Outbound, bs3blk.BootClock, std.sys.Clock } fails { BlkErr, E } {
+    std.sync.Shared.with_mutex(l.head_mu) { mut snap =>
+        let current = lease_clone_head(snap.head)
+        let new_head = build(current)?
+        lease_cas_head_locked(l, store, mut snap, new_head, true)?
     }
 }
 
@@ -726,7 +798,7 @@ pub fn RwLease.renew_once(
             created_ms: snap.head.created_ms,
             parent_snapshot: snap.head.parent_snapshot.clone(),
         }
-        let _ = lease_cas_head_locked(l, store, mut snap, new_head)?
+        let _ = lease_cas_head_locked(l, store, mut snap, new_head, true)?
         ()
     }
 }
@@ -774,45 +846,55 @@ pub fn RwLease.detach_clean(
     store: Store,
 ) -> () needs { base.Outbound, bs3blk.BootClock, std.sys.Clock, std.sys.Random } fails { BlkErr } {
     std.sync.Shared.with(l.stop) { a => a.store(true, .Release) }
-    if l.is_fenced() {
-        fail BlkErr { errno: EIO, msg: "lease is fenced; skipping holder clear" }
-    }
-    l.check_valid()?
-    std.sync.Shared.with_mutex(l.head_mu) { mut snap =>
+    let cleared_res: Result<(), BlkErr> = try {
+        if l.is_fenced() {
+            fail BlkErr { errno: EIO, msg: "lease is fenced; skipping holder clear" }
+        }
         l.check_valid()?
-        if snap.head.holder != l.holder {
-            l.trip_fence()
-            fail BlkErr { errno: EIO, msg: "head holder does not match lease" }
+        std.sync.Shared.with_mutex(l.head_mu) { mut snap =>
+            l.check_valid()?
+            if snap.head.holder != l.holder {
+                l.trip_fence()
+                fail BlkErr { errno: EIO, msg: "head holder does not match lease" }
+            }
+            if snap.head.rev == std.u64.MAX {
+                l.trip_fence()
+                fail BlkErr { errno: EIO, msg: "head rev overflow" }
+            }
+            let cid = rand_commit_id()
+            let cleared = HeadDoc {
+                format: snap.head.format,
+                state: snap.head.state.clone(),
+                uuid: snap.head.uuid.clone(),
+                name: snap.head.name.clone(),
+                size_bytes: snap.head.size_bytes,
+                chunk_bytes: snap.head.chunk_bytes,
+                epoch: snap.head.epoch,
+                rev: snap.head.rev + 1,
+                data_rev: snap.head.data_rev,
+                commit_id: cid,
+                holder: "",
+                lease_ttl_ms: snap.head.lease_ttl_ms,
+                base_root: snap.head.base_root.clone(),
+                base_wal_seq: snap.head.base_wal_seq,
+                wal_epoch: snap.head.wal_epoch,
+                wal_seq: snap.head.wal_seq,
+                wal_tail: snap.head.wal_tail.clone(),
+                next_chunk_seq: snap.head.next_chunk_seq,
+                created_ms: snap.head.created_ms,
+                parent_snapshot: snap.head.parent_snapshot.clone(),
+            }
+            let _ = lease_cas_head_locked(l, store, mut snap, cleared, false)?
+            ()
         }
-        if snap.head.rev == std.u64.MAX {
-            l.trip_fence()
-            fail BlkErr { errno: EIO, msg: "head rev overflow" }
-        }
-        let cid = rand_commit_id()
-        let cleared = HeadDoc {
-            format: snap.head.format,
-            state: snap.head.state.clone(),
-            uuid: snap.head.uuid.clone(),
-            name: snap.head.name.clone(),
-            size_bytes: snap.head.size_bytes,
-            chunk_bytes: snap.head.chunk_bytes,
-            epoch: snap.head.epoch,
-            rev: snap.head.rev + 1,
-            data_rev: snap.head.data_rev,
-            commit_id: cid,
-            holder: "",
-            lease_ttl_ms: snap.head.lease_ttl_ms,
-            base_root: snap.head.base_root.clone(),
-            base_wal_seq: snap.head.base_wal_seq,
-            wal_epoch: snap.head.wal_epoch,
-            wal_seq: snap.head.wal_seq,
-            wal_tail: snap.head.wal_tail.clone(),
-            next_chunk_seq: snap.head.next_chunk_seq,
-            created_ms: snap.head.created_ms,
-            parent_snapshot: snap.head.parent_snapshot.clone(),
-        }
-        let _ = lease_cas_head_locked(l, store, mut snap, cleared)?
-        ()
+        Result.Ok(())
+    } catch {
+        e => Result.Err(e),
+    }
+    l.trip_fence()
+    match cleared_res {
+        .Ok(()) => (),
+        .Err(e) => fail e,
     }
 }
 
@@ -830,14 +912,19 @@ pub fn RwLease.clone_handle(l: RwLease) -> RwLease {
     }
 }
 
-/// Releases one handle to the lease, signaling stop and dropping shared state at the last handle.
+/// Releases one handle to the lease, dropping shared state at the last handle without
+/// stopping shared background loops.
 pub fn RwLease.close(move l: RwLease) {
     let RwLease { vol_uuid: _, vol_name: _, holder: _, ttl_ms: _, head_mu, fenced, local_deadline_ms, stop } = move l
-    std.sync.Shared.with(stop) { a => a.store(true, .Release) }
     std.sync.Shared.release_mutex(move head_mu)
     std.sync.Shared.release_atomic(move fenced)
     std.sync.Shared.release_atomic(move local_deadline_ms)
     std.sync.Shared.release_atomic(move stop)
+}
+
+/// Signals the shared watchdog and renewer loops to stop without releasing handles.
+pub fn RwLease.request_stop(l: RwLease) {
+    std.sync.Shared.with(l.stop) { a => a.store(true, .Release) }
 }
 
 /// Stops and joins the independent watchdog thread and releases its stop handle.
@@ -863,6 +950,9 @@ priv fn lease_ro_pin_read_head(
     let hg = lease_get_head(store, vol_uuid, deadline_ms)?
     if hg.head.state != "active" {
         fail BlkErr { errno: ENOENT, msg: "volume head is not active" }
+    }
+    if hg.head.uuid != vol_uuid_hex {
+        fail BlkErr { errno: EIO, msg: "head uuid mismatch" }
     }
     if require_detached && !hg.head.holder.is_empty() {
         fail BlkErr { errno: EBUSY, msg: "volume is attached; detached state required for read-only pin" }
@@ -1040,7 +1130,6 @@ pub fn attach_ro_pin(
     let outcome = match cas_result {
         .Ok(o) => o,
         .Err(e) => {
-            lease_cancel_quiet(store, ticket2, deadline_ms)
             fail e
         }
     }
@@ -1054,7 +1143,6 @@ pub fn attach_ro_pin(
             fail BlkErr { errno: EIO, msg: "read-only pin key already exists" }
         }
         .Rejected { errno, msg } => {
-            lease_cancel_quiet(store, ticket2, deadline_ms)
             fail BlkErr { errno: if errno == 0 { EIO } else { errno }, msg }
         }
         .Uncertain { msg } => fail BlkErr { errno: EIO, msg },
@@ -1088,6 +1176,10 @@ pub fn attach_snapshot_pin(
         manifest_remaining(deadline_ms)?,
     )?
     let snap_res: Result<SnapDoc, BlkErr> = try {
+        let (name2, uuid2) = lease_resolve_active_name(store, vol_name, deadline_ms)?
+        if name2.vol_uuid != vol_uuid_hex || uuid2.to_hex() != vol_uuid_hex {
+            fail BlkErr { errno: ENOENT, msg: "volume name mapping changed during snapshot pin attach" }
+        }
         Result.Ok(lease_snap_pin_read_snap(
             store,
             vol_uuid,
@@ -1187,7 +1279,6 @@ pub fn attach_snapshot_pin(
     let outcome = match cas_result {
         .Ok(o) => o,
         .Err(e) => {
-            lease_cancel_quiet(store, ticket2, deadline_ms)
             fail e
         }
     }
@@ -1201,7 +1292,6 @@ pub fn attach_snapshot_pin(
             fail BlkErr { errno: EIO, msg: "snapshot pin key already exists" }
         }
         .Rejected { errno, msg } => {
-            lease_cancel_quiet(store, ticket2, deadline_ms)
             fail BlkErr { errno: if errno == 0 { EIO } else { errno }, msg }
         }
         .Uncertain { msg } => fail BlkErr { errno: EIO, msg },
@@ -1217,6 +1307,30 @@ pub fn release_pin(
     let deadline_ms = manifest_timeout_deadline(timeout_ms)?
     if lease.pin.state != "active" {
         fail BlkErr { errno: EINVAL, msg: "pin is not active" }
+    }
+    if !is_hex_lower(lease.pin.pin_id, 32) || !is_hex_lower(lease.pin.vol_uuid, 32) {
+        fail BlkErr { errno: EINVAL, msg: "invalid pin identity" }
+    }
+    if !lease.pin.snap_name.is_empty() && !valid_name(lease.pin.snap_name) {
+        fail BlkErr { errno: EINVAL, msg: "invalid pin snap_name" }
+    }
+    let pin_uuid_res: Result<Uuid128, BlkErr> = try { Result.Ok(Uuid128.from_hex(lease.pin.vol_uuid)?) } catch {
+        e => Result.Err(e),
+    }
+    let pin_uuid = match pin_uuid_res {
+        .Ok(u) => u,
+        .Err(_) => fail BlkErr { errno: EINVAL, msg: "invalid pin vol_uuid" },
+    }
+    if pin_uuid.is_zero() {
+        fail BlkErr { errno: EINVAL, msg: "invalid pin vol_uuid" }
+    }
+    let canonical_key = if lease.pin.snap_name.is_empty() {
+        ro_pin_key("", pin_uuid, lease.pin.pin_id)
+    } else {
+        snap_pin_key("", pin_uuid, lease.pin.snap_name, lease.pin.pin_id)
+    }
+    if lease.pin_key != canonical_key {
+        fail BlkErr { errno: EINVAL, msg: "pin_key does not match canonical pin identity" }
     }
     let cid = rand_commit_id()
     let released = PinDoc {
@@ -1257,7 +1371,29 @@ pub fn release_pin(
     )?
     match outcome {
         .Committed { .. } => released,
-        .Conflict => fail BlkErr { errno: EIO, msg: "pin CAS conflict on release" },
+        .Conflict => {
+            let rem = manifest_remaining(deadline_ms)?
+            let got = try { store.get(lease.pin_key, rem)? } catch {
+                BlkErr { msg, .. } => fail BlkErr { errno: EIO, msg },
+            }
+            let reread_body = match got {
+                .NotFound => fail BlkErr { errno: EIO, msg: "pin CAS conflict and pin missing on reread" },
+                .Found { body, etag: _ } => body,
+            }
+            let current = try { decode_pin_doc(reread_body.view_of())? } catch {
+                BlkErr { msg, .. } => fail BlkErr { errno: EIO, msg },
+            }
+            if current.pin_id != lease.pin.pin_id
+                || current.vol_uuid != lease.pin.vol_uuid
+                || current.snap_name != lease.pin.snap_name
+            {
+                fail BlkErr { errno: EIO, msg: "pin CAS conflict and reread identity mismatch" }
+            }
+            if current.state != "released" {
+                fail BlkErr { errno: EIO, msg: "pin CAS conflict and reread state is not released" }
+            }
+            current
+        }
         .Rejected { errno, msg } => fail BlkErr { errno: if errno == 0 { EIO } else { errno }, msg },
         .Uncertain { msg } => fail BlkErr { errno: EIO, msg },
     }
