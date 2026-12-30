@@ -32,7 +32,8 @@ pub fn PackBuilder.size(b: PackBuilder) -> u64 { b.gone + b.out.len() }
 pub fn PackBuilder.take(mut b: PackBuilder, n: u64) -> Option<Vec<u8>>
     ensures { r => match r { .Some(d) => d.len() == n, .None => true } }
 {
-    if b.read + n > b.out.len() { return .None }
+    let avail = b.out.len() - b.read
+    if n > avail { return .None }
     let d = b.out.view_range(b.read, b.read + n).to_vec()
     b.read += n
     if b.read == b.out.len() {

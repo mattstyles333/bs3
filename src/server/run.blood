@@ -318,7 +318,7 @@ pub fn run_worker(p: Post, seat: u64, mut poll: std.sys.Poller, w: Work) needs {
         match w {
             .Log => write_log(line.take(std.u64.MAX, std.u64.MAX), mut away),
             .Write { disk, .. } => { write_disk(disk, line.take(BATCH_BYTES, BATCH_COUNT), mut away); more = true }
-            .Load { disk } => write_disk(disk, line.take(BATCH_BYTES, BATCH_COUNT), mut away),
+            .Load { disk } => write_disk(disk, line.take(BATCH_BYTES, 1), mut away),
             .Read { disk } => {
                 let mail = line.take(std.u64.MAX, std.u64.MAX)
                 for m in move mail {

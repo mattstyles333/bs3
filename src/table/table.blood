@@ -104,7 +104,8 @@ pub fn Builder.take(mut b: Builder, n: u64) -> Option<Vec<u8>>
     ensures { r => match r { .Some(d) => d.len() == n, .None => true } }
 {
     let ready = if b.count > 0 { b.start - b.gone } else { b.out.len() }
-    if b.read + n > ready { return .None }
+    let avail = ready - b.read
+    if n > avail { return .None }
     let d = b.out.view_range(b.read, b.read + n).to_vec()
     b.read += n
     if b.read == ready {
