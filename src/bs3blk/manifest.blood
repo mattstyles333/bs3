@@ -64,7 +64,7 @@ priv fn load_root_until(
     expected_chunk_bytes: u32,
     deadline_ms: u64,
 ) -> RootMap needs { base.Outbound, bs3blk.BootClock, std.sys.Clock } fails { BlkErr } {
-    let _ = validate_volume_size_eio(expected_size_bytes, expected_chunk_bytes)?
+    let max_chunks = validate_volume_size_eio(expected_size_bytes, expected_chunk_bytes)?
     validate_rel_key(rel_key)?
     let rem = manifest_remaining(deadline_ms)?
     let got = try { store.get(rel_key, rem)? } catch {
@@ -78,9 +78,18 @@ priv fn load_root_until(
         .Found { body, etag: _ } => body,
         .NotFound => fail BlkErr { errno: EIO, msg: "root object not found" },
     }
-    try { decode_root_map(body.view_of(), expected_size_bytes, expected_chunk_bytes)? } catch {
+    let root = try { decode_root_map(body.view_of(), expected_size_bytes, expected_chunk_bytes)? } catch {
         BlkErr { msg, .. } => fail BlkErr { errno: EIO, msg },
     }
+    let ri: u64 = 0
+    while ri < root.entries.len() {
+        let sref = root.entries[ri]
+        if sref.shard_idx.to_u64() * SHARD_CHUNKS >= max_chunks {
+            fail BlkErr { errno: EIO, msg: "root shard_idx exceeds volume capacity" }
+        }
+        ri += 1
+    }
+    root
 }
 
 /// Loads and verifies a `.root` manifest; any absence, corruption, or mismatch fails `EIO`.
@@ -456,14 +465,22 @@ priv fn manifest_page_map_until(
     store: Store,
     sref: Option<ShardRef>,
     chunk_bytes: u32,
+    max_chunks: u64,
     deadline_ms: u64,
 ) -> Map<u64, ChunkId> needs { base.Outbound, bs3blk.BootClock, std.sys.Clock } fails { BlkErr } {
     let m: Map<u64, ChunkId> = Map.new()
     if sref is .Some(r) {
         let page = load_shard_until(store, r, chunk_bytes, deadline_ms)?
+        let lo = r.shard_idx.to_u64() * SHARD_CHUNKS
         let i: u64 = 0
         while i < page.entries.len() {
             let e = page.entries[i]
+            if e.chunk_idx < lo || e.chunk_idx >= max_chunks {
+                fail BlkErr { errno: EIO, msg: "shard entry chunk_idx exceeds volume capacity" }
+            }
+            if e.chunk_id.is_zero() {
+                fail BlkErr { errno: EIO, msg: "shard entry has zero chunk_id" }
+            }
             m.insert(e.chunk_idx, e.chunk_id)
             i += 1
         }
@@ -572,7 +589,7 @@ priv fn fold_wals_until(
     while ti < touched.len() {
         let sh = touched[ti]
         let list: Vec<WalEntry> = deltas.lookup(sh) ?? Vec.new()
-        let page_map = manifest_page_map_until(store, refs.lookup(sh), chunk_bytes, deadline_ms)?
+        let page_map = manifest_page_map_until(store, refs.lookup(sh), chunk_bytes, max_chunks, deadline_ms)?
         let _ = manifest_apply_wal_entries(mut page_map, list, max_chunks)
         let entries = manifest_sorted_entries(page_map)
         if entries.is_empty() {
@@ -704,7 +721,7 @@ pub fn truncate_root(
         let sh = touched[ti]
         if sh < boundary_shard {
             let list: Vec<WalEntry> = deltas.lookup(sh) ?? Vec.new()
-            let page_map = manifest_page_map_until(store, refs.lookup(sh), chunk_bytes, deadline_ms)?
+            let page_map = manifest_page_map_until(store, refs.lookup(sh), chunk_bytes, old_chunks, deadline_ms)?
             let _ = manifest_apply_wal_entries(mut page_map, list, new_chunks)
             let entries = manifest_sorted_entries(page_map)
             if entries.is_empty() {
@@ -732,7 +749,7 @@ pub fn truncate_root(
         bi += 1
     }
     if boundary_had_ref || boundary_touched {
-        let page_map = manifest_page_map_until(store, boundary_ref, chunk_bytes, deadline_ms)?
+        let page_map = manifest_page_map_until(store, boundary_ref, chunk_bytes, old_chunks, deadline_ms)?
         let modified = false
 
         let keys: Vec<u64> = []

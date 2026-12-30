@@ -18,6 +18,9 @@ pub struct CasBudget {
 }
 
 /// Expected exact document shape for reconciling an uncertain CAS outcome.
+/// `RootDoc.op` is compared field-for-field whenever `expect_op_present` is set;
+/// with `expect_op_present == false` and `.Some(op)`, no entry with `op.id` may exist;
+/// with `expect_op_present == false` and `.None`, only format + GC fields are checked.
 @derive(Eq, Show)
 pub enum CasMatch {
     Head(HeadDoc)
@@ -29,8 +32,7 @@ pub enum CasMatch {
         gc_state: str
         gc_holder: str
         gc_commit_id: str
-        op_id: str
-        op_phase: str
+        op: Option<PendingOp>
         expect_op_present: bool
     }
 }
@@ -152,12 +154,27 @@ priv fn cas_wal_tail_eq(a: [WalRef], b: [WalRef]) -> bool {
     true
 }
 
+priv fn cas_pending_op_eq(a: PendingOp, b: PendingOp) -> bool {
+    a.id == b.id
+        && a.op == b.op
+        && a.phase == b.phase
+        && a.vol_uuid == b.vol_uuid
+        && a.src_vol_uuid == b.src_vol_uuid
+        && a.src_snap_name == b.src_snap_name
+        && a.target_key == b.target_key
+        && a.cond_mode == b.cond_mode
+        && a.if_match == b.if_match
+        && a.commit_id == b.commit_id
+        && a.at_ms == b.at_ms
+}
+
 /// Verifies a committed `HeadDoc` still matches the exact expected fields and `commit_id`.
 pub fn verify_head_commit(raw: [u8], expected: HeadDoc) -> bool {
     let got = try { decode_head_doc(raw)? } catch {
         BlkErr { .. } => return false,
     }
-    got.state == expected.state
+    got.format == expected.format
+        && got.state == expected.state
         && got.uuid == expected.uuid
         && got.name == expected.name
         && got.size_bytes == expected.size_bytes
@@ -174,6 +191,8 @@ pub fn verify_head_commit(raw: [u8], expected: HeadDoc) -> bool {
         && got.wal_seq == expected.wal_seq
         && cas_wal_tail_eq(got.wal_tail.view_of(), expected.wal_tail.view_of())
         && got.next_chunk_seq == expected.next_chunk_seq
+        && got.created_ms == expected.created_ms
+        && got.parent_snapshot == expected.parent_snapshot
 }
 
 /// Verifies a committed `NameDoc` still matches the exact expected fields and `commit_id`.
@@ -181,7 +200,8 @@ pub fn verify_name_commit(raw: [u8], expected: NameDoc) -> bool {
     let got = try { decode_name_doc(raw)? } catch {
         BlkErr { .. } => return false,
     }
-    got.gen == expected.gen
+    got.format == expected.format
+        && got.gen == expected.gen
         && got.state == expected.state
         && got.name == expected.name
         && got.vol_uuid == expected.vol_uuid
@@ -193,14 +213,19 @@ pub fn verify_snap_commit(raw: [u8], expected: SnapDoc) -> bool {
     let got = try { decode_snap_doc(raw)? } catch {
         BlkErr { .. } => return false,
     }
-    got.gen == expected.gen
+    got.format == expected.format
+        && got.gen == expected.gen
         && got.state == expected.state
         && got.snap_name == expected.snap_name
         && got.vol_uuid == expected.vol_uuid
+        && got.vol_name == expected.vol_name
+        && got.size_bytes == expected.size_bytes
+        && got.chunk_bytes == expected.chunk_bytes
         && got.base_root == expected.base_root
         && got.wal_epoch == expected.wal_epoch
         && cas_wal_tail_eq(got.wal_tail.view_of(), expected.wal_tail.view_of())
         && got.commit_id == expected.commit_id
+        && got.created_ms == expected.created_ms
 }
 
 /// Verifies a committed `PinDoc` still matches the exact expected fields and `commit_id`.
@@ -208,13 +233,19 @@ pub fn verify_pin_commit(raw: [u8], expected: PinDoc) -> bool {
     let got = try { decode_pin_doc(raw)? } catch {
         BlkErr { .. } => return false,
     }
-    got.state == expected.state
+    got.format == expected.format
+        && got.state == expected.state
         && got.pin_id == expected.pin_id
         && got.commit_id == expected.commit_id
         && got.holder == expected.holder
         && got.vol_uuid == expected.vol_uuid
         && got.snap_name == expected.snap_name
+        && got.size_bytes == expected.size_bytes
+        && got.chunk_bytes == expected.chunk_bytes
         && got.base_root == expected.base_root
+        && got.wal_epoch == expected.wal_epoch
+        && cas_wal_tail_eq(got.wal_tail.view_of(), expected.wal_tail.view_of())
+        && got.created_ms == expected.created_ms
 }
 
 /// Verifies `root.json` GC fence fields and `gc_commit_id` exactly.
@@ -228,7 +259,8 @@ pub fn verify_root_doc_commit(
     let got = try { decode_root_doc(raw)? } catch {
         BlkErr { .. } => return false,
     }
-    got.gc_epoch == expected_gc_epoch
+    got.format == FORMAT_VERSION
+        && got.gc_epoch == expected_gc_epoch
         && got.gc_state == expected_gc_state
         && got.gc_holder == expected_gc_holder
         && got.gc_commit_id == expected_commit_id
@@ -246,31 +278,84 @@ pub fn verify_cas_match(raw: [u8], expected: CasMatch) -> bool {
             gc_state,
             gc_holder,
             gc_commit_id,
-            op_id,
-            op_phase,
+            op,
             expect_op_present,
         } => {
             let got = try { decode_root_doc(raw)? } catch {
                 BlkErr { .. } => return false,
             }
-            if got.gc_epoch != gc_epoch
+            if got.format != FORMAT_VERSION
+                || got.gc_epoch != gc_epoch
                 || got.gc_state != gc_state
                 || got.gc_holder != gc_holder
                 || got.gc_commit_id != gc_commit_id {
                 return false
             }
-            let matches: u64 = 0
-            let phase_ok = false
-            for op in got.pending_ops {
-                if op.id == op_id {
-                    matches += 1
-                    if op.phase == op_phase { phase_ok = true }
+            if expect_op_present {
+                if op is .Some(want) {
+                    let matches: u64 = 0
+                    let exact = false
+                    for p in got.pending_ops {
+                        if p.id == want.id {
+                            matches += 1
+                            if cas_pending_op_eq(p, want) { exact = true }
+                        }
+                    }
+                    matches == 1 && exact
+                } else {
+                    false
+                }
+            } else {
+                if op is .Some(want) {
+                    let absent = true
+                    for p in got.pending_ops {
+                        if p.id == want.id { absent = false }
+                    }
+                    absent
+                } else {
+                    true
                 }
             }
+        }
+    }
+}
+
+/// Verifies `body` decodes cleanly as and matches the complete `CasMatch` expectation.
+pub fn matches_cas_target(body: [u8], expected: CasMatch) -> bool {
+    verify_cas_match(body, expected)
+}
+
+priv fn cas_validate_commit_pair(doc_commit_id: str, expected_commit_id: str) fails { BlkErr } {
+    if !is_hex_lower(expected_commit_id, 32) || doc_commit_id != expected_commit_id {
+        fail BlkErr {
+            errno: EINVAL,
+            msg: "expected_commit_id must be 32 lowercase hex and match CasMatch commit_id",
+        }
+    }
+}
+
+priv fn cas_validate_commit_binding(expected: CasMatch, expected_commit_id: str) fails { BlkErr } {
+    match expected {
+        .Head(doc) => cas_validate_commit_pair(doc.commit_id, expected_commit_id)?,
+        .Name(doc) => cas_validate_commit_pair(doc.commit_id, expected_commit_id)?,
+        .Snap(doc) => cas_validate_commit_pair(doc.commit_id, expected_commit_id)?,
+        .Pin(doc) => cas_validate_commit_pair(doc.commit_id, expected_commit_id)?,
+        .RootDoc { gc_commit_id, op, expect_op_present, .. } => {
+            if !gc_commit_id.is_empty() {
+                cas_validate_commit_pair(gc_commit_id, expected_commit_id)?
+                return
+            }
             if expect_op_present {
-                matches == 1 && phase_ok
-            } else {
-                matches == 0
+                if op is .Some(pending) && !pending.commit_id.is_empty() {
+                    cas_validate_commit_pair(pending.commit_id, expected_commit_id)?
+                    return
+                }
+            }
+            if !expected_commit_id.is_empty() {
+                fail BlkErr {
+                    errno: EINVAL,
+                    msg: "expected_commit_id must be empty when CasMatch carries no commit_id",
+                }
             }
         }
     }
@@ -304,6 +389,11 @@ priv fn cas_reconcile_after_412(
                 return .Uncertain { msg: "CAS reconciliation past deadline" }
             }
             if verify_cas_match(body.view_of(), expected) {
+                if cas_is_fenced(fenced) { return .Uncertain { msg: "fenced" } }
+                let confirmed = boottime_ms()?
+                if confirmed > budget.deadline_ms {
+                    return .Uncertain { msg: "CAS reconciliation past deadline" }
+                }
                 .Committed { etag, first_send_ms: t_first_send }
             } else {
                 .Conflict
@@ -325,8 +415,9 @@ pub fn cas_put_if_match(
 ) -> CasOutcome needs { base.Outbound, bs3blk.BootClock, std.sys.Clock } fails { BlkErr } {
     validate_rel_key(rel_key)?
     let etag = bare_etag(old_etag)?
-    if !is_hex_lower(expected_commit_id, 32) {
-        fail BlkErr { errno: EINVAL, msg: "expected_commit_id must be 32 lowercase hex chars" }
+    cas_validate_commit_binding(expected, expected_commit_id)?
+    if !matches_cas_target(body, expected) {
+        fail BlkErr { errno: EINVAL, msg: "CAS payload does not match CasMatch expectation" }
     }
     if cas_is_fenced(fenced) { return .Uncertain { msg: "fenced" } }
     let t_first_send = boottime_ms()?
@@ -380,8 +471,9 @@ pub fn cas_put_if_none_match(
     expected: CasMatch,
 ) -> CasOutcome needs { base.Outbound, bs3blk.BootClock, std.sys.Clock } fails { BlkErr } {
     validate_rel_key(rel_key)?
-    if !is_hex_lower(expected_commit_id, 32) {
-        fail BlkErr { errno: EINVAL, msg: "expected_commit_id must be 32 lowercase hex chars" }
+    cas_validate_commit_binding(expected, expected_commit_id)?
+    if !matches_cas_target(body, expected) {
+        fail BlkErr { errno: EINVAL, msg: "CAS payload does not match CasMatch expectation" }
     }
     if cas_is_fenced(fenced) { return .Uncertain { msg: "fenced" } }
     let t_first_send = boottime_ms()?
