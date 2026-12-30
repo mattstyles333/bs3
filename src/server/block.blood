@@ -1578,6 +1578,17 @@ priv fn stop_set(stop: std.sync.Shared<std.sync.Atomic<bool>>) {
     std.sync.Shared.with(stop) { a => a.store(true, .Release) }
 }
 
+priv fn ublk_begin_teardown(
+    ublk_stop: std.sync.Shared<std.sync.Atomic<bool>>,
+    resize_mu: std.sync.Shared<std.sync.Mutex<()>>,
+    attached_id: std.sync.Shared<std.sync.Atomic<i32>>,
+) {
+    std.sync.Shared.with_mutex(resize_mu) { mut _u =>
+        std.sync.Shared.with(attached_id) { a => a.store(-1, .Release) }
+    }
+    stop_set(ublk_stop)
+}
+
 priv struct MetricsThreadArg {
     addr: std.sys.SocketAddr,
     token: str,
@@ -1588,21 +1599,24 @@ priv struct MetricsThreadArg {
     stop: std.sync.Shared<std.sync.Atomic<bool>>,
 }
 
-priv fn metrics_thread_main(move arg: MetricsThreadArg) needs { bs3blk.BootClock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio } {
+priv fn metrics_thread_main(move arg: MetricsThreadArg) -> bool needs { bs3blk.BootClock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio } {
     let MetricsThreadArg { addr, token, volume, driver, vol, metrics, stop } = move arg
     let res: Result<(), bs3blk.BlkErr> = try {
         Result.Ok(bs3blk.serve_metrics_loop(addr, token, volume, driver, vol, metrics, stop)?)
     } catch { e => Result.Err(e) }
+    let failed = false
     match res {
         .Ok(()) => {},
         .Err(e) => {
             std.sys.Stdio.eprintln("bs3: metrics listener failed: ${e.msg}")
             stop_set(stop)
+            failed = true
         },
     }
     bs3blk.Volume.close(move vol)
     bs3blk.BlockMetrics.close(move metrics)
     std.sync.Shared.release_atomic(move stop)
+    failed
 }
 
 priv fn metrics_start(
@@ -1611,7 +1625,7 @@ priv fn metrics_start(
     stop: std.sync.Shared<std.sync.Atomic<bool>>,
     volume_label: str,
     driver_label: str,
-) -> Result<Option<std.sys.Thread<()>>, str> needs { bs3blk.BlkSlots, bs3blk.BootClock, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Threads } {
+) -> Result<Option<std.sys.Thread<bool>>, str> needs { bs3blk.BlkSlots, bs3blk.BootClock, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Threads } {
     let addr = match addr_opt {
         .Some(a) => a,
         .None => return .Ok(.None),
@@ -1720,194 +1734,265 @@ priv fn metrics_latency_us(timing: bool, started: u64) -> u64 needs { std.sys.Cl
     if timing { std.sys.Clock.now().saturating_sub(started) / 1_000 } else { 0 }
 }
 
+priv fn blk_backend_size_bytes() -> u64 needs { bs3blk.BlkSlots, std.sys.Clock, std.sys.Fs } {
+    let v = match block_volume_clone() { .Some(v) => v, .None => return 0 }
+    defer bs3blk.Volume.close(move v)
+    bs3blk.Volume.size_bytes(v)
+}
+
+priv fn blk_backend_preferred_block_size() -> u32 needs { bs3blk.BlkSlots, std.sys.Clock, std.sys.Fs } {
+    let v = match block_volume_clone() { .Some(v) => v, .None => return 4096 }
+    defer bs3blk.Volume.close(move v)
+    bs3blk.Volume.chunk_bytes(v)
+}
+
+priv fn blk_backend_is_read_only() -> bool needs { bs3blk.BlkSlots, std.sys.Clock, std.sys.Fs } {
+    let v = match block_volume_clone() { .Some(v) => v, .None => return true }
+    defer bs3blk.Volume.close(move v)
+    bs3blk.Volume.is_read_only(v)
+}
+
+priv fn blk_backend_read(off: u64, len: u64) -> Result<Vec<u8>, bs3blk.BlkErr> needs { bs3blk.BlkSlots, base.Outbound, bs3blk.BootClock, std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    let v = match block_volume_clone() {
+        .Some(v) => v,
+        .None => return .Err(bs3blk.BlkErr { errno: 5, msg: "block volume is not published" }),
+    }
+    let res: Result<Vec<u8>, bs3blk.BlkErr> = try {
+        Result.Ok(bs3blk.Volume.read(v, off, len)?)
+    } catch { e => Result.Err(e) }
+    bs3blk.Volume.close(move v)
+    res
+}
+
+priv fn blk_backend_write(off: u64, data: [u8], fua: bool) -> Result<(), bs3blk.BlkErr> needs { bs3blk.BlkSlots, base.Outbound, bs3blk.BootClock, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Threads } {
+    let v = match block_volume_clone() {
+        .Some(v) => v,
+        .None => return .Err(bs3blk.BlkErr { errno: 5, msg: "block volume is not published" }),
+    }
+    let res: Result<(), bs3blk.BlkErr> = try {
+        bs3blk.Volume.write(v, off, data, fua)?
+        Result.Ok(())
+    } catch { e => Result.Err(e) }
+    bs3blk.Volume.close(move v)
+    res
+}
+
+priv fn blk_backend_trim(off: u64, len: u64, fua: bool) -> Result<(), bs3blk.BlkErr> needs { bs3blk.BlkSlots, base.Outbound, bs3blk.BootClock, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Threads } {
+    let v = match block_volume_clone() {
+        .Some(v) => v,
+        .None => return .Err(bs3blk.BlkErr { errno: 5, msg: "block volume is not published" }),
+    }
+    let res: Result<(), bs3blk.BlkErr> = try {
+        bs3blk.Volume.trim(v, off, len, fua)?
+        Result.Ok(())
+    } catch { e => Result.Err(e) }
+    bs3blk.Volume.close(move v)
+    res
+}
+
+priv fn blk_backend_write_zeroes(off: u64, len: u64, fua: bool, no_hole: bool) -> Result<(), bs3blk.BlkErr> needs { bs3blk.BlkSlots, base.Outbound, bs3blk.BootClock, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Threads } {
+    let v = match block_volume_clone() {
+        .Some(v) => v,
+        .None => return .Err(bs3blk.BlkErr { errno: 5, msg: "block volume is not published" }),
+    }
+    let res: Result<(), bs3blk.BlkErr> = try {
+        bs3blk.Volume.write_zeroes_opts(v, off, len, fua, no_hole)?
+        Result.Ok(())
+    } catch { e => Result.Err(e) }
+    bs3blk.Volume.close(move v)
+    res
+}
+
+priv fn blk_backend_flush() -> Result<(), bs3blk.BlkErr> needs { bs3blk.BlkSlots, base.Outbound, bs3blk.BootClock, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Threads } {
+    let v = match block_volume_clone() {
+        .Some(v) => v,
+        .None => return .Err(bs3blk.BlkErr { errno: 5, msg: "block volume is not published" }),
+    }
+    let res: Result<(), bs3blk.BlkErr> = try {
+        bs3blk.Volume.flush(v)?
+        Result.Ok(())
+    } catch { e => Result.Err(e) }
+    bs3blk.Volume.close(move v)
+    res
+}
+
+priv fn blk_backend_resize_online(new_size: u64) -> Result<u64, bs3blk.BlkErr> needs { bs3blk.BlkSlots, base.Outbound, bs3blk.BootClock, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Threads } {
+    let v = match block_volume_clone() {
+        .Some(v) => v,
+        .None => return .Err(bs3blk.BlkErr { errno: 5, msg: "block volume is not published" }),
+    }
+    let res: Result<u64, bs3blk.BlkErr> = try {
+        Result.Ok(bs3blk.Volume.resize_online(v, new_size)?)
+    } catch { e => Result.Err(e) }
+    bs3blk.Volume.close(move v)
+    res
+}
+
 priv layer Bs3NbdBackend: nbd.BlockBackend needs { bs3blk.BlkSlots, base.Outbound, bs3blk.BootClock, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Threads } {
-    fn size_bytes() -> u64 {
-        let v = match block_volume_clone() { .Some(v) => v, .None => return 0 }
-        defer bs3blk.Volume.close(move v)
-        bs3blk.Volume.size_bytes(v)
+    fn size_bytes() -> u64 { blk_backend_size_bytes() }
+    fn preferred_block_size() -> u32 { blk_backend_preferred_block_size() }
+    fn is_read_only() -> bool { blk_backend_is_read_only() }
+    fn read(off: u64, len: u64) -> Vec<u8> fails { nbd.NbdErr } {
+        match blk_backend_read(off, len) {
+            .Ok(out) => out,
+            .Err(e) => fail nbd_from_blk_err(e),
+        }
     }
-    fn preferred_block_size() -> u32 {
-        let v = match block_volume_clone() { .Some(v) => v, .None => return 4096 }
-        defer bs3blk.Volume.close(move v)
-        bs3blk.Volume.chunk_bytes(v)
+    fn write(off: u64, data: [u8], fua: bool) fails { nbd.NbdErr } {
+        match blk_backend_write(off, data, fua) {
+            .Ok(()) => {},
+            .Err(e) => fail nbd_from_blk_err(e),
+        }
     }
-    fn is_read_only() -> bool {
-        let v = match block_volume_clone() { .Some(v) => v, .None => return true }
-        defer bs3blk.Volume.close(move v)
-        bs3blk.Volume.is_read_only(v)
+    fn trim(off: u64, len: u64, fua: bool) fails { nbd.NbdErr } {
+        match blk_backend_trim(off, len, fua) {
+            .Ok(()) => {},
+            .Err(e) => fail nbd_from_blk_err(e),
+        }
     }
+    fn write_zeroes(off: u64, len: u64, fua: bool, no_hole: bool) fails { nbd.NbdErr } {
+        match blk_backend_write_zeroes(off, len, fua, no_hole) {
+            .Ok(()) => {},
+            .Err(e) => fail nbd_from_blk_err(e),
+        }
+    }
+    fn flush() fails { nbd.NbdErr } {
+        match blk_backend_flush() {
+            .Ok(()) => {},
+            .Err(e) => fail nbd_from_blk_err(e),
+        }
+    }
+    fn resize_online(new_size: u64) -> u64 fails { nbd.NbdErr } {
+        match blk_backend_resize_online(new_size) {
+            .Ok(out) => out,
+            .Err(e) => fail nbd_from_blk_err(e),
+        }
+    }
+}
+
+priv layer Bs3NbdBackendMetrics: nbd.BlockBackend needs { bs3blk.BlkSlots, base.Outbound, bs3blk.BootClock, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Threads } {
+    fn size_bytes() -> u64 { blk_backend_size_bytes() }
+    fn preferred_block_size() -> u32 { blk_backend_preferred_block_size() }
+    fn is_read_only() -> bool { blk_backend_is_read_only() }
     fn read(off: u64, len: u64) -> Vec<u8> fails { nbd.NbdErr } {
         let m_opt = block_metrics_acquire()
         let timing = m_opt.is_some()
         let started = if timing { std.sys.Clock.now() } else { 0 }
-        let res: Result<Vec<u8>, nbd.NbdErr> = match block_volume_clone() {
-            .Some(v) => {
-                let r: Result<Vec<u8>, bs3blk.BlkErr> = try { Result.Ok(bs3blk.Volume.read(v, off, len)?) } catch { e => Result.Err(e) }
-                bs3blk.Volume.close(move v)
-                match r { .Ok(out) => Result.Ok(out), .Err(e) => Result.Err(nbd_from_blk_err(e)) }
-            },
-            .None => Result.Err(nbd.NbdErr { errno: 5, why: "block volume is not published" }),
-        }
+        let res = blk_backend_read(off, len)
         metrics_finish(move m_opt, "read", len, metrics_latency_us(timing, started), res.is_ok())
-        match res { .Ok(out) => out, .Err(e) => fail e }
+        match res { .Ok(out) => out, .Err(e) => fail nbd_from_blk_err(e) }
     }
     fn write(off: u64, data: [u8], fua: bool) fails { nbd.NbdErr } {
         let m_opt = block_metrics_acquire()
         let timing = m_opt.is_some()
         let started = if timing { std.sys.Clock.now() } else { 0 }
-        let res: Result<(), nbd.NbdErr> = match block_volume_clone() {
-            .Some(v) => {
-                let r: Result<(), bs3blk.BlkErr> = try { bs3blk.Volume.write(v, off, data, fua)?; Result.Ok(()) } catch { e => Result.Err(e) }
-                bs3blk.Volume.close(move v)
-                match r { .Ok(()) => Result.Ok(()), .Err(e) => Result.Err(nbd_from_blk_err(e)) }
-            },
-            .None => Result.Err(nbd.NbdErr { errno: 5, why: "block volume is not published" }),
-        }
+        let res = blk_backend_write(off, data, fua)
         metrics_finish(move m_opt, "write", data.len(), metrics_latency_us(timing, started), res.is_ok())
-        match res { .Ok(()) => {}, .Err(e) => fail e }
+        match res { .Ok(()) => {}, .Err(e) => fail nbd_from_blk_err(e) }
     }
     fn trim(off: u64, len: u64, fua: bool) fails { nbd.NbdErr } {
         let m_opt = block_metrics_acquire()
-        let res: Result<(), nbd.NbdErr> = match block_volume_clone() {
-            .Some(v) => {
-                let r: Result<(), bs3blk.BlkErr> = try { bs3blk.Volume.trim(v, off, len, fua)?; Result.Ok(()) } catch { e => Result.Err(e) }
-                bs3blk.Volume.close(move v)
-                match r { .Ok(()) => Result.Ok(()), .Err(e) => Result.Err(nbd_from_blk_err(e)) }
-            },
-            .None => Result.Err(nbd.NbdErr { errno: 5, why: "block volume is not published" }),
-        }
+        let res = blk_backend_trim(off, len, fua)
         metrics_finish(move m_opt, "trim", 0, 0, res.is_ok())
-        match res { .Ok(()) => {}, .Err(e) => fail e }
+        match res { .Ok(()) => {}, .Err(e) => fail nbd_from_blk_err(e) }
     }
     fn write_zeroes(off: u64, len: u64, fua: bool, no_hole: bool) fails { nbd.NbdErr } {
         let m_opt = block_metrics_acquire()
-        let res: Result<(), nbd.NbdErr> = match block_volume_clone() {
-            .Some(v) => {
-                let r: Result<(), bs3blk.BlkErr> = try { bs3blk.Volume.write_zeroes_opts(v, off, len, fua, no_hole)?; Result.Ok(()) } catch { e => Result.Err(e) }
-                bs3blk.Volume.close(move v)
-                match r { .Ok(()) => Result.Ok(()), .Err(e) => Result.Err(nbd_from_blk_err(e)) }
-            },
-            .None => Result.Err(nbd.NbdErr { errno: 5, why: "block volume is not published" }),
-        }
+        let res = blk_backend_write_zeroes(off, len, fua, no_hole)
         metrics_finish(move m_opt, "write_zeroes", 0, 0, res.is_ok())
-        match res { .Ok(()) => {}, .Err(e) => fail e }
+        match res { .Ok(()) => {}, .Err(e) => fail nbd_from_blk_err(e) }
     }
     fn flush() fails { nbd.NbdErr } {
         let m_opt = block_metrics_acquire()
         let timing = m_opt.is_some()
         let started = if timing { std.sys.Clock.now() } else { 0 }
-        let res: Result<(), nbd.NbdErr> = match block_volume_clone() {
-            .Some(v) => {
-                let r: Result<(), bs3blk.BlkErr> = try { bs3blk.Volume.flush(v)?; Result.Ok(()) } catch { e => Result.Err(e) }
-                bs3blk.Volume.close(move v)
-                match r { .Ok(()) => Result.Ok(()), .Err(e) => Result.Err(nbd_from_blk_err(e)) }
-            },
-            .None => Result.Err(nbd.NbdErr { errno: 5, why: "block volume is not published" }),
-        }
+        let res = blk_backend_flush()
         metrics_finish(move m_opt, "flush", 0, metrics_latency_us(timing, started), res.is_ok())
-        match res { .Ok(()) => {}, .Err(e) => fail e }
+        match res { .Ok(()) => {}, .Err(e) => fail nbd_from_blk_err(e) }
     }
     fn resize_online(new_size: u64) -> u64 fails { nbd.NbdErr } {
         let m_opt = block_metrics_acquire()
-        let res: Result<u64, nbd.NbdErr> = match block_volume_clone() {
-            .Some(v) => {
-                let r: Result<u64, bs3blk.BlkErr> = try { Result.Ok(bs3blk.Volume.resize_online(v, new_size)?) } catch { e => Result.Err(e) }
-                bs3blk.Volume.close(move v)
-                match r { .Ok(out) => Result.Ok(out), .Err(e) => Result.Err(nbd_from_blk_err(e)) }
-            },
-            .None => Result.Err(nbd.NbdErr { errno: 5, why: "block volume is not published" }),
-        }
+        let res = blk_backend_resize_online(new_size)
         metrics_finish(move m_opt, "resize", new_size, 0, res.is_ok())
-        match res { .Ok(out) => out, .Err(e) => fail e }
+        match res { .Ok(out) => out, .Err(e) => fail nbd_from_blk_err(e) }
     }
 }
 
 priv layer Bs3UblkBackend: ublk.BlockBackend needs { bs3blk.BlkSlots, base.Outbound, bs3blk.BootClock, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Threads } {
-    fn size_bytes() -> u64 {
-        let v = match block_volume_clone() { .Some(v) => v, .None => return 0 }
-        defer bs3blk.Volume.close(move v)
-        bs3blk.Volume.size_bytes(v)
+    fn size_bytes() -> u64 { blk_backend_size_bytes() }
+    fn preferred_block_size() -> u32 { blk_backend_preferred_block_size() }
+    fn is_read_only() -> bool { blk_backend_is_read_only() }
+    fn read(off: u64, len: u64) -> Vec<u8> fails { ublk.UblkErr } {
+        match blk_backend_read(off, len) {
+            .Ok(out) => out,
+            .Err(e) => fail ublk_from_blk_err(e),
+        }
     }
-    fn preferred_block_size() -> u32 {
-        let v = match block_volume_clone() { .Some(v) => v, .None => return 4096 }
-        defer bs3blk.Volume.close(move v)
-        bs3blk.Volume.chunk_bytes(v)
+    fn write(off: u64, data: [u8], fua: bool) fails { ublk.UblkErr } {
+        match blk_backend_write(off, data, fua) {
+            .Ok(()) => {},
+            .Err(e) => fail ublk_from_blk_err(e),
+        }
     }
-    fn is_read_only() -> bool {
-        let v = match block_volume_clone() { .Some(v) => v, .None => return true }
-        defer bs3blk.Volume.close(move v)
-        bs3blk.Volume.is_read_only(v)
+    fn trim(off: u64, len: u64, fua: bool) fails { ublk.UblkErr } {
+        match blk_backend_trim(off, len, fua) {
+            .Ok(()) => {},
+            .Err(e) => fail ublk_from_blk_err(e),
+        }
     }
+    fn write_zeroes(off: u64, len: u64, fua: bool) fails { ublk.UblkErr } {
+        match blk_backend_write_zeroes(off, len, fua, false) {
+            .Ok(()) => {},
+            .Err(e) => fail ublk_from_blk_err(e),
+        }
+    }
+    fn flush() fails { ublk.UblkErr } {
+        match blk_backend_flush() {
+            .Ok(()) => {},
+            .Err(e) => fail ublk_from_blk_err(e),
+        }
+    }
+}
+
+priv layer Bs3UblkBackendMetrics: ublk.BlockBackend needs { bs3blk.BlkSlots, base.Outbound, bs3blk.BootClock, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Threads } {
+    fn size_bytes() -> u64 { blk_backend_size_bytes() }
+    fn preferred_block_size() -> u32 { blk_backend_preferred_block_size() }
+    fn is_read_only() -> bool { blk_backend_is_read_only() }
     fn read(off: u64, len: u64) -> Vec<u8> fails { ublk.UblkErr } {
         let m_opt = block_metrics_acquire()
         let timing = m_opt.is_some()
         let started = if timing { std.sys.Clock.now() } else { 0 }
-        let res: Result<Vec<u8>, ublk.UblkErr> = match block_volume_clone() {
-            .Some(v) => {
-                let r: Result<Vec<u8>, bs3blk.BlkErr> = try { Result.Ok(bs3blk.Volume.read(v, off, len)?) } catch { e => Result.Err(e) }
-                bs3blk.Volume.close(move v)
-                match r { .Ok(out) => Result.Ok(out), .Err(e) => Result.Err(ublk_from_blk_err(e)) }
-            },
-            .None => Result.Err(ublk.UblkErr { errno: 5 }),
-        }
+        let res = blk_backend_read(off, len)
         metrics_finish(move m_opt, "read", len, metrics_latency_us(timing, started), res.is_ok())
-        match res { .Ok(out) => out, .Err(e) => fail e }
+        match res { .Ok(out) => out, .Err(e) => fail ublk_from_blk_err(e) }
     }
     fn write(off: u64, data: [u8], fua: bool) fails { ublk.UblkErr } {
         let m_opt = block_metrics_acquire()
         let timing = m_opt.is_some()
         let started = if timing { std.sys.Clock.now() } else { 0 }
-        let res: Result<(), ublk.UblkErr> = match block_volume_clone() {
-            .Some(v) => {
-                let r: Result<(), bs3blk.BlkErr> = try { bs3blk.Volume.write(v, off, data, fua)?; Result.Ok(()) } catch { e => Result.Err(e) }
-                bs3blk.Volume.close(move v)
-                match r { .Ok(()) => Result.Ok(()), .Err(e) => Result.Err(ublk_from_blk_err(e)) }
-            },
-            .None => Result.Err(ublk.UblkErr { errno: 5 }),
-        }
+        let res = blk_backend_write(off, data, fua)
         metrics_finish(move m_opt, "write", data.len(), metrics_latency_us(timing, started), res.is_ok())
-        match res { .Ok(()) => {}, .Err(e) => fail e }
+        match res { .Ok(()) => {}, .Err(e) => fail ublk_from_blk_err(e) }
     }
     fn trim(off: u64, len: u64, fua: bool) fails { ublk.UblkErr } {
         let m_opt = block_metrics_acquire()
-        let res: Result<(), ublk.UblkErr> = match block_volume_clone() {
-            .Some(v) => {
-                let r: Result<(), bs3blk.BlkErr> = try { bs3blk.Volume.trim(v, off, len, fua)?; Result.Ok(()) } catch { e => Result.Err(e) }
-                bs3blk.Volume.close(move v)
-                match r { .Ok(()) => Result.Ok(()), .Err(e) => Result.Err(ublk_from_blk_err(e)) }
-            },
-            .None => Result.Err(ublk.UblkErr { errno: 5 }),
-        }
+        let res = blk_backend_trim(off, len, fua)
         metrics_finish(move m_opt, "trim", 0, 0, res.is_ok())
-        match res { .Ok(()) => {}, .Err(e) => fail e }
+        match res { .Ok(()) => {}, .Err(e) => fail ublk_from_blk_err(e) }
     }
     fn write_zeroes(off: u64, len: u64, fua: bool) fails { ublk.UblkErr } {
         let m_opt = block_metrics_acquire()
-        let res: Result<(), ublk.UblkErr> = match block_volume_clone() {
-            .Some(v) => {
-                let r: Result<(), bs3blk.BlkErr> = try { bs3blk.Volume.write_zeroes_opts(v, off, len, fua, false)?; Result.Ok(()) } catch { e => Result.Err(e) }
-                bs3blk.Volume.close(move v)
-                match r { .Ok(()) => Result.Ok(()), .Err(e) => Result.Err(ublk_from_blk_err(e)) }
-            },
-            .None => Result.Err(ublk.UblkErr { errno: 5 }),
-        }
+        let res = blk_backend_write_zeroes(off, len, fua, false)
         metrics_finish(move m_opt, "write_zeroes", 0, 0, res.is_ok())
-        match res { .Ok(()) => {}, .Err(e) => fail e }
+        match res { .Ok(()) => {}, .Err(e) => fail ublk_from_blk_err(e) }
     }
     fn flush() fails { ublk.UblkErr } {
         let m_opt = block_metrics_acquire()
         let timing = m_opt.is_some()
         let started = if timing { std.sys.Clock.now() } else { 0 }
-        let res: Result<(), ublk.UblkErr> = match block_volume_clone() {
-            .Some(v) => {
-                let r: Result<(), bs3blk.BlkErr> = try { bs3blk.Volume.flush(v)?; Result.Ok(()) } catch { e => Result.Err(e) }
-                bs3blk.Volume.close(move v)
-                match r { .Ok(()) => Result.Ok(()), .Err(e) => Result.Err(ublk_from_blk_err(e)) }
-            },
-            .None => Result.Err(ublk.UblkErr { errno: 5 }),
-        }
+        let res = blk_backend_flush()
         metrics_finish(move m_opt, "flush", 0, metrics_latency_us(timing, started), res.is_ok())
-        match res { .Ok(()) => {}, .Err(e) => fail e }
+        match res { .Ok(()) => {}, .Err(e) => fail ublk_from_blk_err(e) }
     }
 }
 
@@ -1918,12 +2003,23 @@ priv fn serve_nbd_run(
     tcp_port: u16,
     cfg: nbd.ServeConfig,
     stop: std.sync.Shared<std.sync.Atomic<bool>>,
+    metrics_enabled: bool,
 ) -> u8 needs { bs3blk.BlkSlots, base.Outbound, bs3blk.BootClock, nbd.NbdSys, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Threads, std.tasks.Tasks, std.sys.Stdio } {
-    provide { Bs3NbdBackend } {
-        if has_unix {
-            nbd.serve_unix(unix_path.clone(), cfg, stop)
-        } else {
-            nbd.serve_tcp(tcp_host.clone(), tcp_port, cfg, stop)
+    if metrics_enabled {
+        provide { Bs3NbdBackendMetrics } {
+            if has_unix {
+                nbd.serve_unix(unix_path.clone(), cfg, stop)
+            } else {
+                nbd.serve_tcp(tcp_host.clone(), tcp_port, cfg, stop)
+            }
+        }
+    } else {
+        provide { Bs3NbdBackend } {
+            if has_unix {
+                nbd.serve_unix(unix_path.clone(), cfg, stop)
+            } else {
+                nbd.serve_tcp(tcp_host.clone(), tcp_port, cfg, stop)
+            }
         }
     }
 }
@@ -1934,12 +2030,22 @@ priv fn nbd_attach_run(
     timeout_s: u32,
     ctrl_sock_path: str,
     stop: std.sync.Shared<std.sync.Atomic<bool>>,
+    metrics_enabled: bool,
 ) -> Result<(), nbd.NbdErr> needs { bs3blk.BlkSlots, base.Outbound, bs3blk.BootClock, nbd.NbdSys, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Threads, std.tasks.Tasks } {
-    provide { Bs3NbdBackend } {
-        try {
-            nbd.attach_nbd_dev(dev_path.clone(), blksize, timeout_s, ctrl_sock_path.clone(), stop)?
-            Result.Ok(())
-        } catch { e => Result.Err(e) }
+    if metrics_enabled {
+        provide { Bs3NbdBackendMetrics } {
+            try {
+                nbd.attach_nbd_dev(dev_path.clone(), blksize, timeout_s, ctrl_sock_path.clone(), stop)?
+                Result.Ok(())
+            } catch { e => Result.Err(e) }
+        }
+    } else {
+        provide { Bs3NbdBackend } {
+            try {
+                nbd.attach_nbd_dev(dev_path.clone(), blksize, timeout_s, ctrl_sock_path.clone(), stop)?
+                Result.Ok(())
+            } catch { e => Result.Err(e) }
+        }
     }
 }
 
@@ -2070,6 +2176,7 @@ priv fn ublk_ctrl_reply(
     line: str,
     stop: std.sync.Shared<std.sync.Atomic<bool>>,
     attached_id: std.sync.Shared<std.sync.Atomic<i32>>,
+    resize_mu: std.sync.Shared<std.sync.Mutex<()>>,
     live_size: ublk.LiveSize,
     vol: bs3blk.Volume,
 ) -> str needs { bs3blk.BlkSlots, bs3blk.BootClock, base.Outbound, ublk.UblkSys, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Threads } {
@@ -2090,45 +2197,56 @@ priv fn ublk_ctrl_reply(
     }
     let parts = text.split(" ")
     if parts.len() >= 1 && parts[0] == "RESIZE" {
-        let dev_id = std.sync.Shared.with(attached_id) { a => a.load(.Acquire) }
-        if dev_id < 0 {
-            return "ERR 11 attaching\n"
-        }
-        if bs3blk.Volume.is_read_only(vol) {
-            return "ERR 30 volume is read-only\n"
-        }
-        if parts.len() != 2 {
-            return "ERR 22 invalid size\n"
-        }
-        let new_size = std.num.parse_u64(parts[1].trim()) catch {
-            std.Malformed { .. } => return "ERR 22 invalid size\n",
-            std.Overflow { .. } => return "ERR 22 invalid size\n",
-        }
-        let current_size = ublk.LiveSize.load(live_size)
-        if new_size < 512 || new_size % 512 != 0 || new_size > std.i64.MAX.to_u64() || new_size <= current_size {
-            return "ERR 22 invalid size\n"
-        }
-        let m_opt = block_metrics_acquire()
-        let resized: Result<u64, bs3blk.BlkErr> = try {
-            Result.Ok(bs3blk.Volume.resize_online(vol, new_size)?)
-        } catch { e => Result.Err(e) }
-        let outcome: Result<(), str> = match resized {
-            .Err(e) => Result.Err("ERR ${e.errno} ${e.msg}\n"),
-            .Ok(_) => {
-                let update: Result<(), ublk.UblkErr> = try {
-                    Result.Ok(ublk.update_size_live(dev_id, new_size, live_size)?)
+        let reply = std.sync.Shared.with_mutex(resize_mu) { mut _u =>
+            if stop_is_set(stop) {
+                return "ERR 19 detaching\n"
+            }
+            let dev_id = std.sync.Shared.with(attached_id) { a => a.load(.Acquire) }
+            if dev_id < 0 {
+                return "ERR 11 attaching\n"
+            }
+            if bs3blk.Volume.is_read_only(vol) {
+                return "ERR 30 volume is read-only\n"
+            }
+            if parts.len() != 2 {
+                return "ERR 22 invalid size\n"
+            }
+            let new_size = std.num.parse_u64(parts[1].trim()) catch {
+                std.Malformed { .. } => return "ERR 22 invalid size\n",
+                std.Overflow { .. } => return "ERR 22 invalid size\n",
+            }
+            let current_size = ublk.LiveSize.load(live_size)
+            if new_size < 512 || new_size % 512 != 0 || new_size > std.i64.MAX.to_u64() || new_size <= current_size {
+                return "ERR 22 invalid size\n"
+            }
+            let m_opt = block_metrics_acquire()
+            let current_vol_size = bs3blk.Volume.size_bytes(vol)
+            let resized: Result<u64, bs3blk.BlkErr> = if current_vol_size == new_size {
+                Result.Ok(new_size)
+            } else {
+                try {
+                    Result.Ok(bs3blk.Volume.resize_online(vol, new_size)?)
                 } catch { e => Result.Err(e) }
-                match update {
-                    .Ok(()) => Result.Ok(()),
-                    .Err(e) => Result.Err("ERR ${e.errno} s3 volume resized to ${new_size} but kernel ublk live resize failed (reattach to apply)\n"),
-                }
-            },
+            }
+            let outcome: Result<(), str> = match resized {
+                .Err(e) => Result.Err("ERR ${e.errno} ${e.msg}\n"),
+                .Ok(_) => {
+                    let update: Result<(), ublk.UblkErr> = try {
+                        Result.Ok(ublk.update_size_live(dev_id, new_size, live_size)?)
+                    } catch { e => Result.Err(e) }
+                    match update {
+                        .Ok(()) => Result.Ok(()),
+                        .Err(e) => Result.Err("ERR ${e.errno} s3 volume resized to ${new_size} but kernel ublk live resize failed (reattach to apply)\n"),
+                    }
+                },
+            }
+            metrics_finish(move m_opt, "resize", new_size, 0, outcome.is_ok())
+            match outcome {
+                .Ok(()) => "OK ${new_size}\n",
+                .Err(msg) => msg,
+            }
         }
-        metrics_finish(move m_opt, "resize", new_size, 0, outcome.is_ok())
-        match outcome {
-            .Ok(()) => return "OK ${new_size}\n",
-            .Err(msg) => return msg,
-        }
+        return reply
     }
     "ERR unknown command\n"
 }
@@ -2139,6 +2257,7 @@ priv fn serve_ublk_ctrl(
     id: nbd.UnixId,
     stop: std.sync.Shared<std.sync.Atomic<bool>>,
     attached_id: std.sync.Shared<std.sync.Atomic<i32>>,
+    resize_mu: std.sync.Shared<std.sync.Mutex<()>>,
     move live_size: ublk.LiveSize,
     vol: bs3blk.Volume,
 ) needs { bs3blk.BlkSlots, bs3blk.BootClock, base.Outbound, nbd.NbdSys, ublk.UblkSys, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Threads } {
@@ -2171,6 +2290,12 @@ priv fn serve_ublk_ctrl(
                                 acc.push_bytes(buf.view_range(0, got))
                                 let lines_done = false
                                 while !lines_done {
+                                    if stop_is_set(stop) {
+                                        let reply_bytes = std.bytes.of_str("ERR 19 detaching\n")
+                                        let _ = try { conn.send_all(reply_bytes.view_of())?; true } catch { nbd.NbdErr { .. } => false }
+                                        conn_done = true
+                                        break
+                                    }
                                     let idx: u64 = 0
                                     let found = false
                                     while idx < acc.len() {
@@ -2182,7 +2307,7 @@ priv fn serve_ublk_ctrl(
                                     } else {
                                         let text = std.text.from_utf8_lossy(acc.view_range(0, idx)).trim().clone()
                                         acc.consume(idx + 1)
-                                        let reply = ublk_ctrl_reply(text, stop, attached_id, live_size, vol)
+                                        let reply = ublk_ctrl_reply(text, stop, attached_id, resize_mu, live_size, vol)
                                         let reply_bytes = std.bytes.of_str(reply.clone())
                                         let sent = try { conn.send_all(reply_bytes.view_of())?; true } catch { nbd.NbdErr { .. } => false }
                                         if !sent { conn_done = true }
@@ -2357,12 +2482,14 @@ priv fn serve_cmd(o: BlockOpts, bucket: str, vol: str) -> u8 needs { bs3blk.BlkS
         max_conns,
         ctrl_sock_path: ctrl_sock.clone(),
     }
+    let metrics_enabled = metrics_thread.is_some()
     let do_hydrate = o.hydrate
     let watch_vol = bs3blk.Volume.clone_handle(vol_handle)
     let renew_vol = bs3blk.Volume.clone_handle(vol_handle)
     let hydrate_vol = bs3blk.Volume.clone_handle(vol_handle)
     let code: u8 = 0
     let fence_recorded = false
+    let metrics_failed = false
     scope {
         let renewer = fork { run_renewer_stoppable(renew_vol, stop, lease_ttl_ms) }
         let hydrator = fork {
@@ -2371,7 +2498,7 @@ priv fn serve_cmd(o: BlockOpts, bucket: str, vol: str) -> u8 needs { bs3blk.BlkS
             }
         }
         let serve_task = fork {
-            serve_nbd_run(has_unix, unix_path.clone(), tcp_host.clone(), tcp_port, cfg, stop)
+            serve_nbd_run(has_unix, unix_path.clone(), tcp_host.clone(), tcp_port, cfg, stop, metrics_enabled)
         }
         let serving = true
         while serving {
@@ -2396,7 +2523,7 @@ priv fn serve_cmd(o: BlockOpts, bucket: str, vol: str) -> u8 needs { bs3blk.BlkS
         std.tasks.Task.join_ok(move hydrator)
         std.tasks.Task.join_ok(move renewer)
         match move metrics_thread {
-            .Some(t) => { let _ = std.sys.Thread.join(move t) },
+            .Some(t) => { metrics_failed = std.sys.Thread.join(move t) },
             .None => {},
         }
         let fenced = bs3blk.Volume.is_fenced(watch_vol)
@@ -2420,7 +2547,8 @@ priv fn serve_cmd(o: BlockOpts, bucket: str, vol: str) -> u8 needs { bs3blk.BlkS
         }
         std.sync.Shared.release_atomic(move stop)
     }
-    block_unpublish_metrics()
+    if metrics_failed && code == 0 { code = 1 }
+    if metrics_enabled { block_unpublish_metrics() }
     block_unpublish_volume()
     bs3blk.Volume.close(move watch_vol)
     bs3blk.Volume.close(move renew_vol)
@@ -2435,12 +2563,21 @@ priv fn ublk_attach_run(
     stop: std.sync.Shared<std.sync.Atomic<bool>>,
     attached_id: std.sync.Shared<std.sync.Atomic<i32>>,
     move live_size: ublk.LiveSize,
+    metrics_enabled: bool,
 ) -> Result<i32, ublk.UblkErr> needs { bs3blk.BlkSlots, base.Outbound, bs3blk.BootClock, ublk.UblkSys, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Threads, std.tasks.Tasks } {
     defer ublk.LiveSize.close(move live_size)
-    provide { Bs3UblkBackend } {
-        try {
-            Result.Ok(ublk.attach_and_run_resizable(cfg, stop, attached_id, live_size)?)
-        } catch { e => Result.Err(e) }
+    if metrics_enabled {
+        provide { Bs3UblkBackendMetrics } {
+            try {
+                Result.Ok(ublk.attach_and_run_resizable(cfg, stop, attached_id, live_size)?)
+            } catch { e => Result.Err(e) }
+        }
+    } else {
+        provide { Bs3UblkBackend } {
+            try {
+                Result.Ok(ublk.attach_and_run_resizable(cfg, stop, attached_id, live_size)?)
+            } catch { e => Result.Err(e) }
+        }
     }
 }
 
@@ -2563,12 +2700,17 @@ priv fn attach_cmd(o: BlockOpts, bucket: str, vol: str) -> u8 needs { bs3blk.Blk
         },
     }
     let attached_id = std.sync.Shared.new_atomic<i32>(-1)
+    let ublk_stop = std.sync.Shared.new_atomic<bool>(false)
+    let resize_mu = std.sync.Shared.new_mutex<()>(())
+    let metrics_enabled = metrics_thread.is_some()
     let do_hydrate = o.hydrate
     let watch_vol = bs3blk.Volume.clone_handle(vol_handle)
     let renew_vol = bs3blk.Volume.clone_handle(vol_handle)
     let hydrate_vol = bs3blk.Volume.clone_handle(vol_handle)
     let code: u8 = 0
     let fence_recorded = false
+    let metrics_failed = false
+    let teardown_handled = false
     scope {
         let renewer = fork { run_renewer_stoppable(renew_vol, stop, lease_ttl_ms) }
         let hydrator = fork {
@@ -2580,12 +2722,12 @@ priv fn attach_cmd(o: BlockOpts, bucket: str, vol: str) -> u8 needs { bs3blk.Blk
         let ctrl_task = fork {
             if ctrl_fd >= 0 {
                 let ctrl_listener = nbd.NbdSock.from_fd(ctrl_fd)
-                serve_ublk_ctrl(move ctrl_listener, ctrl_sock_for_task, ctrl_id, stop, attached_id, move ublk.LiveSize.clone_handle(live_size), vol_handle)
+                serve_ublk_ctrl(move ctrl_listener, ctrl_sock_for_task, ctrl_id, stop, attached_id, resize_mu, move ublk.LiveSize.clone_handle(live_size), vol_handle)
             }
         }
         let attach_task = fork {
             if driver == "nbd" {
-                let attach_res = nbd_attach_run(nbd_dev.clone(), blksize.to_u32(), io_timeout_s.to_u32(), ctrl_sock.clone(), stop)
+                let attach_res = nbd_attach_run(nbd_dev.clone(), blksize.to_u32(), io_timeout_s.to_u32(), ctrl_sock.clone(), stop, metrics_enabled)
                 if attach_res is .Err(e) {
                     std.sys.Stdio.eprintln("bs3: nbd attach failed: ${e.why}")
                     1u8
@@ -2599,7 +2741,7 @@ priv fn attach_cmd(o: BlockOpts, bucket: str, vol: str) -> u8 needs { bs3blk.Blk
                     queue_depth: queue_depth.to_u16(),
                     max_io_buf_bytes: (max_io_kb * 1024).to_u32(),
                 }
-                let attach_res = ublk_attach_run(driver_cfg, stop, attached_id, move ublk.LiveSize.clone_handle(live_size))
+                let attach_res = ublk_attach_run(driver_cfg, ublk_stop, attached_id, move ublk.LiveSize.clone_handle(live_size), metrics_enabled)
                 match attach_res {
                     .Ok(_id) => 0u8,
                     .Err(e) => {
@@ -2617,8 +2759,14 @@ priv fn attach_cmd(o: BlockOpts, bucket: str, vol: str) -> u8 needs { bs3blk.Blk
                 fence_recorded = true
                 block_metrics_record_fenced()
             }
+            let got = try { std.sys.Signals.try_recv(signals)? } catch { std.sys.IoError { .. } => .None }
+            if got.is_some() { stop_set(stop) }
             if stop_is_set(stop) || fenced_now {
                 stop_set(stop)
+                if !teardown_handled {
+                    ublk_begin_teardown(ublk_stop, resize_mu, attached_id)
+                    teardown_handled = true
+                }
             }
             if driver == "ublk" && !announced {
                 let id = std.sync.Shared.with(attached_id) { a => a.load(.Acquire) }
@@ -2627,8 +2775,6 @@ priv fn attach_cmd(o: BlockOpts, bucket: str, vol: str) -> u8 needs { bs3blk.Blk
                     announced = true
                 }
             }
-            let got = try { std.sys.Signals.try_recv(signals)? } catch { std.sys.IoError { .. } => .None }
-            if got.is_some() { stop_set(stop) }
             if std.tasks.Task.is_finished(attach_task) {
                 running = false
             } else {
@@ -2643,11 +2789,15 @@ priv fn attach_cmd(o: BlockOpts, bucket: str, vol: str) -> u8 needs { bs3blk.Blk
         }
         code = std.tasks.Task.join_ok(move attach_task)
         stop_set(stop)
+        if !teardown_handled {
+            ublk_begin_teardown(ublk_stop, resize_mu, attached_id)
+            teardown_handled = true
+        }
         std.tasks.Task.join_ok(move ctrl_task)
         std.tasks.Task.join_ok(move hydrator)
         std.tasks.Task.join_ok(move renewer)
         match move metrics_thread {
-            .Some(t) => { let _ = std.sys.Thread.join(move t) },
+            .Some(t) => { metrics_failed = std.sys.Thread.join(move t) },
             .None => {},
         }
         let fenced = bs3blk.Volume.is_fenced(watch_vol)
@@ -2670,9 +2820,12 @@ priv fn attach_cmd(o: BlockOpts, bucket: str, vol: str) -> u8 needs { bs3blk.Blk
             }
         }
         std.sync.Shared.release_atomic(move attached_id)
+        std.sync.Shared.release_atomic(move ublk_stop)
+        std.sync.Shared.release_mutex(move resize_mu)
         std.sync.Shared.release_atomic(move stop)
     }
-    block_unpublish_metrics()
+    if metrics_failed && code == 0 { code = 1 }
+    if metrics_enabled { block_unpublish_metrics() }
     block_unpublish_volume()
     bs3blk.Volume.close(move watch_vol)
     bs3blk.Volume.close(move renew_vol)
