@@ -52,8 +52,13 @@ priv fn vol_best_effort_unregister(
     ticket: FenceTicket,
     deadline_ms: u64,
 ) -> () needs { base.Outbound, bs3blk.BootClock, std.sys.Clock, std.sys.Random } {
-    let rem = manifest_remaining(deadline_ms) catch {
+    let now = boottime_ms() catch {
         BlkErr { .. } => return (),
+    }
+    let rem = if now < deadline_ms {
+        std.num.min(HEAD_HTTP_TIMEOUT_MS, deadline_ms - now)
+    } else {
+        HEAD_HTTP_TIMEOUT_MS
     }
     let _ = try { fence_unregister(store, ticket, rem)?; true } catch {
         BlkErr { .. } => false,
@@ -245,13 +250,18 @@ priv fn vol_tombstone_orphan_staging(
                     },
                 }
                 let fresh_head = vol_decode_head(fbody.view_of())?
-                if fresh_head.uuid != staging.uuid {
+                if fresh_head.state == "aborted" {
+                    let rem_u = manifest_remaining(deadline_ms)?
+                    fence_unregister(store, ticket2, rem_u)?
+                    return ()
+                }
+                if fresh_head.uuid != staging.uuid || fresh_head.name != staging.name {
                     fail BlkErr {
                         errno: EIO,
-                        msg: "orphan staging head uuid mismatch during tombstone conflict",
+                        msg: "orphan staging head identity mismatch during tombstone conflict",
                     }
                 }
-                if fresh_head.state == "deleted" || fresh_head.state == "aborted" {
+                if fresh_head.state == "deleted" {
                     let rem_u = manifest_remaining(deadline_ms)?
                     fence_unregister(store, ticket2, rem_u)?
                     return ()
@@ -288,10 +298,19 @@ priv fn vol_reconcile_name_conflict(
         .None => fail BlkErr { errno: EIO, msg: "name mapping missing after conflict" },
         .Some(v) => v,
     }
+    let winner = vol_decode_name(body.view_of())?
+    if winner.state != "aborted" && winner.name != expected.name {
+        fail BlkErr { errno: EIO, msg: "name doc does not match requested name" }
+    }
     if verify_name_commit(body.view_of(), expected.clone()) {
         return ticket2.clone()
     }
-    let winner = vol_decode_name(body.view_of())?
+    if winner.state == "active" && winner.vol_uuid == expected.vol_uuid {
+        fail BlkErr {
+            errno: EIO,
+            msg: "active name mapping has inconsistent same-uuid commit",
+        }
+    }
     vol_tombstone_orphan_staging(
         store,
         ticket2.clone(),
@@ -661,7 +680,17 @@ pub fn recover_volume(
         .None => "",
         .Some((body, _etag)) => {
             let pre_nd = vol_decode_name(body.view_of())?
-            if pre_nd.state == "active" { pre_nd.vol_uuid.clone() } else { "" }
+            if pre_nd.state != "aborted" && pre_nd.name != name {
+                fail BlkErr { errno: EIO, msg: "name doc does not match requested name" }
+            }
+            if pre_nd.state == "active" {
+                if !is_hex_lower(pre_nd.vol_uuid, 32) {
+                    fail BlkErr { errno: EIO, msg: "active name doc has invalid vol_uuid" }
+                }
+                pre_nd.vol_uuid.clone()
+            } else {
+                ""
+            }
         }
     }
     let rem_list = manifest_remaining(deadline_ms)?
@@ -923,14 +952,14 @@ pub fn volume_info(
         .None => fail BlkErr { errno: ENOENT, msg: "volume not found" },
         .Some((body, _etag)) => vol_decode_name(body.view_of())?,
     }
+    if nd.state != "aborted" && nd.name != name {
+        fail BlkErr { errno: EIO, msg: "name doc does not match requested name" }
+    }
     if nd.state == "deleted" || nd.state == "aborted" {
         fail BlkErr { errno: ENOENT, msg: "volume not found" }
     }
     if nd.state != "active" {
         fail BlkErr { errno: EIO, msg: "name doc has unsupported state" }
-    }
-    if nd.name != name {
-        fail BlkErr { errno: EIO, msg: "name doc does not match requested name" }
     }
     if !is_hex_lower(nd.vol_uuid, 32) {
         fail BlkErr { errno: EIO, msg: "active name doc has invalid vol_uuid" }
@@ -1333,7 +1362,7 @@ pub fn remove_volume(
                 BlkErr { errno, msg, .. } => fail vol_fail_cleanup(store, ticket, deadline_ms, errno, msg),
             }
             if sd.state != "aborted" {
-                if sd.vol_uuid != vh || sd.snap_name != key_snap {
+                if sd.vol_uuid != vh || sd.snap_name != key_snap || sd.vol_name != name {
                     fail vol_fail_cleanup(store, ticket, deadline_ms, EIO, "snapshot doc identity mismatch")
                 }
                 if sd.state == "active" {
@@ -1449,12 +1478,11 @@ pub fn remove_volume(
                 match head_opt {
                     .Some((hb, _het)) => {
                         let hd = vol_decode_head(hb.view_of())?
-                        if hd.uuid != vh {
-                            let rem_u = manifest_remaining(deadline_ms)?
-                            fence_unregister(store, ticket, rem_u)?
-                            fail BlkErr { errno: EIO, msg: "head uuid changed during remove" }
-                        }
-                        if hd.state != "deleted" {
+                        if hd.state == "aborted"
+                            || hd.uuid != vh
+                            || hd.name != name
+                            || hd.state != "deleted"
+                        {
                             let rem_u = manifest_remaining(deadline_ms)?
                             fence_unregister(store, ticket, rem_u)?
                             fail BlkErr { errno: EIO, msg: "head changed during remove" }
