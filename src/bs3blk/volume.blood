@@ -1,0 +1,1087 @@
+namespace bs3blk
+
+/// Default holder prefix used when attaching a volume.
+priv const volf_DEFAULT_HOLDER_PREFIX: str = "bs3blk"
+/// Default RAM read cache budget (64 MiB).
+priv const volf_DEFAULT_RAM_CACHE_BYTES: u64 = 64 * 1024 * 1024
+/// Default open and teardown timeout (30 s).
+priv const volf_DEFAULT_TIMEOUT_MS: u64 = 30_000
+/// Poll interval while draining in-flight I/O during detach (1 ms).
+priv const volf_DRAIN_POLL_MS: u64 = 1
+
+/// Options for opening a block volume, snapshot view, or read-only point-in-time pin.
+pub struct VolumeOpenOptions {
+    /// Prefix of the generated holder identifier (default `"bs3blk"`).
+    pub holder_prefix: str
+    /// Lease TTL in milliseconds for RW attach (`15_000..=120_000`).
+    pub lease_ttl_ms: u64
+    /// Wait out an existing holder's lease before taking over (`wait_takeover`).
+    pub wait_takeover: bool
+    /// Take over immediately after confirmed external fencing (`force_fenced`).
+    pub force_fenced: bool
+    /// Require `holder == ""` before creating a read-only pin.
+    pub require_detached: bool
+    /// RAM read-cache budget in bytes (`0` disables the RAM cache).
+    pub ram_cache_bytes: u64
+    /// Local NVMe read-cache directory (empty string disables it).
+    pub nvme_cache_dir: str
+    /// Local NVMe cache budget in bytes; must be positive when `nvme_cache_dir` is set.
+    pub nvme_cache_bytes: u64
+    /// Maximum dirty-data budget in bytes (`0` selects `CHUNK_DEFAULT_DIRTY_BYTES`).
+    pub max_dirty_bytes: u64
+    /// Wall-clock timestamp recorded in newly created descriptors.
+    pub now_wall_ms: u64
+    /// Deadline for open, attach, pin, and cleanup requests in milliseconds.
+    pub timeout_ms: u64
+}
+
+/// Returns sensible default open options stamped with `now_wall_ms`.
+pub fn VolumeOpenOptions.default(now_wall_ms: u64) -> VolumeOpenOptions {
+    VolumeOpenOptions {
+        holder_prefix: volf_DEFAULT_HOLDER_PREFIX.clone(),
+        lease_ttl_ms: DEFAULT_LEASE_TTL_MS,
+        wait_takeover: false,
+        force_fenced: false,
+        require_detached: false,
+        ram_cache_bytes: volf_DEFAULT_RAM_CACHE_BYTES,
+        nvme_cache_dir: "",
+        nvme_cache_bytes: 0,
+        max_dirty_bytes: CHUNK_DEFAULT_DIRTY_BYTES,
+        now_wall_ms,
+        timeout_ms: volf_DEFAULT_TIMEOUT_MS,
+    }
+}
+
+/// Thread-safe, shareable block volume facade over a `ChunkState`.
+///
+/// Additional handles are produced with `Volume.clone_handle` and each handle must
+/// be released with `Volume.close`. A `VolumeGuard` owns the RW watchdog thread and
+/// coordinates drain-before-release detach or emergency teardown.
+pub struct Volume {
+    state: ChunkState
+    store: std.sync.Shared<Store>
+    vol_name: str
+    read_only: bool
+    rw_lease: Option<RwLease>
+    ro_pin: std.sync.Shared<std.sync.Mutex<Option<RoPinLease>>>
+    detaching: std.sync.Shared<std.sync.Atomic<bool>>
+    detached: std.sync.Shared<std.sync.Atomic<bool>>
+    inflight_io: std.sync.Shared<std.sync.Atomic<u64>>
+    ram_cache: RamCache
+}
+
+/// Linear lifecycle guard owning the RW lease watchdog thread.
+///
+/// Must be consumed by `VolumeGuard.detach` or `VolumeGuard.abort_and_close` so the
+/// watchdog thread is always stopped and joined with zero leaked threads.
+pub linear struct VolumeGuard {
+    watchdog: Option<LeaseWatchdog>
+}
+
+// ---------------------------------------------------------------------------
+// Option validation and cleanup helpers.
+// ---------------------------------------------------------------------------
+
+priv fn volf_validate_common(vol_name: str, opts: VolumeOpenOptions) -> () fails { BlkErr } {
+    if !valid_name(vol_name) {
+        fail BlkErr { errno: EINVAL, msg: "invalid volume name" }
+    }
+    if opts.holder_prefix.is_empty() {
+        fail BlkErr { errno: EINVAL, msg: "holder_prefix must not be empty" }
+    }
+    if opts.timeout_ms == 0 {
+        fail BlkErr { errno: EINVAL, msg: "timeout_ms must be positive" }
+    }
+    if opts.max_dirty_bytes > CHUNK_HARD_MAX_DIRTY_BYTES {
+        fail BlkErr { errno: EINVAL, msg: "max_dirty_bytes exceeds hard maximum" }
+    }
+    if !opts.nvme_cache_dir.is_empty() && opts.nvme_cache_bytes == 0 {
+        fail BlkErr { errno: EINVAL, msg: "nvme_cache_bytes must be positive when nvme_cache_dir is set" }
+    }
+}
+
+priv fn volf_validate_rw(vol_name: str, opts: VolumeOpenOptions) -> () fails { BlkErr } {
+    volf_validate_common(vol_name, opts)?
+    if !valid_lease_ttl(opts.lease_ttl_ms) {
+        fail BlkErr { errno: EINVAL, msg: "invalid lease_ttl_ms" }
+    }
+}
+
+priv fn volf_stop_watchdog(move wd: Option<LeaseWatchdog>) {
+    match move wd {
+        .Some(w) => LeaseWatchdog.stop_and_join(move w),
+        .None => (),
+    }
+}
+
+/// Stops the watchdog, attempts a clean detach to clear `holder`, and releases every handle.
+priv fn volf_cleanup_rw(
+    move watchdog: LeaseWatchdog,
+    move lease: RwLease,
+    move ram_cache: RamCache,
+    move store: std.sync.Shared<Store>,
+) -> () needs { base.Outbound, bs3blk.BootClock, std.sys.Clock, std.sys.Random } {
+    LeaseWatchdog.stop_and_join(move watchdog)
+    lease.request_stop()
+    let res: Result<(), BlkErr> = std.sync.Shared.with(store) { s =>
+        try {
+            let _ = lease.detach_clean(s)?
+            Result.Ok(())
+        } catch {
+            e => Result.Err(e),
+        }
+    }
+    let _ = res
+    lease.trip_fence()
+    RwLease.close(move lease)
+    RamCache.close(move ram_cache)
+    std.sync.Shared.release_with(move store, { move s => Store.close(move s) })
+}
+
+/// Best-effort releases a read-only or snapshot pin and closes remaining handles.
+priv fn volf_cleanup_ro(
+    pin: RoPinLease,
+    move ram_cache: RamCache,
+    move store: std.sync.Shared<Store>,
+    timeout_ms: u64,
+) -> () needs { base.Outbound, bs3blk.BootClock, std.sys.Clock, std.sys.Random } {
+    let res: Result<PinDoc, BlkErr> = std.sync.Shared.with(store) { s =>
+        try {
+            Result.Ok(release_pin(s, pin, timeout_ms)?)
+        } catch {
+            e => Result.Err(e),
+        }
+    }
+    let _ = res
+    RamCache.close(move ram_cache)
+    std.sync.Shared.release_with(move store, { move s => Store.close(move s) })
+}
+
+priv fn volf_nvme_open(opts: VolumeOpenOptions) -> Result<Option<NvmeCache>, BlkErr> needs { std.sys.Fs } {
+    if opts.nvme_cache_dir.is_empty() {
+        return Result.Ok(Option.None)
+    }
+    try {
+        Result.Ok(Option.Some(NvmeCache.open(opts.nvme_cache_dir, opts.nvme_cache_bytes)?))
+    } catch {
+        e => Result.Err(e),
+    }
+}
+
+priv fn volf_new_atomic_bool(init: bool) -> std.sync.Shared<std.sync.Atomic<bool>> {
+    std.sync.Shared.new_atomic<bool>(init)
+}
+
+priv fn volf_new_atomic_u64(init: u64) -> std.sync.Shared<std.sync.Atomic<u64>> {
+    std.sync.Shared.new_atomic<u64>(init)
+}
+
+// ---------------------------------------------------------------------------
+// Open constructors.
+// ---------------------------------------------------------------------------
+
+/// Opens a volume exclusively for reading and writing, acquiring an RW lease and
+/// starting its independent lease watchdog thread.
+pub fn Volume.open_rw(
+    cfg: StoreConfig,
+    vol_name: str,
+    opts: VolumeOpenOptions,
+) -> (Volume, VolumeGuard) needs { base.Outbound, bs3blk.BootClock, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Threads } fails { BlkErr } {
+    volf_validate_rw(vol_name, opts)?
+    let state_store = Store.new(cfg)
+    let lease_store = Store.new(cfg)
+    let attach_res: Result<(RwLease, LeaseWatchdog), BlkErr> = try {
+        Result.Ok(attach_rw(lease_store, vol_name, AttachOptions {
+            holder_prefix: opts.holder_prefix.clone(),
+            lease_ttl_ms: opts.lease_ttl_ms,
+            wait_takeover: opts.wait_takeover,
+            force_fenced: opts.force_fenced,
+            now_wall_ms: opts.now_wall_ms,
+            timeout_ms: opts.timeout_ms,
+        })?)
+    } catch {
+        e => Result.Err(e),
+    }
+    let (rw_lease, watchdog) = match move attach_res {
+        .Ok((lease, wd)) => (lease, wd),
+        .Err(e) => {
+            Store.close(move state_store)
+            Store.close(move lease_store)
+            fail e
+        },
+    }
+    let store_shared = std.sync.Shared.new<Store>(move lease_store)
+    let ram_cache = RamCache.new(opts.ram_cache_bytes)
+    let nvme_opt = match volf_nvme_open(opts) {
+        .Ok(o) => o,
+        .Err(e) => {
+            volf_cleanup_rw(move watchdog, rw_lease, ram_cache, store_shared)
+            Store.close(move state_store)
+            fail e
+        },
+    }
+    let state_res: Result<ChunkState, BlkErr> = try {
+        Result.Ok(open_chunk_state_rw(
+            move state_store,
+            rw_lease,
+            ram_cache,
+            move nvme_opt,
+            opts.max_dirty_bytes,
+        )?)
+    } catch {
+        e => Result.Err(e),
+    }
+    let state = match move state_res {
+        .Ok(s) => s,
+        .Err(e) => {
+            volf_cleanup_rw(move watchdog, rw_lease, ram_cache, store_shared)
+            fail e
+        },
+    }
+    let vol = Volume {
+        state,
+        store: store_shared,
+        vol_name: vol_name.clone(),
+        read_only: false,
+        rw_lease: .Some(rw_lease),
+        ro_pin: std.sync.Shared.new_mutex<Option<RoPinLease>>(.None),
+        detaching: volf_new_atomic_bool(false),
+        detached: volf_new_atomic_bool(false),
+        inflight_io: volf_new_atomic_u64(0),
+        ram_cache,
+    }
+    let guard = VolumeGuard { watchdog: .Some(watchdog) }
+    (vol, guard)
+}
+
+/// Opens a volume through a durable read-only pin (`ro_pins`).
+pub fn Volume.open_ro(
+    cfg: StoreConfig,
+    vol_name: str,
+    opts: VolumeOpenOptions,
+) -> (Volume, VolumeGuard) needs { base.Outbound, bs3blk.BootClock, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { BlkErr } {
+    volf_validate_common(vol_name, opts)?
+    let state_store = Store.new(cfg)
+    let pin_store = Store.new(cfg)
+    let pin_res: Result<RoPinLease, BlkErr> = try {
+        Result.Ok(attach_ro_pin(pin_store, vol_name, PinAttachOptions {
+            holder_prefix: opts.holder_prefix.clone(),
+            require_detached: opts.require_detached,
+            now_wall_ms: opts.now_wall_ms,
+            timeout_ms: opts.timeout_ms,
+        })?)
+    } catch {
+        e => Result.Err(e),
+    }
+    let ro_pin = match move pin_res {
+        .Ok(p) => p,
+        .Err(e) => {
+            Store.close(move state_store)
+            Store.close(move pin_store)
+            fail e
+        },
+    }
+    let store_shared = std.sync.Shared.new<Store>(move pin_store)
+    let ram_cache = RamCache.new(opts.ram_cache_bytes)
+    let nvme_opt = match volf_nvme_open(opts) {
+        .Ok(o) => o,
+        .Err(e) => {
+            volf_cleanup_ro(ro_pin, ram_cache, store_shared, opts.timeout_ms)
+            Store.close(move state_store)
+            fail e
+        },
+    }
+    let pin_doc = lease_clone_pin(ro_pin.pin)
+    let state_res: Result<ChunkState, BlkErr> = try {
+        Result.Ok(open_chunk_state_ro(
+            move state_store,
+            pin_doc,
+            ram_cache,
+            move nvme_opt,
+            opts.max_dirty_bytes,
+        )?)
+    } catch {
+        e => Result.Err(e),
+    }
+    let state = match move state_res {
+        .Ok(s) => s,
+        .Err(e) => {
+            volf_cleanup_ro(ro_pin, ram_cache, store_shared, opts.timeout_ms)
+            fail e
+        },
+    }
+    let vol = Volume {
+        state,
+        store: store_shared,
+        vol_name: vol_name.clone(),
+        read_only: true,
+        rw_lease: .None,
+        ro_pin: std.sync.Shared.new_mutex<Option<RoPinLease>>(.Some(move ro_pin)),
+        detaching: volf_new_atomic_bool(false),
+        detached: volf_new_atomic_bool(false),
+        inflight_io: volf_new_atomic_u64(0),
+        ram_cache,
+    }
+    let guard = VolumeGuard { watchdog: .None }
+    (vol, guard)
+}
+
+/// Opens a snapshot through a durable `snap_pins` pin.
+pub fn Volume.open_snapshot(
+    cfg: StoreConfig,
+    vol_name: str,
+    snap_name: str,
+    opts: VolumeOpenOptions,
+) -> (Volume, VolumeGuard) needs { base.Outbound, bs3blk.BootClock, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { BlkErr } {
+    volf_validate_common(vol_name, opts)?
+    if !valid_name(snap_name) {
+        fail BlkErr { errno: EINVAL, msg: "invalid snapshot name" }
+    }
+    let state_store = Store.new(cfg)
+    let pin_store = Store.new(cfg)
+    let pin_res: Result<RoPinLease, BlkErr> = try {
+        Result.Ok(attach_snapshot_pin(pin_store, vol_name, snap_name, PinAttachOptions {
+            holder_prefix: opts.holder_prefix.clone(),
+            require_detached: opts.require_detached,
+            now_wall_ms: opts.now_wall_ms,
+            timeout_ms: opts.timeout_ms,
+        })?)
+    } catch {
+        e => Result.Err(e),
+    }
+    let ro_pin = match move pin_res {
+        .Ok(p) => p,
+        .Err(e) => {
+            Store.close(move state_store)
+            Store.close(move pin_store)
+            fail e
+        },
+    }
+    let store_shared = std.sync.Shared.new<Store>(move pin_store)
+    let ram_cache = RamCache.new(opts.ram_cache_bytes)
+    let nvme_opt = match volf_nvme_open(opts) {
+        .Ok(o) => o,
+        .Err(e) => {
+            volf_cleanup_ro(ro_pin, ram_cache, store_shared, opts.timeout_ms)
+            Store.close(move state_store)
+            fail e
+        },
+    }
+    let pin_doc = lease_clone_pin(ro_pin.pin)
+    let state_res: Result<ChunkState, BlkErr> = try {
+        Result.Ok(open_chunk_state_ro(
+            move state_store,
+            pin_doc,
+            ram_cache,
+            move nvme_opt,
+            opts.max_dirty_bytes,
+        )?)
+    } catch {
+        e => Result.Err(e),
+    }
+    let state = match move state_res {
+        .Ok(s) => s,
+        .Err(e) => {
+            volf_cleanup_ro(ro_pin, ram_cache, store_shared, opts.timeout_ms)
+            fail e
+        },
+    }
+    let vol = Volume {
+        state,
+        store: store_shared,
+        vol_name: vol_name.clone(),
+        read_only: true,
+        rw_lease: .None,
+        ro_pin: std.sync.Shared.new_mutex<Option<RoPinLease>>(.Some(move ro_pin)),
+        detaching: volf_new_atomic_bool(false),
+        detached: volf_new_atomic_bool(false),
+        inflight_io: volf_new_atomic_u64(0),
+        ram_cache,
+    }
+    let guard = VolumeGuard { watchdog: .None }
+    (vol, guard)
+}
+
+// ---------------------------------------------------------------------------
+// Handle lifecycle.
+// ---------------------------------------------------------------------------
+
+/// Returns another shareable handle to the same volume state; the original stays usable.
+pub fn Volume.clone_handle(v: Volume) -> Volume {
+    let rw_lease: Option<RwLease> = match v.rw_lease {
+        .Some(l) => .Some(RwLease.clone_handle(l)),
+        .None => .None,
+    }
+    Volume {
+        state: ChunkState.clone_handle(v.state),
+        store: std.sync.Shared.share(v.store),
+        vol_name: v.vol_name.clone(),
+        read_only: v.read_only,
+        rw_lease,
+        ro_pin: std.sync.Shared.share(v.ro_pin),
+        detaching: std.sync.Shared.share(v.detaching),
+        detached: std.sync.Shared.share(v.detached),
+        inflight_io: std.sync.Shared.share(v.inflight_io),
+        ram_cache: RamCache.clone_handle(v.ram_cache),
+    }
+}
+
+/// Releases one volume handle, closing linear cache, lease, store, and pin handles at
+/// the last reference. Does not perform an S3 detach: use `VolumeGuard.detach`.
+pub fn Volume.close(move v: Volume) needs { std.sys.Fs } {
+    let Volume {
+        state,
+        store,
+        vol_name: _,
+        read_only: _,
+        rw_lease,
+        ro_pin,
+        detaching,
+        detached,
+        inflight_io,
+        ram_cache,
+    } = move v
+    ChunkState.close(move state)
+    match move rw_lease {
+        .Some(l) => RwLease.close(move l),
+        .None => (),
+    }
+    std.sync.Shared.release_mutex(move ro_pin)
+    std.sync.Shared.release_atomic(move detaching)
+    std.sync.Shared.release_atomic(move detached)
+    std.sync.Shared.release_atomic(move inflight_io)
+    RamCache.close(move ram_cache)
+    std.sync.Shared.release_with(move store, { move s => Store.close(move s) })
+}
+
+// ---------------------------------------------------------------------------
+// Geometry, status, and I/O barrier.
+// ---------------------------------------------------------------------------
+
+/// Current volume capacity in bytes (reflects completed online grows).
+pub fn Volume.size_bytes(v: Volume) -> u64 {
+    st_current_size(v.state)
+}
+
+/// Volume chunk size in bytes.
+pub fn Volume.chunk_bytes(v: Volume) -> u32 {
+    v.state.chunk_bytes
+}
+
+/// True iff this handle is read-only (RO pin or snapshot).
+pub fn Volume.is_read_only(v: Volume) -> bool {
+    v.read_only
+}
+
+/// True iff the RW lease has been irreversibly fenced.
+pub fn Volume.is_fenced(v: Volume) -> bool {
+    match v.rw_lease {
+        .Some(l) => l.is_fenced(),
+        .None => false,
+    }
+}
+
+/// Rejects new I/O once detach begins and increments the in-flight counter.
+priv fn volf_enter_io(v: Volume) fails { BlkErr } {
+    if (std.sync.Shared.with(v.detaching) { a => a.load(.SeqCst) }) {
+        fail BlkErr { errno: EIO, msg: "volume is detaching" }
+    }
+    std.sync.Shared.with(v.inflight_io) { a => { let _ = a.fetch_add(1u64, .SeqCst) } }
+    if (std.sync.Shared.with(v.detaching) { a => a.load(.SeqCst) }) {
+        std.sync.Shared.with(v.inflight_io) { a => { let _ = a.fetch_sub(1u64, .AcqRel) } }
+        fail BlkErr { errno: EIO, msg: "volume is detaching" }
+    }
+}
+
+/// Decrements the in-flight I/O counter on every exit path.
+priv fn volf_leave_io(v: Volume) {
+    std.sync.Shared.with(v.inflight_io) { a => { let _ = a.fetch_sub(1u64, .AcqRel) } }
+}
+
+// ---------------------------------------------------------------------------
+// Block I/O.
+// ---------------------------------------------------------------------------
+
+/// Reads `len` bytes at `off` using `dirty > flushing > committed` priority.
+pub fn Volume.read(
+    v: Volume,
+    off: u64,
+    len: u64,
+) -> Vec<u8> needs { base.Outbound, bs3blk.BootClock, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { BlkErr } {
+    volf_enter_io(v)?
+    defer volf_leave_io(v)
+    let out = ChunkState.read(v.state, off, len)?
+    out
+}
+
+/// Writes `data` at `off`, optionally forcing a durable FUA barrier.
+pub fn Volume.write(
+    v: Volume,
+    off: u64,
+    data: [u8],
+    fua: bool,
+) -> () needs { base.Outbound, bs3blk.BootClock, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Threads } fails { BlkErr } {
+    volf_enter_io(v)?
+    defer volf_leave_io(v)
+    ChunkState.write(v.state, off, data, fua)?
+}
+
+/// Advisory discard of `[off, off+len)`; partial chunks keep edge bytes untouched.
+pub fn Volume.trim(
+    v: Volume,
+    off: u64,
+    len: u64,
+    fua: bool,
+) -> () needs { base.Outbound, bs3blk.BootClock, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Threads } fails { BlkErr } {
+    volf_enter_io(v)?
+    defer volf_leave_io(v)
+    ChunkState.trim(v.state, off, len, fua)?
+}
+
+/// Zeroes `[off, off+len)`.
+pub fn Volume.write_zeroes(
+    v: Volume,
+    off: u64,
+    len: u64,
+    fua: bool,
+) -> () needs { base.Outbound, bs3blk.BootClock, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Threads } fails { BlkErr } {
+    Volume.write_zeroes_opts(v, off, len, fua, false)?
+}
+
+/// Zeroes `[off, off+len)` with explicit NBD `NO_HOLE` semantics.
+///
+/// When `no_hole` is false full chunks become `.Trim` (sparse zero reads). When
+/// `no_hole` is true the caller asked to avoid punching a sparse hole, so explicit
+/// zero-filled data chunks are written instead; reads return zeros in both cases.
+pub fn Volume.write_zeroes_opts(
+    v: Volume,
+    off: u64,
+    len: u64,
+    fua: bool,
+    no_hole: bool,
+) -> () needs { base.Outbound, bs3blk.BootClock, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Threads } fails { BlkErr } {
+    volf_enter_io(v)?
+    defer volf_leave_io(v)
+    if !no_hole {
+        ChunkState.write_zeroes(v.state, off, len, fua)?
+        return
+    }
+    if len == 0 {
+        let empty: [u8] = []
+        ChunkState.write(v.state, off, empty, fua)?
+        return
+    }
+    st_check_writable_lease(v.state)?
+    let size = st_current_size(v.state)
+    validate_io_range(size, off, len)?
+    let cb = v.state.chunk_bytes.to_u64()
+    let pos: u64 = 0
+    while pos < len {
+        let abs = off + pos
+        let chunk_off = abs % cb
+        let step = std.num.min(len - pos, cb - chunk_off)
+        let zeros = Vec.zeroed_u8(step)
+        ChunkState.write(v.state, abs, zeros.view_of(), false)?
+        pos += step
+    }
+    if fua {
+        flush_all(v.state)?
+    }
+}
+
+/// Flushes every dirty chunk and commits a durable WAL barrier.
+pub fn Volume.flush(v: Volume) -> () needs { base.Outbound, bs3blk.BootClock, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Threads } fails { BlkErr } {
+    volf_enter_io(v)?
+    defer volf_leave_io(v)
+    flush_all(v.state)?
+}
+
+/// Grows the attached volume online and returns the new capacity in bytes.
+pub fn Volume.resize_online(
+    v: Volume,
+    new_size_bytes: u64,
+) -> u64 needs { base.Outbound, bs3blk.BootClock, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Threads } fails { BlkErr } {
+    volf_enter_io(v)?
+    defer volf_leave_io(v)
+    let snap = apply_online_resize(v.state, new_size_bytes)?
+    snap.head.size_bytes
+}
+
+// ---------------------------------------------------------------------------
+// Lease renewal and local NVMe hydration.
+// ---------------------------------------------------------------------------
+
+/// Runs the RW lease renewal loop until stop, detach, or fencing (no-op for RO).
+pub fn Volume.run_renewer(v: Volume) -> () needs { base.Outbound, bs3blk.BootClock, std.sys.Clock, std.sys.Random } {
+    match v.rw_lease {
+        .Some(l) => {
+            std.sync.Shared.with(v.store) { store => l.run_renewer(store) }
+        },
+        .None => (),
+    }
+}
+
+/// Performs one RW lease renewal CAS (`rev += 1`, `data_rev` unchanged); no-op for RO.
+pub fn Volume.renew_once(v: Volume) -> () needs { base.Outbound, bs3blk.BootClock, std.sys.Clock, std.sys.Random } fails { BlkErr } {
+    match v.rw_lease {
+        .Some(l) => {
+            let res: Result<(), BlkErr> = std.sync.Shared.with(v.store) { store =>
+                try {
+                    l.renew_once(store)?
+                    Result.Ok(())
+                } catch {
+                    e => Result.Err(e),
+                }
+            }
+            res?
+        },
+        .None => (),
+    }
+}
+
+priv fn volf_hydrate_aborted(v: Volume, stop: std.sync.Shared<std.sync.Atomic<bool>>) -> bool {
+    if (std.sync.Shared.with(stop) { a => a.load(.Acquire) }) {
+        return true
+    }
+    if (std.sync.Shared.with(v.detaching) { a => a.load(.Acquire) }) {
+        return true
+    }
+    if (std.sync.Shared.with(v.detached) { a => a.load(.Acquire) }) {
+        return true
+    }
+    if !v.read_only {
+        match v.rw_lease {
+            .Some(l) => {
+                if l.is_fenced() {
+                    return true
+                }
+            },
+            .None => (),
+        }
+    }
+    false
+}
+
+priv fn volf_hydrate_idle(failed: u64, stopped_early: bool) -> HydrateStats {
+    HydrateStats {
+        fetched: 0,
+        skipped_cached: 0,
+        failed,
+        stopped_early,
+    }
+}
+
+priv fn volf_now_ms() -> Option<u64> needs { bs3blk.BootClock } {
+    let res: Result<u64, BlkErr> = try {
+        Result.Ok(boottime_ms()?)
+    } catch {
+        e => Result.Err(e),
+    }
+    match res {
+        .Ok(n) => Option.Some(n),
+        .Err(_) => Option.None,
+    }
+}
+
+/// Warms the local NVMe read cache from the volume's committed manifest lineage.
+///
+/// Walks `base_root` shards and the committed WAL overlay, collects unique committed
+/// `ChunkId`s, and inserts each with non-evicting `put_if_fits` while holding the
+/// NVMe cache lock only for O(1) metadata checks (never across S3 I/O). Never writes
+/// `ram_cache`, stops early on the caller's `stop` flag, detach, fencing, or deadline,
+/// and never fails foreground I/O.
+pub fn Volume.hydrate_nvme(
+    v: Volume,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+    timeout_ms: u64,
+) -> HydrateStats needs { base.Outbound, bs3blk.BootClock, std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    let has_nvme = std.sync.Shared.with_mutex(v.state.nvme_cache) { mut slot => slot.is_some() }
+    if !has_nvme {
+        return volf_hydrate_idle(0, false)
+    }
+    if volf_hydrate_aborted(v, stop) {
+        return volf_hydrate_idle(0, true)
+    }
+    let now_start = match volf_now_ms() {
+        .Some(n) => n,
+        .None => return volf_hydrate_idle(0, true),
+    }
+    let budget = if timeout_ms == 0 { DATA_HTTP_TIMEOUT_MS } else { timeout_ms }
+    let deadline_ms = if budget > std.u64.MAX - now_start {
+        std.u64.MAX
+    } else {
+        now_start + budget
+    }
+    let chunk_bytes = v.state.chunk_bytes
+    let snap = std.sync.Shared.with_mutex(v.state.committed) { mut c =>
+        let refs: Vec<ShardRef> = Vec.with_capacity(c.base_root.entries.len())
+        for i in 0..c.base_root.entries.len() {
+            refs.push(c.base_root.entries[i])
+        }
+        let wkeys: Vec<u64> = []
+        for k in c.wal_overlay.keys_view() {
+            wkeys.push(k)
+        }
+        wkeys.sort()
+        let overrides: Vec<(u64, Option<ChunkId>)> = Vec.with_capacity(wkeys.len())
+        let oi: u64 = 0
+        while oi < wkeys.len() {
+            let k = wkeys[oi]
+            match c.wal_overlay.lookup(k) {
+                .Some(.Some(cid)) => overrides.push((k, Option.Some(cid))),
+                .Some(.None) => overrides.push((k, Option.None)),
+                .None => (),
+            }
+            oi += 1
+        }
+        (refs, overrides)
+    }
+    let (refs, overrides) = snap
+    let effective: Map<u64, ChunkId> = Map.new()
+    let failed: u64 = 0
+    let stopped: bool = false
+    let si: u64 = 0
+    while si < refs.len() {
+        if volf_hydrate_aborted(v, stop) {
+            stopped = true
+            break
+        }
+        let now = match volf_now_ms() {
+            .Some(n) => n,
+            .None => {
+                stopped = true
+                break
+            },
+        }
+        if now >= deadline_ms {
+            stopped = true
+            break
+        }
+        let rem = deadline_ms - now
+        let call_timeout = std.num.min(rem, DATA_HTTP_TIMEOUT_MS)
+        let sref = refs[si]
+        let page_res: Result<ShardPage, BlkErr> = std.sync.Shared.with(v.store) { store =>
+            try {
+                Result.Ok(load_shard(store, sref, chunk_bytes, call_timeout)?)
+            } catch {
+                e => Result.Err(e),
+            }
+        }
+        match page_res {
+            .Ok(page) => {
+                let pi: u64 = 0
+                while pi < page.entries.len() {
+                    let e = page.entries[pi]
+                    if !e.chunk_id.is_zero() {
+                        effective.insert(e.chunk_idx, e.chunk_id)
+                    }
+                    pi += 1
+                }
+            },
+            .Err(_) => {
+                failed += 1
+                stopped = true
+                break
+            },
+        }
+        si += 1
+    }
+    if stopped || failed > 0 {
+        return volf_hydrate_idle(failed, stopped || failed > 0)
+    }
+    let oi: u64 = 0
+    while oi < overrides.len() {
+        let pair = overrides[oi]
+        let idx = pair.0
+        let opt = pair.1
+        match opt {
+            .Some(cid) => {
+                if cid.is_zero() {
+                    let _ = effective.remove(idx)
+                } else {
+                    effective.insert(idx, cid)
+                }
+            },
+            .None => {
+                let _ = effective.remove(idx)
+            },
+        }
+        oi += 1
+    }
+    let cids: Vec<ChunkId> = []
+    let seen: Map<str, bool> = Map.new()
+    let keys: Vec<u64> = []
+    for k in effective.keys_view() {
+        keys.push(k)
+    }
+    keys.sort()
+    let ki: u64 = 0
+    while ki < keys.len() {
+        match effective.lookup(keys[ki]) {
+            .Some(cid) => {
+                if !cid.is_zero() {
+                    let key = cid.key("")
+                    if !seen.contains(key.clone()) {
+                        seen.insert(key, true)
+                        cids.push(cid)
+                    }
+                }
+            },
+            .None => (),
+        }
+        ki += 1
+    }
+    if cids.is_empty() {
+        return volf_hydrate_idle(0, false)
+    }
+    let out = HydrateStats { fetched: 0, skipped_cached: 0, failed: 0, stopped_early: false }
+    let cb_u64 = chunk_bytes.to_u64()
+    let i: u64 = 0
+    while i < cids.len() {
+        if volf_hydrate_aborted(v, stop) {
+            out.stopped_early = true
+            break
+        }
+        let now = match volf_now_ms() {
+            .Some(n) => n,
+            .None => 0u64,
+        }
+        if now == 0 || now >= deadline_ms {
+            out.stopped_early = true
+            break
+        }
+        let cid = cids[i]
+        let probe: u64 = std.sync.Shared.with_mutex(v.state.nvme_cache) { mut slot =>
+            let taken: Option<NvmeCache> = std.mem.replace(mut slot, .None)
+            let .Some(c) = move taken else { return 0u64 }
+            let code: u64 = if c.contains(cid) {
+                1u64
+            } else if c.used_bytes() + cb_u64 > c.max_bytes() {
+                2u64
+            } else {
+                3u64
+            }
+            let old = std.mem.replace(mut slot, .Some(move c))
+            match move old {
+                .Some(x) => NvmeCache.close(move x),
+                .None => (),
+            }
+            code
+        }
+        if probe == 0 {
+            break
+        }
+        if probe == 1 {
+            out.skipped_cached += 1
+            i += 1
+            continue
+        }
+        if probe == 2 {
+            out.stopped_early = true
+            break
+        }
+        let rem = deadline_ms - now
+        let req_timeout = std.num.min(rem, DATA_HTTP_TIMEOUT_MS)
+        let loaded: Result<Vec<u8>, BlkErr> = std.sync.Shared.with(v.store) { store =>
+            try {
+                Result.Ok(load_chunk(store, cid, chunk_bytes, req_timeout)?)
+            } catch {
+                e => Result.Err(e),
+            }
+        }
+        let data = match loaded {
+            .Ok(buf) => buf,
+            .Err(_) => {
+                out.failed += 1
+                if volf_hydrate_aborted(v, stop) {
+                    out.stopped_early = true
+                    break
+                }
+                i += 1
+                continue
+            },
+        }
+        if volf_hydrate_aborted(v, stop) {
+            out.stopped_early = true
+            break
+        }
+        let put_code: u64 = std.sync.Shared.with_mutex(v.state.nvme_cache) { mut slot =>
+            let taken: Option<NvmeCache> = std.mem.replace(mut slot, .None)
+            let .Some(c) = move taken else { return 10u64 }
+            let stored = try { c.put_if_fits(cid, data.view_of())? } catch {
+                BlkErr { .. } => false,
+            }
+            let code: u64 = if stored {
+                1u64
+            } else if c.contains(cid) {
+                2u64
+            } else if c.used_bytes() + cb_u64 > c.max_bytes() {
+                3u64
+            } else {
+                4u64
+            }
+            let old = std.mem.replace(mut slot, .Some(move c))
+            match move old {
+                .Some(x) => NvmeCache.close(move x),
+                .None => (),
+            }
+            code
+        }
+        if put_code == 10 {
+            break
+        }
+        if put_code == 1 {
+            out.fetched += 1
+        } else if put_code == 2 {
+            out.skipped_cached += 1
+        } else if put_code == 3 {
+            out.stopped_early = true
+            break
+        } else {
+            out.failed += 1
+        }
+        i += 1
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Drain-before-release teardown.
+// ---------------------------------------------------------------------------
+
+priv fn volf_wait_drained(v: Volume, timeout_ms: u64) -> bool needs { bs3blk.BootClock, std.sys.Clock } {
+    let start = match volf_now_ms() {
+        .Some(n) => n,
+        .None => 0u64,
+    }
+    let have_clock = start > 0
+    loop {
+        let n = std.sync.Shared.with(v.inflight_io) { a => a.load(.SeqCst) }
+        if n == 0 {
+            return true
+        }
+        if !have_clock || timeout_ms == 0 {
+            return false
+        }
+        let now = match volf_now_ms() {
+            .Some(t) => t,
+            .None => return false,
+        }
+        if now < start || now - start >= timeout_ms {
+            return false
+        }
+        std.sys.Clock.sleep(std.time.millis(volf_DRAIN_POLL_MS.to_i64()))
+    }
+}
+
+priv fn volf_release_volume(
+    v: Volume,
+    timeout_ms: u64,
+) -> Result<(), BlkErr> needs { base.Outbound, bs3blk.BootClock, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Threads } {
+    if v.read_only {
+        let pin_opt: Option<RoPinLease> = std.sync.Shared.with_mutex(v.ro_pin) { mut slot =>
+            std.mem.replace(mut slot, .None)
+        }
+        let pin = match move pin_opt {
+            .Some(p) => p,
+            .None => return Result.Ok(()),
+        }
+        let pin_timeout = if timeout_ms == 0 { volf_DEFAULT_TIMEOUT_MS } else { timeout_ms }
+        let res: Result<(), BlkErr> = std.sync.Shared.with(v.store) { store =>
+            try {
+                let _ = release_pin(store, pin, pin_timeout)?
+                Result.Ok(())
+            } catch {
+                e => Result.Err(e),
+            }
+        }
+        return res
+    }
+    let lease = match v.rw_lease {
+        .Some(l) => RwLease.clone_handle(l),
+        .None => return Result.Err(BlkErr { errno: EIO, msg: "read-write volume is missing its lease" }),
+    }
+    defer RwLease.close(move lease)
+    lease.request_stop()
+    if lease.is_fenced() {
+        return Result.Err(BlkErr { errno: EIO, msg: "lease is fenced; skipping holder clear" })
+    }
+    let flush_res: Result<(), BlkErr> = try {
+        Result.Ok(flush_and_compact(v.state)?)
+    } catch {
+        e => Result.Err(e),
+    }
+    match flush_res {
+        .Ok(()) => (),
+        .Err(e) => {
+            lease.trip_fence()
+            return Result.Err(e)
+        },
+    }
+    if lease.is_fenced() {
+        lease.trip_fence()
+        return Result.Err(BlkErr { errno: EIO, msg: "lease was fenced during final flush" })
+    }
+    let detach_res: Result<(), BlkErr> = std.sync.Shared.with(v.store) { store =>
+        try {
+            let _ = lease.detach_clean(store)?
+            Result.Ok(())
+        } catch {
+            e => Result.Err(e),
+        }
+    }
+    match detach_res {
+        .Ok(()) => Result.Ok(()),
+        .Err(e) => {
+            lease.trip_fence()
+            Result.Err(e)
+        },
+    }
+}
+
+/// Drains in-flight I/O, flushes and compacts the WAL, releases the RW holder or RO pin,
+/// stops and joins the watchdog thread, and marks the volume detached.
+pub fn VolumeGuard.detach(
+    move g: VolumeGuard,
+    v: Volume,
+    timeout_ms: u64,
+) -> () needs { base.Outbound, bs3blk.BootClock, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Threads } fails { BlkErr } {
+    let VolumeGuard { watchdog } = move g
+    std.sync.Shared.with(v.detaching) { a => a.store(true, .SeqCst) }
+    let drained = volf_wait_drained(v, timeout_ms)
+    let res: Result<(), BlkErr> = if !drained {
+        if !v.read_only {
+            match v.rw_lease {
+                .Some(l) => l.trip_fence(),
+                .None => (),
+            }
+        }
+        Result.Err(BlkErr { errno: EIO, msg: "detach timed out waiting for in-flight I/O" })
+    } else {
+        volf_release_volume(v, timeout_ms)
+    }
+    volf_stop_watchdog(move watchdog)
+    match res {
+        .Ok(()) => {
+            std.sync.Shared.with(v.detached) { a => a.store(true, .Release) }
+            ()
+        },
+        .Err(e) => fail e,
+    }
+}
+
+/// Emergency teardown without any S3 detach or pin clear: stops the watchdog and
+/// releases every handle. Leaves `holder` / pin state unchanged on S3.
+pub fn VolumeGuard.abort_and_close(move g: VolumeGuard, move v: Volume) needs { std.sys.Fs } {
+    let VolumeGuard { watchdog } = move g
+    std.sync.Shared.with(v.detaching) { a => a.store(true, .SeqCst) }
+    match v.rw_lease {
+        .Some(l) => {
+            l.request_stop()
+            l.trip_fence()
+        },
+        .None => (),
+    }
+    volf_stop_watchdog(move watchdog)
+    Volume.close(move v)
+}
