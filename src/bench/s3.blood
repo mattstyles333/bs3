@@ -74,6 +74,7 @@ pub fn s3_dial(addr: str) -> HttpConn needs { std.sys.Net } fails { Prob } {
             }
         }
     }
+    // `std.sys.Net.connect` returns a stream socket with TCP_NODELAY already set.
     let fd = try { std.sys.Net.connect(sa, .Some(std.os.Timespec { sec: 10, nsec: 0 }))? } catch {
         std.sys.IoError { .. } => fail Prob { why: "connect to $addr failed" }
     }

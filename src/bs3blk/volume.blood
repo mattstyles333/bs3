@@ -695,7 +695,12 @@ pub fn Volume.hydrate_nvme(
     stop: std.sync.Shared<std.sync.Atomic<bool>>,
     timeout_ms: u64,
 ) -> HydrateStats needs { base.Outbound, bs3blk.BootClock, std.sys.Clock, std.sys.Fs, std.sys.Random } {
-    let has_nvme = std.sync.Shared.with_mutex(v.state.nvme_cache) { mut slot => slot.is_some() }
+    let has_nvme = std.sync.Shared.with(v.state.nvme_cache) { opt =>
+        match opt {
+            .Some(_) => true,
+            .None => false,
+        }
+    }
     if !has_nvme {
         return volf_hydrate_idle(0, false)
     }
@@ -851,22 +856,17 @@ pub fn Volume.hydrate_nvme(
             break
         }
         let cid = cids[i]
-        let probe: u64 = std.sync.Shared.with_mutex(v.state.nvme_cache) { mut slot =>
-            let taken: Option<NvmeCache> = std.mem.replace(mut slot, .None)
-            let .Some(c) = move taken else { return 0u64 }
-            let code: u64 = if c.contains(cid) {
-                1u64
-            } else if c.used_bytes() + cb_u64 > c.max_bytes() {
-                2u64
-            } else {
-                3u64
+        let probe: u64 = std.sync.Shared.with(v.state.nvme_cache) { opt =>
+            match opt {
+                .Some(c) => if c.contains(cid) {
+                    1u64
+                } else if c.used_bytes() + cb_u64 > c.max_bytes() {
+                    2u64
+                } else {
+                    3u64
+                },
+                .None => 0u64,
             }
-            let old = std.mem.replace(mut slot, .Some(move c))
-            match move old {
-                .Some(x) => NvmeCache.close(move x),
-                .None => (),
-            }
-            code
         }
         if probe == 0 {
             break
@@ -905,27 +905,24 @@ pub fn Volume.hydrate_nvme(
             out.stopped_early = true
             break
         }
-        let put_code: u64 = std.sync.Shared.with_mutex(v.state.nvme_cache) { mut slot =>
-            let taken: Option<NvmeCache> = std.mem.replace(mut slot, .None)
-            let .Some(c) = move taken else { return 10u64 }
-            let stored = try { c.put_if_fits(cid, data.view_of())? } catch {
-                BlkErr { .. } => false,
+        let put_code: u64 = std.sync.Shared.with(v.state.nvme_cache) { opt =>
+            match opt {
+                .Some(c) => {
+                    let stored = try { c.put_if_fits_view(cid, data.view_of())? } catch {
+                        BlkErr { .. } => false,
+                    }
+                    if stored {
+                        1u64
+                    } else if c.contains(cid) {
+                        2u64
+                    } else if c.used_bytes() + cb_u64 > c.max_bytes() {
+                        3u64
+                    } else {
+                        4u64
+                    }
+                },
+                .None => 10u64,
             }
-            let code: u64 = if stored {
-                1u64
-            } else if c.contains(cid) {
-                2u64
-            } else if c.used_bytes() + cb_u64 > c.max_bytes() {
-                3u64
-            } else {
-                4u64
-            }
-            let old = std.mem.replace(mut slot, .Some(move c))
-            match move old {
-                .Some(x) => NvmeCache.close(move x),
-                .None => (),
-            }
-            code
         }
         if put_code == 10 {
             break
