@@ -67,6 +67,7 @@ pub shareable extern service UblkSys {
     fn start_dev(ctrl: u64, dev_id: i32, daemon_pid: i32) -> i32 fails { std.os.Errno } = "bs3_ublk_start_dev"
     fn stop_dev(ctrl: u64, dev_id: i32) -> i32 fails { std.os.Errno } = "bs3_ublk_stop_dev"
     fn del_dev(ctrl: u64, dev_id: i32) -> i32 fails { std.os.Errno } = "bs3_ublk_del_dev"
+    fn ctrl_update_size(ctrl: u64, dev_id: i32, new_sectors: u64) -> i32 = "bs3_ublk_ctrl_update_size"
     fn queue_open(dev: u64, q_id: u16) -> u64 = "bs3_ublk_queue_open"
     fn queue_wait(q: u64, @ptr mut out_req: [u8], out_len: u64) -> i32 fails { std.os.Errno } = "bs3_ublk_queue_wait"
     fn queue_try_wait(q: u64, @ptr mut out_req: [u8], out_len: u64) -> i32 fails { std.os.Errno } = "bs3_ublk_queue_try_wait"
@@ -155,6 +156,18 @@ pub fn Ctrl.del_dev(ctrl: Ctrl, dev_id: i32) needs { UblkSys } fails { UblkErr }
     match r {
         .Ok(_) => {}
         .Err(std.os.Errno { code }) => fail UblkErr { errno: code },
+    }
+}
+
+/// Grows a live ublk device to `new_size_bytes` via `UBLK_U_CMD_UPDATE_SIZE`.
+/// Rejects negative device ids and sizes below or unaligned to 512 bytes with `EINVAL`.
+pub fn Ctrl.update_size(ctrl: Ctrl, dev_id: i32, new_size_bytes: u64) needs { UblkSys } fails { UblkErr } {
+    if dev_id < 0 || new_size_bytes < 512 || new_size_bytes % 512 != 0 {
+        fail UblkErr { errno: EINVAL }
+    }
+    let rc = UblkSys.ctrl_update_size(ctrl.handle, dev_id, new_size_bytes / 512)
+    if rc < 0 {
+        fail UblkErr { errno: -rc }
     }
 }
 
