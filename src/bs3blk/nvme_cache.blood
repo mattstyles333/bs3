@@ -32,6 +32,7 @@ pub struct HydrateStats {
 priv struct CacheEntry {
     chunk_bytes: u32
     tick: u64
+    gen: u64
 }
 
 /// In-memory journal of cache files plus runtime statistics.
@@ -44,6 +45,7 @@ priv struct NvmeState {
     evictions: u64
     corrupt_evictions: u64
     tick: u64
+    next_gen: u64
 }
 
 /// One candidate recovered from disk during `open`.
@@ -63,6 +65,7 @@ pub linear struct NvmeCache {
     dir: str
     max_bytes: u64
     state: std.sync.Mutex<NvmeState>
+    lock: std.sys.Fs.Lock
 }
 
 /// Fetches authoritative immutable chunk bytes for background hydration.
@@ -76,6 +79,26 @@ priv fn cache_err(errno: i32, msg: str) -> BlkErr {
 
 priv fn remove_quiet(path: str) needs { std.sys.Fs } {
     let _ = try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+/// Removes `path`, treating already-absent (`NotFound`) as success.
+/// Returns `false` on any other I/O failure (for example `Denied`).
+priv fn remove_ok(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.remove(path)?; true } catch {
+        std.sys.IoError { kind: .NotFound, .. } => true,
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// Collision-free temp filename: random 64-bit token plus process-unique sequence.
+priv fn temp_filename() -> str needs { std.sys.Random } fails { BlkErr } {
+    let r = (try std.sys.Random.bytes(8)).ok() ?? []
+    if r.len() < 8 {
+        fail cache_err(EIO, "random bytes failed")
+    }
+    let tok = std.bytes.load_u64_le(r, 0)
+    let seq = std.sync.next_unique_id()
+    ".tmp-${u64_to_hex16(tok)}-${seq}"
 }
 
 priv fn chunk_bytes_of_len(len: u64) -> Option<u32> {
@@ -197,14 +220,37 @@ pub fn decode_cache_file(buf: [u8], expected_chunk_bytes: u32) -> Vec<u8> fails 
     payload.to_vec()
 }
 
-/// Inserts or touches an entry, bumping its LRU tick.
+/// Touches an existing entry, bumping its LRU tick while preserving its generation.
 priv fn state_touch(mut s: NvmeState, name: str, chunk_bytes: u32) {
     s.tick += 1
-    s.entries.insert(name.clone(), CacheEntry { chunk_bytes, tick: s.tick })
+    let g: u64 = if s.entries.lookup(name) is .Some(e) { e.gen } else { 0 }
+    s.entries.insert(name.clone(), CacheEntry { chunk_bytes, tick: s.tick, gen: g })
 }
 
-/// Removes the least-recently-used entry, returning its filename when one existed.
-priv fn state_evict_oldest(mut s: NvmeState) -> Option<str> {
+/// Admits an entry with a fresh generation, optionally counting a put.
+priv fn state_add(mut s: NvmeState, name: str, chunk_bytes: u32, count_put: bool) {
+    s.tick += 1
+    s.next_gen += 1
+    let gen = s.next_gen
+    s.entries.insert(name.clone(), CacheEntry { chunk_bytes, tick: s.tick, gen })
+    s.used_bytes += chunk_bytes.to_u64()
+    if count_put { s.puts += 1 }
+}
+
+/// Drops an entry from the index and deducts its bytes.
+priv fn state_drop(mut s: NvmeState, name: str) -> bool {
+    if s.entries.lookup(name) is .Some(e) {
+        let cb = e.chunk_bytes.to_u64()
+        let _ = s.entries.remove(name.clone())
+        if s.used_bytes >= cb { s.used_bytes -= cb } else { s.used_bytes = 0 }
+        true
+    } else {
+        false
+    }
+}
+
+/// Finds the least-recently-used entry's filename without mutating the index.
+priv fn state_oldest_name(s: NvmeState) -> Option<str> {
     let best_tick: u64 = std.u64.MAX
     let victim: Option<str> = .None
     for k in s.entries.keys_view() {
@@ -215,21 +261,14 @@ priv fn state_evict_oldest(mut s: NvmeState) -> Option<str> {
             }
         }
     }
-    let .Some(vname) = victim else { return .None }
-    if s.entries.lookup(vname) is .Some(e) {
-        let _ = s.entries.remove(vname.clone())
-        let cb = e.chunk_bytes.to_u64()
-        if s.used_bytes >= cb { s.used_bytes -= cb } else { s.used_bytes = 0 }
-        s.evictions += 1
-        return .Some(vname)
-    }
-    .None
+    victim
 }
 
 /// Opens or creates a persistent NVMe read cache at `dir`.
 ///
-/// Existing valid `.chk` files are recovered oldest-mtime first; leftover `.tmp-*`
-/// crash files and corrupt/unknown `.chk` files are removed.
+/// Holds an exclusive lock on `<dir>/.bs3blk-cache.lock` for the lifetime of the
+/// cache. Existing valid `.chk` files are recovered oldest-mtime first; leftover
+/// `.tmp-*` crash files and corrupt/unknown `.chk` files are removed.
 pub fn NvmeCache.open(dir: str, max_bytes: u64) -> NvmeCache needs { std.sys.Fs } fails { BlkErr } {
     if dir.is_empty() {
         fail cache_err(EINVAL, "cache dir is empty")
@@ -245,7 +284,16 @@ pub fn NvmeCache.open(dir: str, max_bytes: u64) -> NvmeCache needs { std.sys.Fs 
             std.sys.IoError { .. } => fail cache_err(EIO, "create cache dir failed"),
         }
     }
+    let lock_path = std.path.join(dir, ".bs3blk-cache.lock")
+    let lock_opt = try { std.sys.Fs.try_lock_path(lock_path, .Exclusive)? } catch {
+        std.sys.IoError { .. } => fail cache_err(EIO, "lock cache dir failed"),
+    }
+    let .Some(lock) = lock_opt else {
+        fail cache_err(EBUSY, "nvme cache directory is already locked")
+    }
+    errdefer std.sys.Fs.Lock.release(move lock)
     let candidates: Vec<ScanEntry> = []
+    let corrupt_count: u64 = 0
     let top = try { std.sys.Fs.list(dir)? } catch {
         std.sys.IoError { .. } => fail cache_err(EIO, "list cache dir failed"),
     }
@@ -263,24 +311,51 @@ pub fn NvmeCache.open(dir: str, max_bytes: u64) -> NvmeCache needs { std.sys.Fs 
                 continue
             }
             if !f.name.ends_with(".chk") { continue }
-            let cid = match parse_cache_filename(f.name) {
-                .Some(c) => c,
-                .None => { remove_quiet(path); continue }
+            let cid_opt = parse_cache_filename(f.name)
+            let .Some(cid) = cid_opt else {
+                if !remove_ok(path) {
+                    fail cache_err(EIO, "failed to remove corrupt cache file")
+                }
+                corrupt_count += 1
+                continue
             }
             if shard != shard2(cid.uid) {
-                remove_quiet(path)
+                if !remove_ok(path) {
+                    fail cache_err(EIO, "failed to remove corrupt cache file")
+                }
+                corrupt_count += 1
                 continue
             }
             let st = try { std.sys.Fs.lstat(path)? } catch {
                 std.sys.IoError { .. } => continue,
             }
             if st.kind != .File {
-                remove_quiet(path)
+                if !remove_ok(path) {
+                    fail cache_err(EIO, "failed to remove corrupt cache file")
+                }
+                corrupt_count += 1
                 continue
             }
-            let cb = match chunk_bytes_of_file_len(st.len) {
-                .Some(n) => n,
-                .None => { remove_quiet(path); continue }
+            let cb_opt = chunk_bytes_of_file_len(st.len)
+            let .Some(cb) = cb_opt else {
+                if !remove_ok(path) {
+                    fail cache_err(EIO, "failed to remove corrupt cache file")
+                }
+                corrupt_count += 1
+                continue
+            }
+            let raw = try { std.sys.Fs.read(path)? } catch {
+                std.sys.IoError { .. } => fail cache_err(EIO, "read cache file failed"),
+            }
+            let decodable = try { decode_cache_file(raw.view_of(), cb)?; true } catch {
+                BlkErr { .. } => false,
+            }
+            if !decodable {
+                if !remove_ok(path) {
+                    fail cache_err(EIO, "failed to remove corrupt cache file")
+                }
+                corrupt_count += 1
+                continue
             }
             candidates.push(ScanEntry {
                 cid,
@@ -304,36 +379,45 @@ pub fn NvmeCache.open(dir: str, max_bytes: u64) -> NvmeCache needs { std.sys.Fs 
         misses: 0,
         puts: 0,
         evictions: 0,
-        corrupt_evictions: 0,
+        corrupt_evictions: corrupt_count,
         tick: 0,
+        next_gen: 0,
     }
+    let admitted: Vec<str> = []
     for cand in candidates {
         let name = cache_filename(cand.cid)
         if state.entries.contains(name) { continue }
-        state_touch(mut state, name, cand.chunk_bytes)
-        state.used_bytes += cand.chunk_bytes.to_u64()
+        state_add(mut state, name, cand.chunk_bytes, false)
+        admitted.push(move name)
     }
-    let dropped: Vec<str> = []
-    while state.used_bytes > max_bytes {
-        let victim = state_evict_oldest(mut state) ?? ""
-        if victim.is_empty() { break }
-        dropped.push(move victim)
-    }
-    for name in dropped {
-        let p = cache_path(dir, name)
-        remove_quiet(p)
+    let drop_i: u64 = 0
+    while state.used_bytes > max_bytes && drop_i < admitted.len() {
+        let name = admitted[drop_i].clone()
+        drop_i += 1
+        if state.entries.lookup(name) is .Some(e) {
+            let cb = e.chunk_bytes.to_u64()
+            let p = cache_path(dir, name)
+            if !remove_ok(p) {
+                fail cache_err(EIO, "failed to evict cache entry to meet max_bytes")
+            }
+            let _ = state.entries.remove(name.clone())
+            if state.used_bytes >= cb { state.used_bytes -= cb } else { state.used_bytes = 0 }
+            state.evictions += 1
+        }
     }
     NvmeCache {
         dir: dir.clone(),
         max_bytes,
         state: std.sync.Mutex.new(move state),
+        lock,
     }
 }
 
-/// Closes the cache, consuming its linear mutex.
-pub fn NvmeCache.close(move c: NvmeCache) {
-    let NvmeCache { state, .. } = move c
+/// Closes the cache, consuming its linear mutex and releasing the directory lock.
+pub fn NvmeCache.close(move c: NvmeCache) needs { std.sys.Fs } {
+    let NvmeCache { state, lock, .. } = move c
     let _ = std.sync.Mutex.into_inner(move state)
+    std.sys.Fs.Lock.release(move lock)
 }
 
 /// True iff `cid` is present in the in-memory index.
@@ -370,33 +454,36 @@ pub fn NvmeCache.stats(c: NvmeCache) -> NvmeCacheStats {
     }
 }
 
-/// Removes `cid` from the index and best-effort unlinks its file.
+/// Removes `cid` from the index and unlinks its file under the cache mutex.
+/// If the unlink fails with anything other than `NotFound`, the entry and its
+/// bytes stay in the index.
 pub fn NvmeCache.remove(c: NvmeCache, cid: ChunkId) -> bool needs { std.sys.Fs } {
     if cid.is_zero() { return false }
     let name = cache_filename(cid)
     let dir = c.dir.clone()
-    let removed = c.state.with { mut s =>
+    c.state.with { mut s =>
         if s.entries.lookup(name) is .Some(e) {
-            let _ = s.entries.remove(name.clone())
-            let cb = e.chunk_bytes.to_u64()
-            if s.used_bytes >= cb { s.used_bytes -= cb } else { s.used_bytes = 0 }
-            true
+            let p = cache_path(dir, name)
+            if !remove_ok(p) {
+                false
+            } else {
+                let cb = e.chunk_bytes.to_u64()
+                let _ = s.entries.remove(name.clone())
+                if s.used_bytes >= cb { s.used_bytes -= cb } else { s.used_bytes = 0 }
+                true
+            }
         } else {
             false
         }
     }
-    if removed {
-        let p = cache_path(dir, name)
-        remove_quiet(p)
-    }
-    removed
 }
 
 /// Stores encoded chunk bytes under `cid`, rejecting zero ids and invalid sizes.
 ///
 /// Returns `false` without caching when the chunk is larger than `max_bytes` or
 /// when disk I/O fails; existing entries are touched without rewriting disk.
-pub fn NvmeCache.put(c: NvmeCache, cid: ChunkId, data: Vec<u8>) -> bool needs { std.sys.Fs } fails { BlkErr } {
+pub fn NvmeCache.put(c: NvmeCache, cid: ChunkId, data: Vec<u8>) -> bool
+    needs { std.sys.Fs, std.sys.Random } fails { BlkErr } {
     if cid.is_zero() {
         fail cache_err(EINVAL, "cannot cache zero ChunkId")
     }
@@ -424,9 +511,7 @@ pub fn NvmeCache.put(c: NvmeCache, cid: ChunkId, data: Vec<u8>) -> bool needs { 
         std.sys.IoError { .. } => false,
     }
     if !made { return false }
-    let pid = std.os.current_pid()
-    let seq = std.sync.next_unique_id()
-    let tmp_path = std.path.join(sdir, ".tmp-${pid}-${seq}")
+    let tmp_path = std.path.join(sdir, temp_filename()?)
     let final_path = std.path.join(sdir, name)
     let wrote = try { std.sys.Fs.write(tmp_path, encoded)?; true } catch {
         std.sys.IoError { .. } => false,
@@ -435,96 +520,187 @@ pub fn NvmeCache.put(c: NvmeCache, cid: ChunkId, data: Vec<u8>) -> bool needs { 
         remove_quiet(tmp_path)
         return false
     }
-    let renamed = try { std.sys.Fs.rename(tmp_path, final_path)?; true } catch {
+    let cb = chunk_bytes.to_u64()
+    // Outcome: 0 = not stored, 1 = stored, 2 = eviction failed.
+    let outcome: i32 = c.state.with { mut s =>
+        if s.entries.lookup(name) is .Some(e) {
+            state_touch(mut s, name, e.chunk_bytes)
+            remove_quiet(tmp_path)
+            1
+        } else {
+            let evict_ok = true
+            while s.used_bytes + cb > max_bytes && evict_ok {
+                if state_oldest_name(s) is .Some(vname) {
+                    let vpath = cache_path(dir, vname)
+                    if remove_ok(vpath) {
+                        let _ = state_drop(mut s, vname)
+                        s.evictions += 1
+                    } else {
+                        evict_ok = false
+                    }
+                } else {
+                    evict_ok = false
+                }
+            }
+            if !evict_ok {
+                remove_quiet(tmp_path)
+                2
+            } else {
+                let renamed = try { std.sys.Fs.rename(tmp_path, final_path)?; true } catch {
+                    std.sys.IoError { .. } => false,
+                }
+                if !renamed {
+                    remove_quiet(tmp_path)
+                    0
+                } else {
+                    state_add(mut s, name, chunk_bytes, true)
+                    1
+                }
+            }
+        }
+    }
+    if outcome == 2 {
+        fail cache_err(EIO, "failed to evict cache entry to meet max_bytes")
+    }
+    outcome == 1
+}
+
+/// Atomically admits `cid` only when it is absent and fits without evicting
+/// anything. Returns `false` (with zero evictions) when present or full.
+pub fn NvmeCache.put_if_fits(c: NvmeCache, cid: ChunkId, data: [u8]) -> bool
+    needs { std.sys.Fs, std.sys.Random } fails { BlkErr } {
+    if cid.is_zero() {
+        fail cache_err(EINVAL, "cannot cache zero ChunkId")
+    }
+    let len = data.len()
+    let .Some(chunk_bytes) = chunk_bytes_of_len(len) else {
+        fail cache_err(EINVAL, "invalid chunk length")
+    }
+    let max_bytes = c.max_bytes
+    if len > max_bytes { return false }
+    let name = cache_filename(cid)
+    let declined = c.state.with { mut s =>
+        if s.entries.lookup(name) is .Some(e) {
+            state_touch(mut s, name, e.chunk_bytes)
+            true
+        } else if s.used_bytes + len > max_bytes {
+            true
+        } else {
+            false
+        }
+    }
+    if declined { return false }
+    let encoded = encode_cache_file(chunk_bytes, data)?
+    let dir = c.dir.clone()
+    let shard = shard2(cid.uid)
+    let sdir = std.path.join(dir, shard)
+    let made = try { std.sys.Fs.make_dir_all(sdir)?; true } catch {
         std.sys.IoError { .. } => false,
     }
-    if !renamed {
+    if !made { return false }
+    let tmp_path = std.path.join(sdir, temp_filename()?)
+    let final_path = std.path.join(sdir, name)
+    let wrote = try { std.sys.Fs.write(tmp_path, encoded)?; true } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !wrote {
         remove_quiet(tmp_path)
         return false
     }
-    let evicted: Vec<str> = c.state.with { mut s =>
+    c.state.with { mut s =>
         if s.entries.lookup(name) is .Some(e) {
-            let cb = e.chunk_bytes
-            state_touch(mut s, name, cb)
+            state_touch(mut s, name, e.chunk_bytes)
+            remove_quiet(tmp_path)
+            false
+        } else if s.used_bytes + len > max_bytes {
+            remove_quiet(tmp_path)
+            false
         } else {
-            state_touch(mut s, name, chunk_bytes)
-            s.used_bytes += chunk_bytes.to_u64()
-            s.puts += 1
+            let renamed = try { std.sys.Fs.rename(tmp_path, final_path)?; true } catch {
+                std.sys.IoError { .. } => false,
+            }
+            if !renamed {
+                remove_quiet(tmp_path)
+                false
+            } else {
+                state_add(mut s, name, chunk_bytes, true)
+                true
+            }
         }
-        let out: Vec<str> = []
-        while s.used_bytes > max_bytes {
-            let victim = state_evict_oldest(mut s) ?? ""
-            if victim.is_empty() { break }
-            out.push(move victim)
-        }
-        out
     }
-    for vname in evicted {
-        let p = cache_path(dir, vname)
-        remove_quiet(p)
-    }
-    true
 }
 
-/// Drops a corrupt entry from the index and unlinks its file best-effort.
-priv fn drop_corrupt(c: NvmeCache, name: str) needs { std.sys.Fs } {
+/// Drops a corrupt entry from the index and unlinks its file under the mutex,
+/// only when the index still holds the exact generation the reader observed.
+priv fn drop_corrupt_gen(c: NvmeCache, name: str, expected_gen: u64) needs { std.sys.Fs } {
     let dir = c.dir.clone()
     c.state.with { mut s =>
         if s.entries.lookup(name) is .Some(e) {
-            let _ = s.entries.remove(name.clone())
-            let cb = e.chunk_bytes.to_u64()
-            if s.used_bytes >= cb { s.used_bytes -= cb } else { s.used_bytes = 0 }
-            s.corrupt_evictions += 1
+            if e.gen == expected_gen {
+                let cb = e.chunk_bytes.to_u64()
+                let p = cache_path(dir, name)
+                if remove_ok(p) {
+                    let _ = s.entries.remove(name.clone())
+                    if s.used_bytes >= cb { s.used_bytes -= cb } else { s.used_bytes = 0 }
+                    s.corrupt_evictions += 1
+                } else {
+                    s.misses += 1
+                }
+            } else {
+                s.misses += 1
+            }
         } else {
             s.misses += 1
         }
     }
-    let p = cache_path(dir, name)
-    remove_quiet(p)
 }
 
 /// Reads and verifies a cached chunk, returning `.None` on any miss or corruption.
+/// Slow disk I/O happens outside the cache mutex; corrupt cleanup only touches
+/// the exact entry generation observed before reading.
 pub fn NvmeCache.get(c: NvmeCache, cid: ChunkId, expected_chunk_bytes: u32) -> Option<Vec<u8>> needs { std.sys.Fs } {
     if cid.is_zero() || !valid_chunk_bytes(expected_chunk_bytes) {
         return .None
     }
     let name = cache_filename(cid)
-    let present = c.state.with { mut s =>
-        if s.entries.contains(name) {
-            true
+    let entry_gen: u64 = c.state.with { mut s =>
+        if s.entries.lookup(name) is .Some(e) {
+            e.gen
         } else {
             s.misses += 1
-            false
+            0
         }
     }
-    if !present { return .None }
+    if entry_gen == 0 { return .None }
     let dir = c.dir.clone()
     let path = cache_path(dir, name)
     let st = try { std.sys.Fs.lstat(path)? } catch {
         std.sys.IoError { .. } => {
-            drop_corrupt(c, name)
+            drop_corrupt_gen(c, name, entry_gen)
             return .None
         }
     }
     if st.kind != .File || st.len != CACHE_HEADER_BYTES + expected_chunk_bytes.to_u64() {
-        drop_corrupt(c, name)
+        drop_corrupt_gen(c, name, entry_gen)
         return .None
     }
     let raw = try { std.sys.Fs.read(path)? } catch {
         std.sys.IoError { .. } => {
-            drop_corrupt(c, name)
+            drop_corrupt_gen(c, name, entry_gen)
             return .None
         }
     }
     let payload = try { decode_cache_file(raw.view_of(), expected_chunk_bytes)? } catch {
         BlkErr { .. } => {
-            drop_corrupt(c, name)
+            drop_corrupt_gen(c, name, entry_gen)
             return .None
         }
     }
     c.state.with { mut s =>
         if s.entries.lookup(name) is .Some(e) {
-            state_touch(mut s, name, e.chunk_bytes)
+            if e.gen == entry_gen {
+                state_touch(mut s, name, e.chunk_bytes)
+            }
         }
         s.hits += 1
     }
@@ -540,7 +716,7 @@ pub fn hydrate_chunks(
     cids: Vec<ChunkId>,
     chunk_bytes: u32,
     stop: std.sync.Atomic<bool>,
-) -> HydrateStats needs { ChunkFetcher, std.sys.Fs } {
+) -> HydrateStats needs { ChunkFetcher, std.sys.Fs, std.sys.Random } {
     let out = HydrateStats { fetched: 0, skipped_cached: 0, failed: 0, stopped_early: false }
     if !valid_chunk_bytes(chunk_bytes) {
         out.failed = cids.len()
@@ -567,11 +743,16 @@ pub fn hydrate_chunks(
                 out.failed += 1
                 continue
             }
-            let stored = try { cache.put(cid, buf)? } catch {
+            let stored = try { cache.put_if_fits(cid, buf.view_of())? } catch {
                 BlkErr { .. } => false,
             }
             if stored {
                 out.fetched += 1
+            } else if cache.contains(cid) {
+                out.skipped_cached += 1
+            } else if cache.used_bytes() + want > cache.max_bytes() {
+                out.stopped_early = true
+                break
             } else {
                 out.failed += 1
             }
