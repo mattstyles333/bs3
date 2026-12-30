@@ -69,8 +69,8 @@ pub struct MountOpts {
     pub subtype: str
     pub read_only: bool
     pub allow_other: bool
-    /// Held to 1..=32. Each worker answers one request at a time.
-    pub workers: u64 = 8
+    /// Held to 1..=64. Each worker answers one request at a time.
+    pub workers: u64 = 16
     /// 0 means 1 MiB, the largest.
     pub max_write: u32
     /// 0 means what the kernel offers.

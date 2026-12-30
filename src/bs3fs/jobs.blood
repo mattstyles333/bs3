@@ -1,11 +1,11 @@
 namespace bs3fs
 
 /// How many threads run `Vfs.work`.
-pub const BACKGROUND: u64 = 21
+pub const BACKGROUND: u64 = READERS + UPLOADERS + COMMITTERS + 1
 /// How many of them read ahead and look at the change feed.
-const READERS: u64 = 4
+const READERS: u64 = 8
 /// How many of them upload multipart parts (`v.jobs`).
-const UPLOADERS: u64 = 8
+const UPLOADERS: u64 = 16
 /// How many of them run async commits (`v.async_jobs`), separate from `v.jobs` so multipart commits
 /// never deadlock waiting for part-upload workers.
 const COMMITTERS: u64 = 8

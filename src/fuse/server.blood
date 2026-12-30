@@ -3,7 +3,7 @@ namespace fuse
 const EINTR: i32 = 4
 const EAGAIN: i32 = 11
 const ENODEV: i32 = 19
-const MOST_WORKERS: u64 = 32
+const MOST_WORKERS: u64 = 64
 const REPLY_CAPACITY: u64 = 8192
 
 const ON_DEVICE: u64 = 1

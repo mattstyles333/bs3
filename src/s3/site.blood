@@ -180,13 +180,17 @@ priv fn site_resume(mut a: S3, mut o: Op, move all: Vec<base.MetaRsp>, now: base
 
 // The file system API.
 
-priv fn json_reply(mut a: S3, mut o: Op, status: u32, text: str, mut out: base.Out) {
-    reply(mut a, mut o, base.Answer { status, headers: [("content-type", fsapi.CONTENT_TYPE.clone())], body: std.bytes.of_str(text) }, mut out)
+priv fn json_reply(mut a: S3, mut o: Op, status: u32, move body: Vec<u8>, mut out: base.Out) {
+    reply(mut a, mut o, base.Answer { status, headers: [("content-type", fsapi.CONTENT_TYPE.clone())], body: move body }, mut out)
+}
+
+priv fn json_text(mut a: S3, mut o: Op, status: u32, text: str, mut out: base.Out) {
+    json_reply(mut a, mut o, status, std.bytes.of_str(text), mut out)
 }
 
 priv fn fs_fail(mut a: S3, mut o: Op, f: base.Fault, mut out: base.Out) {
     let (status, body) = fsapi.error_answer(f)
-    json_reply(mut a, mut o, status, body, mut out)
+    json_reply(mut a, mut o, status, move body, mut out)
 }
 
 /// What the caller would be judged as if they sent `op` for this key.
@@ -320,14 +324,14 @@ priv fn local_command(mut a: S3, mut o: Op, now: base.Now, mut out: base.Out) fa
         "website.get" => .GetBucket { name: arg_of(args, "bucket") },
         "domain.drop" => {
             let host = bucket.normalize_host(arg_of(args, "host"))
-            if dry { return json_reply(mut a, mut o, 200, "{\"ok\":true,\"dry_run\":true}", mut out) }
+            if dry { return json_text(mut a, mut o, 200, "{\"ok\":true,\"dry_run\":true}", mut out) }
             commit(mut a, mut o, .DropDoc { space: "domain", name: host })
         }
         "domain.set" => {
             let host = bucket.normalize_host(arg_of(args, "host"))
             let doc = bucket.encode_domain_doc(bucket.DomainBinding { bucket: arg_of(args, "bucket"), prefix: arg_of(args, "prefix") })
             if host.is_empty() || bucket.parse_domain_doc(doc).is_none() { fail bad }
-            if dry { return json_reply(mut a, mut o, 200, "{\"ok\":true,\"dry_run\":true}", mut out) }
+            if dry { return json_text(mut a, mut o, 200, "{\"ok\":true,\"dry_run\":true}", mut out) }
             commit(mut a, mut o, .PutDoc { space: "domain", name: host, body: move doc, if_ver: .None })
         }
         _ => {
@@ -340,7 +344,7 @@ priv fn local_command(mut a: S3, mut o: Op, now: base.Now, mut out: base.Out) fa
                     .Err(f) => fail f.clone(),
                 }
             }
-            if dry { return json_reply(mut a, mut o, 200, "{\"ok\":true,\"dry_run\":true}", mut out) }
+            if dry { return json_text(mut a, mut o, 200, "{\"ok\":true,\"dry_run\":true}", mut out) }
             commit(mut a, mut o, .SetBucket { name: arg_of(args, "bucket"), setting: "website", doc: move doc })
         }
     }
@@ -360,12 +364,12 @@ priv fn told(mut a: S3, mut o: Op, move all: Vec<base.MetaRsp>, mut out: base.Ou
         .Docs { docs, .. } => {
             let list: Vec<DomainLine> = []
             for d in docs { if bucket.parse_domain_doc(d.body) is .Some(x) { list.push(DomainLine { host: d.name.clone(), bucket: x.bucket.clone(), prefix: x.prefix.clone() }) } }
-            json_reply(mut a, mut o, 200, std.json.encode(DomainList { domains: move list }), mut out)
+            json_text(mut a, mut o, 200, std.json.encode(DomainList { domains: move list }), mut out)
         }
         .Bucket { bucket: b } => {
             let text = std.text.from_utf8_lossy(bucket.setting(b, "website") ?? [])
-            json_reply(mut a, mut o, 200, std.json.encode(WebsiteShown { website: move text }), mut out)
+            json_text(mut a, mut o, 200, std.json.encode(WebsiteShown { website: move text }), mut out)
         }
-        _ => json_reply(mut a, mut o, 200, "{\"ok\":true}", mut out),
+        _ => json_text(mut a, mut o, 200, "{\"ok\":true}", mut out),
     }
 }
