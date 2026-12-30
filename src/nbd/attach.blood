@@ -20,6 +20,7 @@ pub shareable extern service NbdSys {
     fn disconnect(dev_fd: i32) -> i32 = "bs3_nbd_disconnect"
     fn close_fd(fd: i32) -> i32 = "bs3_nbd_close_fd"
     fn sock_send_all(fd: i32, @ptr src: [u8], len: u64) -> i32 = "bs3_nbd_sock_send_all"
+    fn sock_send_reply(fd: i32, error_code: u32, handle: u64, @ptr payload: [u8], payload_len: u64) -> i32 = "bs3_nbd_sock_send_reply"
     fn sock_recv_some(fd: i32, @ptr mut dst: [u8], len: u64) -> i64 = "bs3_nbd_sock_recv_some"
     fn sock_set_timeout(fd: i32, timeout_ms: i32) -> i32 = "bs3_nbd_sock_set_timeout"
     fn unix_listen(@ptr path: [u8], path_len: u64, mode: i32, @ptr mut out_id: [u8], id_len: u64) -> i32 = "bs3_nbd_unix_listen"
@@ -144,6 +145,11 @@ pub fn NbdSock.send_all(sock: NbdSock, src: [u8]) needs { NbdSys } fails { NbdEr
     if NbdSys.sock_send_all(sock.fd, src, src.len()) < 0 {
         fail last_err("nbd socket send_all failed")
     }
+}
+
+/// Sends an NBD simple reply header and optional payload in one coalesced syscall.
+pub fn NbdSock.send_reply(sock: NbdSock, error_code: u32, handle: u64, payload: [u8]) -> bool needs { NbdSys } {
+    NbdSys.sock_send_reply(sock.fd, error_code, handle, payload, payload.len()) == 0
 }
 
 /// Reads up to `dst.len()` bytes from the socket. Returns `0` on EOF.

@@ -15,6 +15,7 @@ Package {
             "bs3_nbd_disconnect",
             "bs3_nbd_close_fd",
             "bs3_nbd_sock_send_all",
+            "bs3_nbd_sock_send_reply",
             "bs3_nbd_sock_recv_some",
             "bs3_nbd_sock_set_timeout",
             "bs3_nbd_unix_listen",
