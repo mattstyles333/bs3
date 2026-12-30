@@ -52,7 +52,12 @@ pub struct Disk {
 
 /// Only for reads. Writes open the files each time, so that they fail at once if somebody deleted the folder.
 priv linear struct Files { log: std.os.Fd, big: std.os.Fd }
-linear struct Pool { paths: Paths, idle: Vec<Files> }
+priv linear struct BigWrite { fd: std.os.Fd, file: std.sys.FileId }
+fn BigWrite.close(move b: BigWrite) needs { std.sys.Fs } {
+    let BigWrite { fd, file: _ } = move b
+    std.sys.Fs.close_quiet(move fd)
+}
+linear struct Pool { paths: Paths, idle: Vec<Files>, bigs: Vec<BigWrite> }
 
 pub linear struct Cell { site: Site, w: Shared<Mutex<Writer>>, coming: Shared<Mutex<Vec<Coming>>>, v: Shared<Mutex<View>>, l: Shared<Mutex<Listing>>, h: Shared<Mutex<Heads>>, files: Shared<Mutex<Pool>> }
 
@@ -62,7 +67,7 @@ const LAST_BLOB: base.BlobId = base.BlobId { session: 0xffffffffffffffff, seq: 0
 pub fn Cell.of(move d: Disk) -> Cell {
     let Disk { writer, view, fast: _ } = move d
     let l = Listing { ids: [], from: NO_BLOB, upto: NO_BLOB, whole: false, valid: false }
-    let pool = Pool { paths: writer.paths.clone(), idle: Vec.new_linear<Files>() }
+    let pool = Pool { paths: writer.paths.clone(), idle: Vec.new_linear<Files>(), bigs: Vec.new_linear<BigWrite>() }
     Cell { site: writer.site, w: Shared.new_mutex<Writer>(move writer), coming: Shared.new_mutex<Vec<Coming>>([]), v: Shared.new_mutex<View>(move view), l: Shared.new_mutex<Listing>(move l), h: Shared.new_mutex<Heads>(Heads.new()), files: Shared.new_mutex<Pool>(move pool) }
 }
 pub fn Cell.done(move c: Cell) needs { std.sys.Fs } {
@@ -73,8 +78,9 @@ pub fn Cell.done(move c: Cell) needs { std.sys.Fs } {
     Shared.release_mutex(move l)
     Shared.release_mutex(move h)
     Shared.release_mutex_with(move files) { move p =>
-        let Pool { paths: _, idle } = move p
+        let Pool { paths: _, idle, bigs } = move p
         idle.drain_with { move f => Files.close(move f) }
+        bigs.drain_with { move b => BigWrite.close(move b) }
     }
 }
 
@@ -108,9 +114,10 @@ pub fn Cell.write(c: Cell, reqs: Vec<base.DiskReq>) -> Vec<base.DiskRsp> needs {
     }
     out
 }
-fn Cell.fail(c: Cell, why: str) {
+fn Cell.fail(c: Cell, why: str) needs { std.sys.Fs } {
     Shared.with_mutex(c.w) { mut w => if w.broken.is_none() { w.broken = .Some(why.clone()) } }
     Shared.with_mutex(c.v) { mut x => if x.broken.is_none() { x.broken = .Some(why.clone()) } }
+    c.close_bigs()
 }
 pub fn Cell.look(c: Cell, req: base.DiskReq) -> base.DiskRsp needs { std.sys.Fs } { read(c, req) }
 pub fn Cell.trim(c: Cell, punch: |str, u64, u64| -> bool) { Shared.with_mutex(c.w) { mut w => share_out(mut w, punch) } }

@@ -127,6 +127,94 @@ pub fn bare_object(v: [u8]) -> base.Object fails { std.Malformed } {
     base.Object { vid: move vid, pos, deleted, size, etag: move etag, modified_ms, owner: move owner, body: [], headers: move headers, tags: move tags, sums: move sums, lock, parts: move parts, crypt: move crypt }
 }
 
+priv fn skip_str(v: [u8], mut r: bind.Reader) fails { std.Malformed } { let _: str = bind.Pack.unpack(v, mut r)? }
+priv fn skip_pairs(v: [u8], mut r: bind.Reader) fails { std.Malformed } {
+    let n: u64 = bind.open_vec_header<(str, str)>(v, mut r)?
+    for _ in 0..n { skip_str(v, mut r)?; skip_str(v, mut r)? }
+    bind.leave(mut r)
+}
+priv fn skip_extent(v: [u8], mut r: bind.Reader) fails { std.Malformed } {
+    let at = r.at
+    bind.enter_record(mut r, 13)?
+    let tag: u64 = bind.Pack.unpack(v, mut r)?
+    if tag == 0 { let _ = bind.unpack_u8_span(v, mut r)? }
+    else if tag == 1 {
+        let _: base.BlobRef = bind.Pack.unpack(v, mut r)?
+        let _: u64 = bind.Pack.unpack(v, mut r)?
+        let _: u64 = bind.Pack.unpack(v, mut r)?
+        let _: u32 = bind.Pack.unpack(v, mut r)?
+    } else if tag == 2 { let _: base.BlobRef = bind.Pack.unpack(v, mut r)? }
+    else { bind.leave(mut r); fail std.Malformed { at } }
+    bind.leave(mut r)
+}
+priv fn skip_extents(v: [u8], mut r: bind.Reader) fails { std.Malformed } {
+    let n: u64 = bind.open_vec_header<base.Extent>(v, mut r)?
+    for _ in 0..n { skip_extent(v, mut r)? }
+    bind.leave(mut r)
+}
+priv fn skip_sums(v: [u8], mut r: bind.Reader) fails { std.Malformed } {
+    let n: u64 = bind.open_vec_header<base.Sum>(v, mut r)?
+    for _ in 0..n {
+        bind.enter_record(mut r, 8)?
+        let _: base.SumKind = bind.Pack.unpack(v, mut r)?
+        let _ = bind.unpack_u8_span(v, mut r)?
+        let _: bool = bind.Pack.unpack(v, mut r)?
+        bind.leave(mut r)
+    }
+    bind.leave(mut r)
+}
+priv fn skip_part(v: [u8], mut r: bind.Reader) fails { std.Malformed } {
+    bind.enter_record(mut r, 23)?
+    let _: u32 = bind.Pack.unpack(v, mut r)?
+    let _: u64 = bind.Pack.unpack(v, mut r)?
+    skip_str(v, mut r)?
+    let _: u64 = bind.Pack.unpack(v, mut r)?
+    skip_extents(v, mut r)?
+    skip_sums(v, mut r)?
+    let _ = bind.unpack_u8_span(v, mut r)?
+    bind.leave(mut r)
+}
+priv fn skip_parts(v: [u8], mut r: bind.Reader) fails { std.Malformed } {
+    let n: u64 = bind.open_vec_header<base.Part>(v, mut r)?
+    for _ in 0..n { skip_part(v, mut r)? }
+    bind.leave(mut r)
+}
+priv fn list_sums(v: [u8], mut r: bind.Reader) -> Vec<base.Sum> fails { std.Malformed } {
+    let n: u64 = bind.open_vec_header<base.Sum>(v, mut r)?
+    let out: Vec<base.Sum> = []
+    for _ in 0..n {
+        bind.enter_record(mut r, 8)?
+        let kind: base.SumKind = bind.Pack.unpack(v, mut r)?
+        let _ = bind.unpack_u8_span(v, mut r)?
+        let full: bool = bind.Pack.unpack(v, mut r)?
+        bind.leave(mut r)
+        out.push(base.Sum { kind, value: [], full })
+    }
+    bind.leave(mut r)
+    out
+}
+
+/// An object as S3 listings use it, without the fields that a listing never reads.
+pub fn list_object(v: [u8]) -> base.Object fails { std.Malformed } {
+    let r = reader(v)?
+    let vid: str = bind.Pack.unpack(v, mut r)?
+    let pos = number(v, mut r)?
+    let deleted = number(v, mut r)? != 0
+    let size = number(v, mut r)?
+    let etag: str = bind.Pack.unpack(v, mut r)?
+    let modified_ms = number(v, mut r)?
+    let owner: str = bind.Pack.unpack(v, mut r)?
+    for _ in 0..number(v, mut r)? { let _ = piece(v, mut r)? }
+    skip_pairs(v, mut r)?
+    skip_pairs(v, mut r)?
+    let sums = list_sums(v, mut r)?
+    let _: base.Lock = bind.Pack.unpack(v, mut r)?
+    skip_parts(v, mut r)?
+    let _ = bind.unpack_u8_span(v, mut r)?
+    bind.finished(v, r)?
+    base.Object { vid: move vid, pos, deleted, size, etag: move etag, modified_ms, owner: move owner, body: [], headers: [], tags: [], sums: move sums, lock: base.NO_LOCK, parts: [], crypt: [] }
+}
+
 /// `base.encode` of `o` with these three fields changed, without a copy of the body in between.
 pub fn encode_as(o: base.Object, vid: str, pos: u64, modified_ms: u64) -> Vec<u8> {
     let room: u64 = 256

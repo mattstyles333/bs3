@@ -83,13 +83,69 @@ fn Cell.piece(c: Cell, id: base.BlobId, shard: u8, off: u64, data: [u8]) -> base
     .Got { upto: off + data.len() }
 }
 
+const BIG_KEPT: u64 = 8
+
+/// Whether `paths.big` still names the file that `file` was opened from.
+priv fn still_big(c: Cell, file: std.sys.FileId) -> bool needs { std.sys.Fs } {
+    Shared.with_mutex(c.files) { mut p =>
+        let now: Option<std.sys.FileId> = if (try std.sys.Fs.stat(p.paths.big)) is .Ok(st) { st.file_id() } else { .None }
+        now == .Some(file)
+    }
+}
+
+priv fn take_big(c: Cell) -> (std.os.Fd, Option<std.sys.FileId>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    loop {
+        let had: Option<BigWrite> = Shared.with_mutex(c.files) { mut p => (try p.bigs.pop_linear()).ok() }
+        if move had is .Some(b) {
+            let file = b.file
+            if still_big(c, file) {
+                let BigWrite { fd, file: _ } = move b
+                return (move fd, .Some(file))
+            }
+            BigWrite.close(move b)
+            continue
+        }
+        break
+    }
+    let path = Shared.with_mutex(c.files) { mut p => p.paths.big.clone() }
+    let fd = std.sys.Fs.open(path, .ReadWrite)?
+    let file: Option<std.sys.FileId> = if (try std.sys.Fs.stat_fd(fd)) is .Ok(st) { st.file_id() } else { .None }
+    (move fd, file)
+}
+
+priv fn give_big(c: Cell, move fd: std.os.Fd, file: Option<std.sys.FileId>) needs { std.sys.Fs } {
+    let .Some(file) = file else { std.sys.Fs.close_quiet(move fd); return }
+    let b = BigWrite { fd: move fd, file }
+    let old: Option<BigWrite> = Shared.with_mutex(c.files) { mut p =>
+        p.bigs.push_linear(move b)
+        if p.bigs.len() > BIG_KEPT { (try p.bigs.pop_linear()).ok() } else { .None }
+    }
+    if move old is .Some(x) { BigWrite.close(move x) }
+}
+
+fn Cell.close_bigs(c: Cell) needs { std.sys.Fs } {
+    Shared.with_mutex(c.files) { mut p =>
+        loop {
+            let .Ok(b) = try p.bigs.pop_linear() else { break }
+            BigWrite.close(move b)
+        }
+    }
+}
+
 /// Leaves in `tail` what doesn't fill a block yet.
 priv fn write_piece(c: Cell, at: u64, mut tail: std.bytes.Bytes, data: [u8]) -> Vec<u32> needs { std.sys.Fs } fails { std.sys.IoError } {
-    let big = std.sys.Fs.open(Shared.with_mutex(c.files) { mut p => p.paths.big.clone() }, .ReadWrite)?
-    defer std.sys.Fs.close_quiet(move big)
+    let (fd, file) = take_big(c)?
+    let done: Result<Vec<u32>, std.sys.IoError> = try { write_fd(fd, at, mut tail, data)? }
+    match move done {
+        .Ok(sums) => { give_big(c, move fd, file); move sums }
+        .Err(e) => { std.sys.Fs.close_quiet(move fd); c.close_bigs(); fail e }
+    }
+}
+
+priv fn write_fd(fd: std.os.Fd, at: u64, mut tail: std.bytes.Bytes, data: [u8]) -> Vec<u32> needs { std.sys.Fs } fails { std.sys.IoError } {
     if tail.is_empty() {
         let whole = data.len() / base.BLOCK * base.BLOCK
-        put_at(big, at, data[0..whole])?
+        put_at(fd, at, data[0..whole])?
         tail.push_bytes(data[whole..])
         return coding.block_sums(data[0..whole], base.BLOCK)
     }
@@ -97,10 +153,10 @@ priv fn write_piece(c: Cell, at: u64, mut tail: std.bytes.Bytes, data: [u8]) -> 
     let need = base.BLOCK - tail.len()
     if data.len() < need { tail.push_bytes(data); return [] }
     tail.push_bytes(data[0..need])
-    put_at(big, at, tail.view_of())?
+    put_at(fd, at, tail.view_of())?
     let sums = coding.block_sums(tail.view_of(), base.BLOCK)
     let whole = (data.len() - need) / base.BLOCK * base.BLOCK
-    put_at(big, at + base.BLOCK, data[need..need + whole])?
+    put_at(fd, at + base.BLOCK, data[need..need + whole])?
     sums.append_move(coding.block_sums(data[need..need + whole], base.BLOCK))
     tail.clear()
     tail.push_bytes(data[need + whole..])
