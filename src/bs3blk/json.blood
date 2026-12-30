@@ -7,6 +7,7 @@ pub struct PendingOp {
     pub op: str
     pub phase: str
     pub vol_uuid: str
+    pub vol_name: str
     pub src_vol_uuid: str
     pub src_snap_name: str
     pub target_key: str
@@ -239,6 +240,7 @@ priv fn encode_pending_op(mut out: std.bytes.Bytes, op: PendingOp) {
     push_kv_str(mut out, true, "op", op.op)
     push_kv_str(mut out, true, "phase", op.phase)
     push_kv_str(mut out, true, "vol_uuid", op.vol_uuid)
+    push_kv_str(mut out, true, "vol_name", op.vol_name)
     push_kv_str(mut out, true, "src_vol_uuid", op.src_vol_uuid)
     push_kv_str(mut out, true, "src_snap_name", op.src_snap_name)
     push_kv_str(mut out, true, "target_key", op.target_key)
@@ -252,7 +254,7 @@ priv fn encode_pending_op(mut out: std.bytes.Bytes, op: PendingOp) {
 priv fn decode_pending_op(move obj: std.json.Cursor) -> PendingOp fails { std.json.Bad, BlkErr } {
     let c = move obj
     let op = PendingOp {
-        id: "", op: "", phase: "", vol_uuid: "", src_vol_uuid: "",
+        id: "", op: "", phase: "", vol_uuid: "", vol_name: "", src_vol_uuid: "",
         src_snap_name: "", target_key: "", cond_mode: "", if_match: "",
         commit_id: "", at_ms: 0,
     }
@@ -260,6 +262,7 @@ priv fn decode_pending_op(move obj: std.json.Cursor) -> PendingOp fails { std.js
     let has_op = false
     let has_phase = false
     let has_vol_uuid = false
+    let has_vol_name = false
     let has_src_vol_uuid = false
     let has_src_snap_name = false
     let has_target_key = false
@@ -272,6 +275,7 @@ priv fn decode_pending_op(move obj: std.json.Cursor) -> PendingOp fails { std.js
         else if f.key_eq("op") { op.op = req_str(f.value, "pending_op.op must be string")?; has_op = true }
         else if f.key_eq("phase") { op.phase = req_str(f.value, "pending_op.phase must be string")?; has_phase = true }
         else if f.key_eq("vol_uuid") { op.vol_uuid = req_str(f.value, "pending_op.vol_uuid must be string")?; has_vol_uuid = true }
+        else if f.key_eq("vol_name") { op.vol_name = req_str(f.value, "pending_op.vol_name must be string")?; has_vol_name = true }
         else if f.key_eq("src_vol_uuid") { op.src_vol_uuid = req_str(f.value, "pending_op.src_vol_uuid must be string")?; has_src_vol_uuid = true }
         else if f.key_eq("src_snap_name") { op.src_snap_name = req_str(f.value, "pending_op.src_snap_name must be string")?; has_src_snap_name = true }
         else if f.key_eq("target_key") { op.target_key = req_str(f.value, "pending_op.target_key must be string")?; has_target_key = true }
@@ -280,9 +284,9 @@ priv fn decode_pending_op(move obj: std.json.Cursor) -> PendingOp fails { std.js
         else if f.key_eq("commit_id") { op.commit_id = req_str(f.value, "pending_op.commit_id must be string")?; has_commit_id = true }
         else if f.key_eq("at_ms") { op.at_ms = req_u64(f.value, "pending_op.at_ms must be integer")?; has_at_ms = true }
     }
-    if !has_id || !has_op || !has_phase || !has_vol_uuid || !has_src_vol_uuid
-        || !has_src_snap_name || !has_target_key || !has_cond_mode
-        || !has_if_match || !has_commit_id || !has_at_ms {
+    if !has_id || !has_op || !has_phase || !has_vol_uuid || !has_vol_name
+        || !has_src_vol_uuid || !has_src_snap_name || !has_target_key
+        || !has_cond_mode || !has_if_match || !has_commit_id || !has_at_ms {
         fail bad_json("missing required pending_op field")
     }
     if op.phase != "preparing" && op.phase != "committing" {

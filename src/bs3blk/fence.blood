@@ -7,16 +7,10 @@ pub struct RootState {
     pub etag: str
 }
 
-/// Returned by `fence_begin_preparing`; identifies the registered `PendingOp`.
+/// Returned by `fence_begin_preparing` and `fence_set_committing`; carries the exact registered `PendingOp`.
 @derive(Eq, Show)
 pub struct FenceTicket {
-    pub id: str
-    pub op: str
-    pub vol_uuid: str
-    pub src_vol_uuid: str
-    pub src_snap_name: str
-    pub target_key: str
-    pub at_ms: u64
+    pub pending_op: PendingOp
 }
 
 /// Classification of one reconciled stale `PendingOp`.
@@ -53,6 +47,209 @@ priv enum TargetDoc {
     Head(HeadDoc)
     Snap(SnapDoc)
     Pin(PinDoc)
+}
+
+priv enum ParsedTargetKey {
+    Name { vol_name: str }
+    Head { vol_uuid: str }
+    Snap { vol_uuid: str, snap_name: str }
+    SnapPin { vol_uuid: str, snap_name: str, pin_id: str }
+    RoPin { vol_uuid: str, pin_id: str }
+}
+
+priv struct GcGate {
+    locked: bool
+    epoch: u64
+    holder: str
+}
+
+priv fn gc_gate_idle() -> GcGate {
+    GcGate { locked: false, epoch: 0, holder: "" }
+}
+
+priv fn gc_gate_locked(epoch: u64, holder: str) -> GcGate {
+    GcGate { locked: true, epoch, holder: holder.clone() }
+}
+
+priv fn check_gc_gate(doc: RootDoc, gate: GcGate) fails { BlkErr } {
+    if gate.locked {
+        if doc.gc_state != "locked" || doc.gc_epoch != gate.epoch || doc.gc_holder != gate.holder {
+            fail BlkErr { errno: EBUSY, msg: "root.json GC lock ownership does not match" }
+        }
+    } else {
+        if doc.gc_state != "idle" {
+            fail BlkErr { errno: EBUSY, msg: "root.json gc_state is not idle" }
+        }
+    }
+}
+
+priv fn pending_op_eq(a: PendingOp, b: PendingOp) -> bool {
+    a.id == b.id
+        && a.op == b.op
+        && a.phase == b.phase
+        && a.vol_uuid == b.vol_uuid
+        && a.vol_name == b.vol_name
+        && a.src_vol_uuid == b.src_vol_uuid
+        && a.src_snap_name == b.src_snap_name
+        && a.target_key == b.target_key
+        && a.cond_mode == b.cond_mode
+        && a.if_match == b.if_match
+        && a.commit_id == b.commit_id
+        && a.at_ms == b.at_ms
+}
+
+priv fn strip_json_suffix(seg: str) -> Option<str> {
+    if seg.len() <= 5 || !seg.ends_with(".json") { return .None }
+    .Some(seg[..seg.len() - 5].clone())
+}
+
+priv fn parse_target_key(key: str) -> Option<ParsedTargetKey> {
+    let parts = key.split("/")
+    if parts.len() == 2 && parts[0] == "names" {
+        if strip_json_suffix(parts[1]) is .Some(name) && valid_name(name) {
+            return .Some(.Name { vol_name: name })
+        }
+        return .None
+    }
+    if parts.len() == 3 && parts[0] == "volumes" {
+        if is_hex_lower(parts[1], 32) && parts[2] == "head.json" {
+            return .Some(.Head { vol_uuid: parts[1].clone() })
+        }
+        return .None
+    }
+    if parts.len() == 3 && parts[0] == "snapshots" {
+        if is_hex_lower(parts[1], 32) && strip_json_suffix(parts[2]) is .Some(name) && valid_name(name) {
+            return .Some(.Snap { vol_uuid: parts[1].clone(), snap_name: name })
+        }
+        return .None
+    }
+    if parts.len() == 4 && parts[0] == "snap_pins" {
+        if is_hex_lower(parts[1], 32) && valid_name(parts[2]) && strip_json_suffix(parts[3]) is .Some(pid) && is_hex_lower(pid, 32) {
+            return .Some(.SnapPin { vol_uuid: parts[1].clone(), snap_name: parts[2].clone(), pin_id: pid })
+        }
+        return .None
+    }
+    if parts.len() == 3 && parts[0] == "ro_pins" {
+        if is_hex_lower(parts[1], 32) && strip_json_suffix(parts[2]) is .Some(pid) && is_hex_lower(pid, 32) {
+            return .Some(.RoPin { vol_uuid: parts[1].clone(), pin_id: pid })
+        }
+        return .None
+    }
+    .None
+}
+
+priv fn is_vol_name_op(p: PendingOp) -> bool {
+    p.op == "create" || p.op == "clone" || p.op == "rm" || p.op == "recover"
+}
+
+priv fn target_matches_op(parsed: ParsedTargetKey, p: PendingOp) -> bool {
+    match parsed {
+        .Name { vol_name } => is_vol_name_op(p) && vol_name == p.vol_name,
+        .Head { vol_uuid } => {
+            if vol_uuid != p.vol_uuid { return false }
+            is_vol_name_op(p) || p.op == "attach" || p.op == "resize"
+        }
+        .Snap { vol_uuid, snap_name } => (p.op == "snapshot_create" || p.op == "snapshot_rm")
+            && vol_uuid == p.vol_uuid
+            && snap_name == p.src_snap_name,
+        .SnapPin { vol_uuid, snap_name, .. } => p.op == "pin_snap"
+            && vol_uuid == p.vol_uuid
+            && snap_name == p.src_snap_name,
+        .RoPin { vol_uuid, .. } => p.op == "pin_ro" && vol_uuid == p.vol_uuid,
+    }
+}
+
+priv fn valid_pending_op_name(op: str) -> bool {
+    op == "create"
+        || op == "clone"
+        || op == "snapshot_create"
+        || op == "snapshot_rm"
+        || op == "pin_snap"
+        || op == "pin_ro"
+        || op == "attach"
+        || op == "resize"
+        || op == "rm"
+        || op == "recover"
+}
+
+priv fn validate_pending_op_with_errno(p: PendingOp, errno: i32) fails { BlkErr } {
+    if !is_hex_lower(p.id, 16) {
+        fail BlkErr { errno, msg: "pending op id must be 16 lowercase hex chars" }
+    }
+    if !valid_pending_op_name(p.op) {
+        fail BlkErr { errno, msg: "pending op has an unknown op" }
+    }
+    if !is_hex_lower(p.vol_uuid, 32) {
+        fail BlkErr { errno, msg: "pending op vol_uuid must be 32 lowercase hex chars" }
+    }
+    if is_vol_name_op(p) {
+        if !valid_name(p.vol_name) {
+            fail BlkErr { errno, msg: "pending op requires a valid vol_name" }
+        }
+    } else if !p.vol_name.is_empty() {
+        fail BlkErr { errno, msg: "pending op must have an empty vol_name" }
+    }
+    if p.op == "clone" {
+        if !is_hex_lower(p.src_vol_uuid, 32) {
+            fail BlkErr { errno, msg: "clone pending op requires a 32-hex src_vol_uuid" }
+        }
+    } else if !p.src_vol_uuid.is_empty() {
+        fail BlkErr { errno, msg: "pending op must have an empty src_vol_uuid" }
+    }
+    if p.op == "clone" || p.op == "snapshot_create" || p.op == "snapshot_rm" || p.op == "pin_snap" {
+        if !valid_name(p.src_snap_name) {
+            fail BlkErr { errno, msg: "pending op requires a valid src_snap_name" }
+        }
+    } else if !p.src_snap_name.is_empty() {
+        fail BlkErr { errno, msg: "pending op must have an empty src_snap_name" }
+    }
+    if p.phase == "preparing" {
+        if p.cond_mode != "none" || !p.if_match.is_empty() || !p.commit_id.is_empty() {
+            fail BlkErr { errno, msg: "preparing pending op requires cond_mode none and empty commit fields" }
+        }
+        if !p.target_key.is_empty() {
+            let parsed = match parse_target_key(p.target_key) {
+                .Some(v) => v,
+                .None => fail BlkErr { errno, msg: "preparing pending op has an invalid target_key" },
+            }
+            if !target_matches_op(parsed, p) {
+                fail BlkErr { errno, msg: "preparing pending op target_key does not match operation" }
+            }
+        }
+        return ()
+    }
+    if p.phase != "committing" {
+        fail BlkErr { errno, msg: "pending op phase must be preparing or committing" }
+    }
+    let parsed = match parse_target_key(p.target_key) {
+        .Some(v) => v,
+        .None => fail BlkErr { errno, msg: "committing pending op has an invalid target_key" },
+    }
+    if !target_matches_op(parsed, p) {
+        fail BlkErr { errno, msg: "committing pending op target_key does not match operation" }
+    }
+    if !is_hex_lower(p.commit_id, 32) {
+        fail BlkErr { errno, msg: "committing pending op requires 32-hex commit_id" }
+    }
+    if p.cond_mode == "if_none_match" {
+        if !p.if_match.is_empty() {
+            fail BlkErr { errno, msg: "if_none_match committing pending op requires empty if_match" }
+        }
+    } else if p.cond_mode == "if_match" {
+        if parse_strong_etag(p.if_match) is .None {
+            fail BlkErr { errno, msg: "if_match committing pending op requires a strong ETag" }
+        }
+    } else {
+        fail BlkErr { errno, msg: "committing pending op requires if_none_match or if_match" }
+    }
+}
+
+priv fn validate_pending_op_record(p: PendingOp) -> () fails { BlkErr } {
+    validate_pending_op_with_errno(p, EIO)?
+}
+
+priv fn validate_pending_op_input(p: PendingOp) -> () fails { BlkErr } {
+    validate_pending_op_with_errno(p, EINVAL)?
 }
 
 priv fn fence_remaining(deadline_ms: u64) -> u64 needs { bs3blk.BootClock } fails { BlkErr } {
@@ -248,6 +445,10 @@ pub fn ops_conflict(existing: PendingOp, incoming: PendingOp) -> bool {
     if rm_conflicts(existing, incoming) || rm_conflicts(incoming, existing) { return true }
     if snap_rm_conflicts(existing, incoming) || snap_rm_conflicts(incoming, existing) { return true }
     if resize_conflicts(existing, incoming) || resize_conflicts(incoming, existing) { return true }
+    if is_vol_name_op(existing) && is_vol_name_op(incoming)
+        && !existing.vol_name.is_empty() && existing.vol_name == incoming.vol_name {
+        return true
+    }
     if is_name_creator(existing) && is_name_creator(incoming) && existing.target_key == incoming.target_key {
         return true
     }
@@ -263,6 +464,7 @@ pub fn fence_begin_preparing(
     store: Store,
     op: str,
     vol_uuid: str,
+    vol_name: str,
     src_vol_uuid: str,
     src_snap_name: str,
     initial_target_key: str,
@@ -276,23 +478,28 @@ pub fn fence_begin_preparing(
     }
     let deadline_ms = manifest_timeout_deadline(timeout_ms)?
     let id = rand_hex16()
+    let new_op = PendingOp {
+        id: id.clone(),
+        op: op.clone(),
+        phase: "preparing",
+        vol_uuid: vol_uuid.clone(),
+        vol_name: vol_name.clone(),
+        src_vol_uuid: src_vol_uuid.clone(),
+        src_snap_name: src_snap_name.clone(),
+        target_key: initial_target_key.clone(),
+        cond_mode: "none",
+        if_match: "",
+        commit_id: "",
+        at_ms: now_wall_ms,
+    }
+    validate_pending_op_input(new_op)?
     loop {
         let rs = load_or_init_until(store, deadline_ms)?
-        if rs.doc.gc_state != "idle" {
-            fail BlkErr { errno: EBUSY, msg: "root.json gc_state is not idle" }
-        }
-        let new_op = PendingOp {
-            id: id.clone(),
-            op: op.clone(),
-            phase: "preparing",
-            vol_uuid: vol_uuid.clone(),
-            src_vol_uuid: src_vol_uuid.clone(),
-            src_snap_name: src_snap_name.clone(),
-            target_key: initial_target_key.clone(),
-            cond_mode: "none",
-            if_match: "",
-            commit_id: "",
-            at_ms: now_wall_ms,
+        check_gc_gate(rs.doc, gc_gate_idle())?
+        let vi: u64 = 0
+        while vi < rs.doc.pending_ops.len() {
+            validate_pending_op_record(rs.doc.pending_ops[vi])?
+            vi += 1
         }
         for existing in rs.doc.pending_ops {
             if ops_conflict(existing, new_op) {
@@ -315,31 +522,13 @@ pub fn fence_begin_preparing(
         let budget = fence_budget(deadline_ms)
         let outcome = cas_put_if_match(store, "root.json", rs.etag, body, new_cid, budget, none, expected)?
         match outcome {
-            .Committed { .. } => {
-                return FenceTicket {
-                    id: id.clone(),
-                    op: op.clone(),
-                    vol_uuid: vol_uuid.clone(),
-                    src_vol_uuid: src_vol_uuid.clone(),
-                    src_snap_name: src_snap_name.clone(),
-                    target_key: initial_target_key.clone(),
-                    at_ms: now_wall_ms,
-                }
-            }
+            .Committed { .. } => return FenceTicket { pending_op: new_op.clone() },
             .Conflict => fence_retry_pause(deadline_ms)?,
             .Rejected { errno, msg, .. } => fail BlkErr { errno: if errno == 0 { EIO } else { errno }, msg },
             .Uncertain { msg } => fail BlkErr { errno: EIO, msg },
         }
     }
-    FenceTicket {
-        id: "",
-        op: "",
-        vol_uuid: "",
-        src_vol_uuid: "",
-        src_snap_name: "",
-        target_key: "",
-        at_ms: now_wall_ms,
-    }
+    FenceTicket { pending_op: new_op }
 }
 
 /// Sets a ticket's `PendingOp` to `committing` with the exact conditional write
@@ -352,13 +541,19 @@ pub fn fence_set_committing(
     if_match: str,
     commit_id: str,
     timeout_ms: u64,
-) -> () needs { base.Outbound, bs3blk.BootClock, std.sys.Clock, std.sys.Random } fails { BlkErr } {
+) -> FenceTicket needs { base.Outbound, bs3blk.BootClock, std.sys.Clock, std.sys.Random } fails { BlkErr } {
     let none: Option<std.sync.Shared<std.sync.Atomic<bool>>> = Option.None
     defer match move none {
         .None => (),
         .Some(f) => std.sync.Shared.release(move f),
     }
-    validate_rel_key(target_key)?
+    let parsed_target = match parse_target_key(target_key) {
+        .Some(v) => v,
+        .None => fail BlkErr { errno: EINVAL, msg: "target_key is not a valid metadata key" },
+    }
+    if !target_matches_op(parsed_target, ticket.pending_op) {
+        fail BlkErr { errno: EINVAL, msg: "target_key does not match pending operation" }
+    }
     if !is_hex_lower(commit_id, 32) {
         fail BlkErr { errno: EINVAL, msg: "commit_id must be 32 lowercase hex chars" }
     }
@@ -381,14 +576,17 @@ pub fn fence_set_committing(
             .Some(rs) => rs,
             .None => fail BlkErr { errno: EIO, msg: "root.json missing while setting committing" },
         }
-        if rs.doc.gc_state != "idle" {
-            fail BlkErr { errno: EBUSY, msg: "root.json gc_state is not idle" }
+        check_gc_gate(rs.doc, gc_gate_idle())?
+        let vi: u64 = 0
+        while vi < rs.doc.pending_ops.len() {
+            validate_pending_op_record(rs.doc.pending_ops[vi])?
+            vi += 1
         }
         let matches: u64 = 0
         let idx: u64 = 0
         let i: u64 = 0
         while i < rs.doc.pending_ops.len() {
-            if rs.doc.pending_ops[i].id == ticket.id {
+            if rs.doc.pending_ops[i].id == ticket.pending_op.id {
                 matches += 1
                 idx = i
             }
@@ -397,21 +595,35 @@ pub fn fence_set_committing(
         if matches != 1 {
             fail BlkErr { errno: EIO, msg: "pending op ticket not found exactly once in root.json" }
         }
-        let updated = rs.doc.pending_ops[idx].clone()
+        let existing = rs.doc.pending_ops[idx].clone()
+        if !pending_op_eq(existing, ticket.pending_op) {
+            fail BlkErr { errno: EBUSY, msg: "pending op changed since ticket was issued" }
+        }
+        let updated = existing.clone()
         updated.phase = "committing"
         updated.target_key = target_key.clone()
         updated.cond_mode = cond_mode.clone()
         updated.if_match = stored_if_match.clone()
         updated.commit_id = commit_id.clone()
-        let ops: Vec<PendingOp> = Vec.with_capacity(rs.doc.pending_ops.len())
+        validate_pending_op_input(updated)?
         let k: u64 = 0
         while k < rs.doc.pending_ops.len() {
-            if k == idx {
-                ops.push(updated.clone())
-            } else {
-                ops.push(rs.doc.pending_ops[k].clone())
+            if k != idx {
+                if ops_conflict(rs.doc.pending_ops[k], updated) {
+                    fail BlkErr { errno: EBUSY, msg: "committing pending op conflicts with another pending op" }
+                }
             }
             k += 1
+        }
+        let ops: Vec<PendingOp> = Vec.with_capacity(rs.doc.pending_ops.len())
+        let k2: u64 = 0
+        while k2 < rs.doc.pending_ops.len() {
+            if k2 == idx {
+                ops.push(updated.clone())
+            } else {
+                ops.push(rs.doc.pending_ops[k2].clone())
+            }
+            k2 += 1
         }
         let new_cid = rand_commit_id()
         let new_doc = make_root_doc(rs.doc, move ops, new_cid)
@@ -427,36 +639,50 @@ pub fn fence_set_committing(
         let budget = fence_budget(deadline_ms)
         let outcome = cas_put_if_match(store, "root.json", rs.etag, body, new_cid, budget, none, expected)?
         match outcome {
-            .Committed { .. } => return (),
+            .Committed { .. } => return FenceTicket { pending_op: updated.clone() },
             .Conflict => fence_retry_pause(deadline_ms)?,
             .Rejected { errno, msg, .. } => fail BlkErr { errno: if errno == 0 { EIO } else { errno }, msg },
             .Uncertain { msg } => fail BlkErr { errno: EIO, msg },
         }
     }
+    FenceTicket { pending_op: ticket.pending_op }
 }
 
-/// Removes `op_id` from `root.json.pending_ops`; never called on an uncertain outcome.
-pub fn fence_unregister(
+priv fn check_gc_gate_now(store: Store, gate: GcGate, deadline_ms: u64) needs { base.Outbound, bs3blk.BootClock, std.sys.Clock } fails { BlkErr } {
+    let rs = match load_root_doc_until(store, deadline_ms)? {
+        .Some(rs) => rs,
+        .None => fail BlkErr { errno: EIO, msg: "root.json missing during GC gate check" },
+    }
+    check_gc_gate(rs.doc, gate)?
+}
+
+priv fn fence_unregister_until(
     store: Store,
-    op_id: str,
-    timeout_ms: u64,
+    expected_op: PendingOp,
+    gate: GcGate,
+    deadline_ms: u64,
 ) -> () needs { base.Outbound, bs3blk.BootClock, std.sys.Clock, std.sys.Random } fails { BlkErr } {
     let none: Option<std.sync.Shared<std.sync.Atomic<bool>>> = Option.None
     defer match move none {
         .None => (),
         .Some(f) => std.sync.Shared.release(move f),
     }
-    let deadline_ms = manifest_timeout_deadline(timeout_ms)?
     loop {
         let rs = match load_root_doc_until(store, deadline_ms)? {
             .Some(rs) => rs,
             .None => fail BlkErr { errno: EIO, msg: "root.json missing during fence unregister" },
         }
+        check_gc_gate(rs.doc, gate)?
+        let vi: u64 = 0
+        while vi < rs.doc.pending_ops.len() {
+            validate_pending_op_record(rs.doc.pending_ops[vi])?
+            vi += 1
+        }
         let matches: u64 = 0
         let idx: u64 = 0
         let i: u64 = 0
         while i < rs.doc.pending_ops.len() {
-            if rs.doc.pending_ops[i].id == op_id {
+            if rs.doc.pending_ops[i].id == expected_op.id {
                 matches += 1
                 idx = i
             }
@@ -468,7 +694,10 @@ pub fn fence_unregister(
         if matches != 1 {
             fail BlkErr { errno: EIO, msg: "duplicate pending op id in root.json" }
         }
-        let removed = rs.doc.pending_ops[idx].clone()
+        let existing = rs.doc.pending_ops[idx].clone()
+        if !pending_op_eq(existing, expected_op) {
+            fail BlkErr { errno: EBUSY, msg: "pending op changed before unregister" }
+        }
         let ops: Vec<PendingOp> = Vec.with_capacity(rs.doc.pending_ops.len())
         let k: u64 = 0
         while k < rs.doc.pending_ops.len() {
@@ -484,7 +713,7 @@ pub fn fence_unregister(
             gc_state: new_doc.gc_state.clone(),
             gc_holder: new_doc.gc_holder.clone(),
             gc_commit_id: new_doc.gc_commit_id.clone(),
-            op: .Some(removed),
+            op: .Some(expected_op.clone()),
             expect_op_present: false,
         }
         let body = encode_root_doc(new_doc)
@@ -499,6 +728,16 @@ pub fn fence_unregister(
     }
 }
 
+/// Removes the exact ticket `PendingOp` from `root.json`; idempotent only if its id is already absent.
+pub fn fence_unregister(
+    store: Store,
+    ticket: FenceTicket,
+    timeout_ms: u64,
+) -> () needs { base.Outbound, bs3blk.BootClock, std.sys.Clock, std.sys.Random } fails { BlkErr } {
+    let deadline_ms = manifest_timeout_deadline(timeout_ms)?
+    fence_unregister_until(store, ticket.pending_op, gc_gate_idle(), deadline_ms)?
+}
+
 // ---------------------------------------------------------------------------
 // Phase-1 pending-op inspection and non-destructive reconciliation.
 // ---------------------------------------------------------------------------
@@ -508,25 +747,7 @@ pub fn validate_committing_op(entry: PendingOp) -> () fails { BlkErr } {
     if entry.phase != "committing" {
         fail BlkErr { errno: EIO, msg: "pending op phase is not committing" }
     }
-    if entry.target_key.is_empty() {
-        fail BlkErr { errno: EIO, msg: "committing pending op has empty target_key" }
-    }
-    try { validate_rel_key(entry.target_key)? } catch {
-        BlkErr { msg, .. } => fail BlkErr { errno: EIO, msg },
-    }
-    if !is_hex_lower(entry.commit_id, 32) {
-        fail BlkErr { errno: EIO, msg: "committing pending op requires 32-hex commit_id" }
-    }
-    if entry.cond_mode != "if_none_match" && entry.cond_mode != "if_match" {
-        fail BlkErr { errno: EIO, msg: "committing pending op requires if_none_match or if_match" }
-    }
-    if entry.cond_mode == "if_match" {
-        if parse_strong_etag(entry.if_match) is .None {
-            fail BlkErr { errno: EIO, msg: "if_match committing pending op requires a strong ETag" }
-        }
-    } else if !entry.if_match.is_empty() {
-        fail BlkErr { errno: EIO, msg: "if_none_match committing pending op requires empty if_match" }
-    }
+    validate_pending_op_record(entry)?
 }
 
 /// Lists `root.json.pending_ops`; returns empty when `root.json` does not exist yet.
@@ -540,31 +761,25 @@ pub fn ops_list(
     }
 }
 
-priv fn target_kind(target_key: str) -> TargetKind fails { BlkErr } {
-    if !target_key.ends_with(".json") {
-        fail BlkErr { errno: EIO, msg: "pending op target_key is not a JSON metadata key" }
+priv fn target_kind_of(parsed: ParsedTargetKey) -> TargetKind {
+    match parsed {
+        .Name { .. } => .Name,
+        .Head { .. } => .Head,
+        .Snap { .. } => .Snap,
+        .SnapPin { .. } => .Pin,
+        .RoPin { .. } => .Pin,
     }
-    if target_key.starts_with("names/") { return .Name }
-    if target_key.starts_with("volumes/") && target_key.ends_with("/head.json") { return .Head }
-    if target_key.starts_with("snapshots/") { return .Snap }
-    if target_key.starts_with("snap_pins/") || target_key.starts_with("ro_pins/") { return .Pin }
-    fail BlkErr { errno: EIO, msg: "pending op target_key has an unknown document kind" }
 }
 
-priv fn pin_id_from_target(target_key: str) -> str fails { BlkErr } {
-    let parts = target_key.split("/")
-    if parts.len() == 0 {
-        fail BlkErr { errno: EIO, msg: "pin target_key has no segments" }
+priv fn resolve_pending_target(entry: PendingOp) -> (ParsedTargetKey, TargetKind) fails { BlkErr } {
+    let parsed = match parse_target_key(entry.target_key) {
+        .Some(v) => v,
+        .None => fail BlkErr { errno: EIO, msg: "pending op target_key is not a valid metadata key" },
     }
-    let last = parts[parts.len() - 1].clone()
-    if !last.ends_with(".json") || last.len() <= 5 {
-        fail BlkErr { errno: EIO, msg: "pin target_key has no pin id" }
+    if !target_matches_op(parsed, entry) {
+        fail BlkErr { errno: EIO, msg: "pending op target_key does not match operation" }
     }
-    let pid = last[..last.len() - 5].clone()
-    if !is_hex_lower(pid, 32) {
-        fail BlkErr { errno: EIO, msg: "pin target_key has an invalid pin id" }
-    }
-    pid
+    (parsed, target_kind_of(parsed))
 }
 
 priv fn decode_target(kind: TargetKind, body: [u8]) -> TargetDoc fails { BlkErr } {
@@ -688,14 +903,15 @@ priv fn encode_aborted_tombstone(kind: TargetKind, abort_commit_id: str) -> Vec<
     }
 }
 
-priv fn classify_name(entry: PendingOp, doc: NameDoc) -> ReconcileOutcome fails { BlkErr } {
+priv fn classify_name(parsed_vol_name: str, entry: PendingOp, doc: NameDoc) -> ReconcileOutcome fails { BlkErr } {
     if doc.state == "aborted" { return .FencedAborted }
-    if doc.state == "active" && doc.commit_id == entry.commit_id {
-        if doc.vol_uuid != entry.vol_uuid {
-            fail BlkErr { errno: EIO, msg: "name doc vol_uuid does not match pending op" }
-        }
-        return .ConfirmedCommitted
+    if doc.name != parsed_vol_name {
+        fail BlkErr { errno: EIO, msg: "name doc name does not match target_key" }
     }
+    if doc.state == "active" && doc.vol_uuid != entry.vol_uuid {
+        fail BlkErr { errno: EIO, msg: "name doc vol_uuid does not match pending op" }
+    }
+    if doc.state == "active" && doc.commit_id == entry.commit_id { return .ConfirmedCommitted }
     if (doc.state == "active" || doc.state == "deleted") && doc.commit_id != entry.commit_id {
         return .ConfirmedSuperseded
     }
@@ -704,14 +920,17 @@ priv fn classify_name(entry: PendingOp, doc: NameDoc) -> ReconcileOutcome fails 
 
 priv fn classify_head(entry: PendingOp, doc: HeadDoc) -> ReconcileOutcome fails { BlkErr } {
     if doc.state == "aborted" { return .FencedAborted }
-    if (doc.state == "active" || doc.state == "staging") && doc.commit_id == entry.commit_id {
-        if doc.uuid != entry.vol_uuid {
-            fail BlkErr { errno: EIO, msg: "head doc uuid does not match pending op" }
+    if doc.state == "staging" {
+        if doc.uuid != entry.vol_uuid || doc.commit_id != entry.commit_id {
+            fail BlkErr { errno: EIO, msg: "staging head doc does not match pending op" }
         }
         return .ConfirmedCommitted
     }
-    if (doc.state == "active" || doc.state == "staging" || doc.state == "deleted")
-        && doc.commit_id != entry.commit_id {
+    if doc.uuid != entry.vol_uuid {
+        fail BlkErr { errno: EIO, msg: "head doc uuid does not match pending op" }
+    }
+    if doc.state == "active" && doc.commit_id == entry.commit_id { return .ConfirmedCommitted }
+    if (doc.state == "active" || doc.state == "deleted") && doc.commit_id != entry.commit_id {
         return .ConfirmedSuperseded
     }
     fail BlkErr { errno: EIO, msg: "head doc state cannot be classified for pending op" }
@@ -719,32 +938,20 @@ priv fn classify_head(entry: PendingOp, doc: HeadDoc) -> ReconcileOutcome fails 
 
 priv fn classify_snap(entry: PendingOp, doc: SnapDoc) -> ReconcileOutcome fails { BlkErr } {
     if doc.state == "aborted" { return .FencedAborted }
-    if doc.state == "active" && doc.commit_id == entry.commit_id {
-        if doc.vol_uuid != entry.vol_uuid {
-            fail BlkErr { errno: EIO, msg: "snap doc vol_uuid does not match pending op" }
-        }
-        if !entry.src_snap_name.is_empty() && doc.snap_name != entry.src_snap_name {
-            fail BlkErr { errno: EIO, msg: "snap doc snap_name does not match pending op" }
-        }
-        return .ConfirmedCommitted
+    if doc.vol_uuid != entry.vol_uuid || doc.snap_name != entry.src_snap_name {
+        fail BlkErr { errno: EIO, msg: "snap doc identity does not match pending op" }
     }
+    if doc.state == "active" && doc.commit_id == entry.commit_id { return .ConfirmedCommitted }
     if (doc.state == "active" || doc.state == "deleted") && doc.commit_id != entry.commit_id {
         return .ConfirmedSuperseded
     }
     fail BlkErr { errno: EIO, msg: "snap doc state cannot be classified for pending op" }
 }
 
-priv fn classify_pin(entry: PendingOp, doc: PinDoc) -> ReconcileOutcome fails { BlkErr } {
+priv fn classify_pin(parsed_pin_id: str, entry: PendingOp, doc: PinDoc) -> ReconcileOutcome fails { BlkErr } {
     if doc.state == "aborted" { return .FencedAborted }
-    let expected_pin = pin_id_from_target(entry.target_key)?
-    if doc.pin_id != expected_pin {
-        fail BlkErr { errno: EIO, msg: "pin doc pin_id does not match target_key" }
-    }
-    if doc.vol_uuid != entry.vol_uuid {
-        fail BlkErr { errno: EIO, msg: "pin doc vol_uuid does not match pending op" }
-    }
-    if !entry.src_snap_name.is_empty() && doc.snap_name != entry.src_snap_name {
-        fail BlkErr { errno: EIO, msg: "pin doc snap_name does not match pending op" }
+    if doc.pin_id != parsed_pin_id || doc.vol_uuid != entry.vol_uuid || doc.snap_name != entry.src_snap_name {
+        fail BlkErr { errno: EIO, msg: "pin doc identity does not match pending op" }
     }
     if doc.state == "active" && doc.commit_id == entry.commit_id { return .ConfirmedCommitted }
     if doc.state == "released" && doc.commit_id == entry.commit_id { return .ConfirmedReleased }
@@ -754,32 +961,40 @@ priv fn classify_pin(entry: PendingOp, doc: PinDoc) -> ReconcileOutcome fails { 
     fail BlkErr { errno: EIO, msg: "pin doc state cannot be classified for pending op" }
 }
 
-priv fn classify_inspected(kind: TargetKind, entry: PendingOp, body: [u8]) -> ReconcileOutcome fails { BlkErr } {
+priv fn classify_inspected(
+    parsed: ParsedTargetKey,
+    entry: PendingOp,
+    body: [u8],
+) -> ReconcileOutcome fails { BlkErr } {
+    let kind = target_kind_of(parsed)
     let doc = decode_target(kind, body)?
-    match doc {
-        .Name(d) => classify_name(entry, d)?,
-        .Head(d) => classify_head(entry, d)?,
-        .Snap(d) => classify_snap(entry, d)?,
-        .Pin(d) => classify_pin(entry, d)?,
+    match (parsed, doc) {
+        (.Name { vol_name }, .Name(d)) => classify_name(vol_name, entry, d)?,
+        (.Head { .. }, .Head(d)) => classify_head(entry, d)?,
+        (.Snap { .. }, .Snap(d)) => classify_snap(entry, d)?,
+        (.SnapPin { pin_id, .. }, .Pin(d)) => classify_pin(pin_id, entry, d)?,
+        (.RoPin { pin_id, .. }, .Pin(d)) => classify_pin(pin_id, entry, d)?,
+        _ => fail BlkErr { errno: EIO, msg: "target document kind mismatch" },
     }
 }
 
 priv fn reconcile_if_none_match(
     store: Store,
     entry: PendingOp,
+    gate: GcGate,
     deadline_ms: u64,
 ) -> ReconcileOutcome needs { base.Outbound, bs3blk.BootClock, std.sys.Clock, std.sys.Random } fails { BlkErr } {
-    let kind = target_kind(entry.target_key)?
+    let (parsed, kind) = resolve_pending_target(entry)?
     let abort_id = "abort:${entry.id}"
     let tombstone = encode_aborted_tombstone(kind, abort_id)?
+    check_gc_gate_now(store, gate, deadline_ms)?
     let rem = fence_remaining(deadline_ms)?
     let put = try { store.put_if_none_match(entry.target_key, tombstone, rem)? } catch {
         BlkErr { msg, .. } => fail BlkErr { errno: EIO, msg },
     }
     match put {
         .Created { .. } => {
-            let rem2 = fence_remaining(deadline_ms)?
-            fence_unregister(store, entry.id, rem2)?
+            fence_unregister_until(store, entry, gate, deadline_ms)?
             .FencedAborted
         }
         .PreconditionFailed => {
@@ -791,9 +1006,8 @@ priv fn reconcile_if_none_match(
                 .NotFound => fail BlkErr { errno: EIO, msg: "precondition-failed target is absent" },
                 .Found { body, etag: _ } => body,
             }
-            let outcome = classify_inspected(kind, entry, body.view_of())?
-            let rem3 = fence_remaining(deadline_ms)?
-            fence_unregister(store, entry.id, rem3)?
+            let outcome = classify_inspected(parsed, entry, body.view_of())?
+            fence_unregister_until(store, entry, gate, deadline_ms)?
             outcome
         }
         .Rejected { msg, .. } => fail BlkErr { errno: EIO, msg },
@@ -913,16 +1127,65 @@ priv fn bump_target_doc(
     }
 }
 
+priv fn verify_target_doc_identity(
+    parsed: ParsedTargetKey,
+    entry: PendingOp,
+    doc: TargetDoc,
+) fails { BlkErr } {
+    match (parsed, doc) {
+        (.Name { vol_name }, .Name(d)) => {
+            if d.state == "aborted" { return () }
+            if d.name != vol_name {
+                fail BlkErr { errno: EIO, msg: "name doc name does not match target_key" }
+            }
+            if d.state == "active" && d.vol_uuid != entry.vol_uuid {
+                fail BlkErr { errno: EIO, msg: "name doc vol_uuid does not match pending op" }
+            }
+        }
+        (.Head { vol_uuid }, .Head(d)) => {
+            if d.state == "aborted" { return () }
+            if d.uuid != entry.vol_uuid || d.uuid != vol_uuid {
+                fail BlkErr { errno: EIO, msg: "head doc uuid does not match pending op" }
+            }
+            if d.state == "staging" && d.commit_id != entry.commit_id {
+                fail BlkErr { errno: EIO, msg: "staging head doc commit_id does not match pending op" }
+            }
+        }
+        (.Snap { vol_uuid, snap_name }, .Snap(d)) => {
+            if d.state == "aborted" { return () }
+            if d.vol_uuid != entry.vol_uuid || d.vol_uuid != vol_uuid || d.snap_name != entry.src_snap_name || d.snap_name != snap_name {
+                fail BlkErr { errno: EIO, msg: "snap doc identity does not match pending op" }
+            }
+        }
+        (.SnapPin { pin_id, vol_uuid, snap_name }, .Pin(d)) => {
+            if d.state == "aborted" { return () }
+            if d.pin_id != pin_id || d.vol_uuid != entry.vol_uuid || d.vol_uuid != vol_uuid || d.snap_name != entry.src_snap_name || d.snap_name != snap_name {
+                fail BlkErr { errno: EIO, msg: "pin doc identity does not match pending op" }
+            }
+        }
+        (.RoPin { pin_id, vol_uuid }, .Pin(d)) => {
+            if d.state == "aborted" { return () }
+            if d.pin_id != pin_id || d.vol_uuid != entry.vol_uuid || d.vol_uuid != vol_uuid || d.snap_name != entry.src_snap_name {
+                fail BlkErr { errno: EIO, msg: "pin doc identity does not match pending op" }
+            }
+        }
+        _ => fail BlkErr { errno: EIO, msg: "target document kind mismatch" },
+    }
+}
+
 priv fn revisit_after_etag_advance(
     store: Store,
     entry: PendingOp,
+    parsed: ParsedTargetKey,
     kind: TargetKind,
+    gate: GcGate,
     deadline_ms: u64,
 ) -> ReconcileOutcome needs { base.Outbound, bs3blk.BootClock, std.sys.Clock, std.sys.Random } fails { BlkErr } {
     let expected_bare = match parse_strong_etag(entry.if_match) {
         .Some(v) => v,
         .None => fail BlkErr { errno: EIO, msg: "if_match is not a strong ETag" },
     }
+    check_gc_gate_now(store, gate, deadline_ms)?
     let rem = fence_remaining(deadline_ms)?
     let got = try { store.get(entry.target_key, rem)? } catch {
         BlkErr { msg, .. } => fail BlkErr { errno: EIO, msg },
@@ -937,19 +1200,20 @@ priv fn revisit_after_etag_advance(
         }
     }
     let doc = decode_target(kind, body.view_of())?
+    verify_target_doc_identity(parsed, entry, doc)?
     let outcome = if target_doc_commit_id(doc) == entry.commit_id {
         ReconcileOutcome.ConfirmedCommitted
     } else {
         ReconcileOutcome.AlreadySuperseded
     }
-    let rem2 = fence_remaining(deadline_ms)?
-    fence_unregister(store, entry.id, rem2)?
+    fence_unregister_until(store, entry, gate, deadline_ms)?
     outcome
 }
 
 priv fn reconcile_if_match(
     store: Store,
     entry: PendingOp,
+    gate: GcGate,
     deadline_ms: u64,
 ) -> ReconcileOutcome needs { base.Outbound, bs3blk.BootClock, std.sys.Clock, std.sys.Random } fails { BlkErr } {
     let none: Option<std.sync.Shared<std.sync.Atomic<bool>>> = Option.None
@@ -957,11 +1221,12 @@ priv fn reconcile_if_match(
         .None => (),
         .Some(f) => std.sync.Shared.release(move f),
     }
-    let kind = target_kind(entry.target_key)?
+    let (parsed, kind) = resolve_pending_target(entry)?
     let expected_bare = match parse_strong_etag(entry.if_match) {
         .Some(v) => v,
         .None => fail BlkErr { errno: EIO, msg: "if_match is not a strong ETag" },
     }
+    check_gc_gate_now(store, gate, deadline_ms)?
     let rem = fence_remaining(deadline_ms)?
     let got = try { store.get(entry.target_key, rem)? } catch {
         BlkErr { msg, .. } => fail BlkErr { errno: EIO, msg },
@@ -976,28 +1241,28 @@ priv fn reconcile_if_match(
     }
     let doc = decode_target(kind, body.view_of())?
     if last_etag == expected_bare {
+        check_gc_gate_now(store, gate, deadline_ms)?
         let new_cid = rand_commit_id()
         let (new_body, expected) = bump_target_doc(kind, doc, new_cid)?
         let budget = fence_budget(deadline_ms)
         let outcome = cas_put_if_match(store, entry.target_key, entry.if_match, new_body, new_cid, budget, none, expected)?
         match outcome {
             .Committed { .. } => {
-                let rem2 = fence_remaining(deadline_ms)?
-                fence_unregister(store, entry.id, rem2)?
+                fence_unregister_until(store, entry, gate, deadline_ms)?
                 .BumpedEtag
             }
-            .Conflict => revisit_after_etag_advance(store, entry, kind, deadline_ms)?,
+            .Conflict => revisit_after_etag_advance(store, entry, parsed, kind, gate, deadline_ms)?,
             .Rejected { msg, .. } => fail BlkErr { errno: EIO, msg },
             .Uncertain { msg } => fail BlkErr { errno: EIO, msg },
         }
     } else {
+        verify_target_doc_identity(parsed, entry, doc)?
         let outcome = if target_doc_commit_id(doc) == entry.commit_id {
             ReconcileOutcome.ConfirmedCommitted
         } else {
             ReconcileOutcome.AlreadySuperseded
         }
-        let rem2 = fence_remaining(deadline_ms)?
-        fence_unregister(store, entry.id, rem2)?
+        fence_unregister_until(store, entry, gate, deadline_ms)?
         outcome
     }
 }
@@ -1005,23 +1270,22 @@ priv fn reconcile_if_match(
 priv fn reconcile_one(
     store: Store,
     entry: PendingOp,
+    gate: GcGate,
     deadline_ms: u64,
 ) -> ReconcileOutcome needs { base.Outbound, bs3blk.BootClock, std.sys.Clock, std.sys.Random } fails { BlkErr } {
+    validate_pending_op_record(entry)?
+    check_gc_gate_now(store, gate, deadline_ms)?
     if entry.phase == "preparing" {
-        if entry.cond_mode != "none" {
-            fail BlkErr { errno: EIO, msg: "preparing pending op requires cond_mode none" }
-        }
-        let rem = fence_remaining(deadline_ms)?
-        fence_unregister(store, entry.id, rem)?
+        fence_unregister_until(store, entry, gate, deadline_ms)?
         return .RemovedPreparing
     }
     if entry.phase == "committing" {
         validate_committing_op(entry)?
         if entry.cond_mode == "if_none_match" {
-            return reconcile_if_none_match(store, entry, deadline_ms)?
+            return reconcile_if_none_match(store, entry, gate, deadline_ms)?
         }
         if entry.cond_mode == "if_match" {
-            return reconcile_if_match(store, entry, deadline_ms)?
+            return reconcile_if_match(store, entry, gate, deadline_ms)?
         }
         fail BlkErr { errno: EIO, msg: "committing pending op has unsupported cond_mode" }
     }
@@ -1035,15 +1299,18 @@ priv fn ops_reconcile_impl(
     now_wall_ms: u64,
     min_age_ms: u64,
     timeout_ms: u64,
-    allow_gc_locked: bool,
+    gate: GcGate,
 ) -> Vec<ReconcileEntry> needs { base.Outbound, bs3blk.BootClock, std.sys.Clock, std.sys.Random } fails { BlkErr } {
     let deadline_ms = manifest_timeout_deadline(timeout_ms)?
     let rs = match load_root_doc_until(store, deadline_ms)? {
         .None => return [],
         .Some(rs) => rs,
     }
-    if !allow_gc_locked && rs.doc.gc_state != "idle" {
-        fail BlkErr { errno: EBUSY, msg: "root.json gc_state is not idle" }
+    check_gc_gate(rs.doc, gate)?
+    let vi: u64 = 0
+    while vi < rs.doc.pending_ops.len() {
+        validate_pending_op_record(rs.doc.pending_ops[vi])?
+        vi += 1
     }
     let selected: Vec<PendingOp> = Vec.with_capacity(rs.doc.pending_ops.len())
     let i: u64 = 0
@@ -1066,7 +1333,7 @@ priv fn ops_reconcile_impl(
     let j: u64 = 0
     while j < selected.len() {
         let entry = selected[j]
-        let outcome = reconcile_one(store, entry, deadline_ms)?
+        let outcome = reconcile_one(store, entry, gate, deadline_ms)?
         results.push(ReconcileEntry {
             id: entry.id.clone(),
             op: entry.op.clone(),
@@ -1087,17 +1354,30 @@ pub fn ops_reconcile(
     min_age_ms: u64,
     timeout_ms: u64,
 ) -> Vec<ReconcileEntry> needs { base.Outbound, bs3blk.BootClock, std.sys.Clock, std.sys.Random } fails { BlkErr } {
-    ops_reconcile_impl(store, filter_vol_uuid, filter_op_id, now_wall_ms, min_age_ms, timeout_ms, false)?
+    ops_reconcile_impl(store, filter_vol_uuid, filter_op_id, now_wall_ms, min_age_ms, timeout_ms, gc_gate_idle())?
 }
 
 /// Same reconciler for the offline GC collector while it owns `gc_state == "locked"`.
 pub fn ops_reconcile_for_gc(
     store: Store,
+    expected_gc_epoch: u64,
+    expected_gc_holder: str,
     filter_vol_uuid: Option<str>,
     filter_op_id: Option<str>,
     now_wall_ms: u64,
     min_age_ms: u64,
     timeout_ms: u64,
 ) -> Vec<ReconcileEntry> needs { base.Outbound, bs3blk.BootClock, std.sys.Clock, std.sys.Random } fails { BlkErr } {
-    ops_reconcile_impl(store, filter_vol_uuid, filter_op_id, now_wall_ms, min_age_ms, timeout_ms, true)?
+    if expected_gc_epoch == 0 || expected_gc_holder.is_empty() {
+        fail BlkErr { errno: EINVAL, msg: "GC reconciliation requires non-zero epoch and holder" }
+    }
+    ops_reconcile_impl(
+        store,
+        filter_vol_uuid,
+        filter_op_id,
+        now_wall_ms,
+        min_age_ms,
+        timeout_ms,
+        gc_gate_locked(expected_gc_epoch, expected_gc_holder),
+    )?
 }
