@@ -104,13 +104,15 @@ spec:
             - bs3
             - cosi
           args:
+            - --endpoint
+            - unix:///var/lib/cosi/cosi.sock
+            - --driver-name
+            - {{ .Values.cosi.driverName | quote }}
             - --server
             - $(BS3_SERVER)
+            # Plain HTTP inside the cluster; TLS ends at Caddy / Ingress.
+            - --plain-http
           env:
-            - name: COSI_DRIVER_NAME
-              value: {{ .Values.cosi.driverName | quote }}
-            - name: COSI_ENDPOINT
-              value: unix:///var/lib/cosi/cosi.sock
             {{- include "bs3.cosiEnv" . | nindent 12 }}
           securityContext:
             allowPrivilegeEscalation: false

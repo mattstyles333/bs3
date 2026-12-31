@@ -47,17 +47,14 @@ BS3 {{ .Chart.AppVersion }} is installed in namespace {{ .Release.Namespace }}.
 
 6. Metrics:
 {{- if .Values.monitoring.serviceMonitor.enabled }}
-   ServiceMonitors scrape S3 `/bs3/metrics` (bearer token from
-   `{{ include "bs3.metricsSecretName" . }}` key `token`){{ if and .Values.csi.enabled .Values.csi.metrics.enabled }} and CSI/Block `/metrics`{{ end }}.
+   ServiceMonitor scrapes S3 `/bs3/metrics` (bearer token from
+   `{{ include "bs3.metricsSecretName" . }}` key `token`).
 {{- else }}
    S3 /bs3/metrics requires bearer token from secret `{{ include "bs3.metricsSecretName" . }}` key `token`.
-   Set `monitoring.serviceMonitor.enabled=true` with Prometheus Operator to scrape S3{{ if and .Values.csi.enabled .Values.csi.metrics.enabled }} and CSI/Block{{ end }}.
+   Set `monitoring.serviceMonitor.enabled=true` with Prometheus Operator to scrape S3.
 {{- end }}
-{{- if and .Values.csi.enabled .Values.csi.metrics.enabled }}
-   CSI/Block metrics port: {{ .Values.csi.metrics.port }} (exporter binds loopback 127.0.0.1).
-{{- else }}
-   CSI/Block metrics are off (`csi.metrics.enabled=false`); set it to true to opt in.
-{{- end }}
+   Standalone block metrics use `--metrics-addr 127.0.0.1:<port>` on `bs3 block serve`/`attach`;
+   `bs3 block csi` does not expose a metrics listener.
 {{- if .Values.cosi.enabled }}
 
 7. COSI is enabled (driver {{ .Values.cosi.driverName }}, BucketClass {{ .Values.cosi.bucketClassName }}).

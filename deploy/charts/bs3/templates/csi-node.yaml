@@ -26,15 +26,10 @@ spec:
         {{- include "bs3.selectorLabels" . | nindent 8 }}
         app: {{ $name }}-csi
         app.kubernetes.io/component: node
+      {{- with .Values.csi.node.podAnnotations }}
       annotations:
-        {{- with .Values.csi.node.podAnnotations }}
         {{- toYaml . | nindent 8 }}
-        {{- end }}
-        {{- if .Values.csi.metrics.enabled }}
-        prometheus.io/scrape: "true"
-        prometheus.io/port: {{ .Values.csi.metrics.port | quote }}
-        prometheus.io/path: /metrics
-        {{- end }}
+      {{- end }}
     spec:
       {{- include "bs3.imagePullSecrets" . | nindent 6 }}
       serviceAccountName: {{ $fullname }}-csi-node-sa
@@ -67,10 +62,6 @@ spec:
             - {{ .Values.csi.maxVolumes | quote }}
             # Plain HTTP inside the cluster; TLS ends at Caddy / Ingress.
             - --plain-http
-            {{- if .Values.csi.metrics.enabled }}
-            # Loopback-only exporter (src/bs3blk/metrics.blood); opt-in.
-            - {{ printf "--metrics-addr=127.0.0.1:%v" .Values.csi.metrics.port | quote }}
-            {{- end }}
             {{- if not .Values.csi.existingSecret }}
             - --prefix
             - {{ .Values.csi.prefix | quote }}
@@ -107,12 +98,6 @@ spec:
             privileged: true
             runAsUser: 0
             runAsGroup: 0
-          {{- if .Values.csi.metrics.enabled }}
-          ports:
-            - name: metrics
-              containerPort: {{ .Values.csi.metrics.port }}
-              protocol: TCP
-          {{- end }}
           livenessProbe:
             httpGet:
               path: /healthz
