@@ -3,51 +3,6 @@
 {{- $fullname := include "bs3.fullname" . }}
 {{- $mon := .Values.monitoring.serviceMonitor }}
 {{- $monNs := default .Release.Namespace $mon.namespace }}
-{{- if and .Values.csi.enabled .Values.csi.metrics.enabled }}
-apiVersion: v1
-kind: Service
-metadata:
-  name: {{ $fullname }}-csi-controller-metrics
-  namespace: {{ .Release.Namespace }}
-  labels:
-    {{- include "bs3.labels" . | nindent 4 }}
-    app: {{ $name }}-csi
-    app.kubernetes.io/component: controller
-    bs3.s4l.link/metrics: csi
-spec:
-  type: ClusterIP
-  selector:
-    {{- include "bs3.selectorLabels" . | nindent 4 }}
-    app: {{ $name }}-csi
-    app.kubernetes.io/component: controller
-  ports:
-    - name: metrics
-      port: {{ .Values.csi.metrics.port }}
-      targetPort: metrics
-      protocol: TCP
----
-apiVersion: v1
-kind: Service
-metadata:
-  name: {{ $fullname }}-csi-node-metrics
-  namespace: {{ .Release.Namespace }}
-  labels:
-    {{- include "bs3.labels" . | nindent 4 }}
-    app: {{ $name }}-csi
-    app.kubernetes.io/component: node
-    bs3.s4l.link/metrics: csi
-spec:
-  type: ClusterIP
-  selector:
-    {{- include "bs3.selectorLabels" . | nindent 4 }}
-    app: {{ $name }}-csi
-    app.kubernetes.io/component: node
-  ports:
-    - name: metrics
-      port: {{ .Values.csi.metrics.port }}
-      targetPort: metrics
-      protocol: TCP
-{{- end }}
 {{- if .Values.s3.enabled }}
 {{- $tokenSecret := "" }}
 {{- if $mon.metricsTokenSecretName }}
@@ -89,33 +44,5 @@ spec:
         credentials:
           name: {{ $tokenSecret }}
           key: token
-{{- end }}
-{{- if and .Values.csi.enabled .Values.csi.metrics.enabled }}
----
-apiVersion: monitoring.coreos.com/v1
-kind: ServiceMonitor
-metadata:
-  name: {{ $fullname }}-csi
-  namespace: {{ $monNs }}
-  labels:
-    {{- include "bs3.labels" . | nindent 4 }}
-    app: {{ $name }}-csi
-    {{- with $mon.additionalLabels }}
-    {{- toYaml . | nindent 4 }}
-    {{- end }}
-spec:
-  namespaceSelector:
-    matchNames:
-      - {{ .Release.Namespace }}
-  selector:
-    matchLabels:
-      {{- include "bs3.selectorLabels" . | nindent 6 }}
-      bs3.s4l.link/metrics: csi
-  endpoints:
-    - port: metrics
-      path: /metrics
-      scheme: http
-      interval: {{ $mon.interval | quote }}
-      scrapeTimeout: {{ $mon.scrapeTimeout | quote }}
 {{- end }}
 {{- end }}

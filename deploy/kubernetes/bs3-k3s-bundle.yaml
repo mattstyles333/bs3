@@ -22,8 +22,8 @@
 # CSI node prerequisite: each k3s node needs the `nbd` or `ublk` kernel support
 # (`--driver auto` prefers ublk when /dev/ublk-control exists). The shared
 # node-local NVMe cache is hostPath `/var/lib/bs3-cache`; point it at an NVMe
-# mount for best performance. RWX-FUSE volumes are deferred until RWX-FUSE CSI
-# lands (the `bs3-fs` StorageClass below is commented out).
+# mount for best performance. RWX-FUSE volumes (`mode=rwx-fuse`) are supported;
+# the `bs3-fs` StorageClass below is commented out and can be enabled if needed.
 #
 # The VolumeSnapshotClass needs the snapshot.storage.k8s.io CRDs; drop that
 # document if your cluster does not have them.
@@ -133,7 +133,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: bs3
-          image: ghcr.io/mattstyles333/bs3:v0.5.0
+          image: ghcr.io/mattstyles333/bs3:0.5.0
           imagePullPolicy: IfNotPresent
           # Image entrypoint s0-entrypoint starts the bundled Caddy proxy on
           # :9080 and `bs3 server --proxy 127.0.0.1`, keeping bs3 on loopback.
@@ -383,7 +383,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: bs3-csi
-          image: ghcr.io/mattstyles333/bs3:v0.5.0
+          image: ghcr.io/mattstyles333/bs3:0.5.0
           imagePullPolicy: IfNotPresent
           command:
             - bs3
@@ -571,7 +571,7 @@ spec:
         - operator: Exists
       containers:
         - name: bs3-csi
-          image: ghcr.io/mattstyles333/bs3:v0.5.0
+          image: ghcr.io/mattstyles333/bs3:0.5.0
           imagePullPolicy: IfNotPresent
           command:
             - bs3
@@ -756,7 +756,7 @@ parameters:
   chunkKb: "256"
   csi.storage.k8s.io/fstype: "ext4"
 ---
-# RWX-FUSE volumes are deferred until RWX-FUSE CSI lands; uncomment once available.
+# RWX-FUSE volumes (`mode=rwx-fuse`): uncomment to enable the bs3-fs StorageClass.
 # apiVersion: storage.k8s.io/v1
 # kind: StorageClass
 # metadata:
@@ -821,7 +821,7 @@ spec:
               type: RuntimeDefault
           containers:
             - name: block-gc
-              image: ghcr.io/mattstyles333/bs3:v0.5.0
+              image: ghcr.io/mattstyles333/bs3:0.5.0
               imagePullPolicy: IfNotPresent
               command:
                 - bs3

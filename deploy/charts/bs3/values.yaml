@@ -9,7 +9,7 @@
 
 image:
   repository: ghcr.io/mattstyles333/bs3
-  tag: v0.5.0
+  tag: "0.5.0"
   pullPolicy: IfNotPresent
 
 imagePullSecrets: []
@@ -96,13 +96,8 @@ csi:
     # Opt-in: warm the shared NVMe cache in the background (off by default).
     hydrate: false
 
-  metrics:
-    # Opt-in. The CSI/Block exporter binds loopback only (see src/bs3blk/
-    # metrics.blood), so enabling it exposes `--metrics-addr=127.0.0.1:<port>`
-    # plus the metrics port/annotations and ServiceMonitor metrics Service.
-    # Off by default; new behaviour stays opt-in.
-    enabled: false
-    port: 9108
+  # Standalone block metrics use `bs3 block serve`/`attach --metrics-addr 127.0.0.1:<port>`;
+  # S3 server metrics are scraped via monitoring.serviceMonitor.enabled.
 
   storageClasses:
     block:
@@ -114,8 +109,7 @@ csi:
       reclaimPolicy: Delete
       allowVolumeExpansion: true
       volumeBindingMode: WaitForFirstConsumer
-    # RWX FUSE-backed filesystem volumes (object-store namespace mounted via FUSE).
-    # Opt-in: enable once RWX-FUSE CSI lands (off by default).
+    # Opt-in RWX FUSE-backed filesystem volumes (`mode=rwx-fuse`, off by default).
     fs:
       enabled: false
       name: bs3-fs
@@ -227,7 +221,7 @@ maintenance:
 monitoring:
   serviceMonitor:
     # Opt-in for Prometheus Operator / kube-prometheus-stack.
-    # Scrapes BS3 S3 `/bs3/metrics` (bearer token) and CSI/Block `/metrics`.
+    # Scrapes BS3 S3 `/bs3/metrics` (bearer token).
     enabled: false
     interval: "30s"
     scrapeTimeout: "10s"

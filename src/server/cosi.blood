@@ -33,6 +33,7 @@ priv struct CosiCli {
     driver_name: Option<str>
     public_endpoint: Option<str>
     workers: Option<u64>
+    plain_http: bool
     help: bool
     words: Vec<str>
 }
@@ -848,11 +849,13 @@ priv fn parse_cosi_opts(args: [str]) -> CosiCli fails { BadUsage } {
         driver_name: .None,
         public_endpoint: .None,
         workers: .None,
+        plain_http: false,
         help: false,
         words: [],
     }
     let i: u64 = if args.len() > 0 && args[0] == "cosi" { 1 } else { 0 }
     let plain = false
+    let plain_http_seen = false
     while i < args.len() {
         let a = args[i].clone()
         i += 1
@@ -879,6 +882,17 @@ priv fn parse_cosi_opts(args: [str]) -> CosiCli fails { BadUsage } {
         let eq = body.find("=") ?? body.len()
         let name = body[..eq].clone()
         let inline: Option<str> = if eq < body.len() { .Some(body[eq + 1..].clone()) } else { .None }
+        if name == "plain-http" {
+            if inline.is_some() {
+                fail cosi_usage_error("--plain-http does not take a value")
+            }
+            if plain_http_seen {
+                fail cosi_usage_error("duplicate option --plain-http")
+            }
+            plain_http_seen = true
+            o.plain_http = true
+            continue
+        }
         let known = name == "endpoint"
             || name == "server"
             || name == "region"
@@ -965,7 +979,7 @@ priv fn cosi_plan(o: CosiCli) -> (str, CosiConfig, u64) needs { std.sys.Env } fa
     if server_raw.trim().is_empty() {
         fail cosi_usage_error("cosi needs --server <url> or BS3_SERVER/S0_SERVER")
     }
-    let server = try { bs3blk.normalize_server_url(server_raw, false)? } catch {
+    let server = try { bs3blk.normalize_server_url(server_raw, o.plain_http)? } catch {
         bs3blk.BlkErr { msg, .. } => fail cosi_usage_error(msg),
     }
     let region_value = match o.r#region.clone() {
@@ -1040,6 +1054,7 @@ Options:
   --driver-name NAME      COSI driver name (default: s3.bs3.io, <= 63 DNS-safe chars)
   --public-endpoint URL   S3 endpoint returned in credentials (default: --server)
   --workers N             h2c gRPC worker count, 1-64 (default: 8)
+  --plain-http            allow plain http to a non-loopback S3 server
   -h, --help              show this help
 
 Credentials are read from the environment only:

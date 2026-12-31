@@ -235,11 +235,13 @@ bs3 block attach mybucket/vol1 --driver auto --ctrl /tmp/vol1.ctrl \
 
 ```sh
 bs3 block snapshot create mybucket/vol1 snap1
-bs3 block clone mybucket/vol1@snap1 mybucket/vol1-clone
+bs3 block clone mybucket/vol1@snap1 vol1-clone
 bs3 block snapshot prune mybucket/vol1 --keep-last 4 --keep-hourly 24 --keep-daily 7 --keep-weekly 4
 bs3 block backup create mybucket/vol1 --snapshot snap1 --backup-id b1 \
   --target-bucket offsite --target-server https://offsite.example.com
-bs3 block restore mybucket/vol1 b1 mybucket/vol1-restored --target-server https://offsite.example.com
+# Restore from offsite backup onto primary (set BS3_TARGET_ACCESS_KEY/BS3_TARGET_SECRET_KEY if target creds differ)
+bs3 block restore offsite/vol1 b1 mybucket/vol1-restored \
+  --server https://offsite.example.com --target-server https://primary.example.com
 bs3 block gc mybucket --dry-run
 ```
 
@@ -253,13 +255,13 @@ helm install bs3 ./deploy/charts/bs3
 kubectl apply -f deploy/kubernetes/bs3-k3s-bundle.yaml
 ```
 
-Create the `bs3-block` bucket before CSI provisioning or GC runs (for example `aws s3 mb s3://bs3-block --endpoint-url http://<host>:9000`). The chart installs the unified CSI v1.9 driver (`bs3 block csi`) with a RWO Block StorageClass `bs3-block` and a VolumeSnapshotClass. Opt in to the RWX FUSE StorageClass with `--set csi.storageClasses.fs.enabled=true` (`mode=rwx-fuse`). COSI (`bs3 cosi`, `cosi.v1alpha1`) is opt-in with `--set cosi.enabled=true` after installing the COSI CRDs/controller. Prometheus Operator scraping is opt-in with `--set monitoring.serviceMonitor.enabled=true` (set `csi.metrics.enabled=true` for block/CSI metrics too). All new opt-in features are off by default; BS3 listens on loopback behind the bundled Caddy proxy, and TLS terminates at Caddy or your edge proxy. See [deploy/README.md](deploy/README.md) for values and prerequisites.
+Create the `bs3-block` bucket before CSI provisioning or GC runs (for example `aws s3 mb s3://bs3-block --endpoint-url http://<host>:9000`). The chart installs the unified CSI v1.9 driver (`bs3 block csi`) with a RWO Block StorageClass `bs3-block` and a VolumeSnapshotClass. Opt in to the RWX FUSE StorageClass with `--set csi.storageClasses.fs.enabled=true` (`mode=rwx-fuse`). COSI (`bs3 cosi`, `cosi.v1alpha1`) is opt-in with `--set cosi.enabled=true` after installing the COSI CRDs/controller. Prometheus Operator scraping of S3 `/bs3/metrics` is opt-in with `--set monitoring.serviceMonitor.enabled=true`. All new opt-in features are off by default; BS3 listens on loopback behind the bundled Caddy proxy, and TLS terminates at Caddy or your edge proxy. See [deploy/charts/bs3/values.yaml](deploy/charts/bs3/values.yaml) for values and prerequisites.
 
 ## Operating
 
 - Health: `/bs3/health/live`, `/ready`, `/cluster` (also `/s0/…` and `/minio/health/…`).
 - Metrics: `/bs3/metrics` with the bearer token from `BS3_METRICS_TOKEN` (containers) or `S0_METRICS_TOKEN`.
-- Block metrics: `--metrics-addr 127.0.0.1:<port>` on `bs3 block serve`/`attach` exposes loopback-only `/metrics` (`bs3_block_*`) and `/healthz`, with optional bearer auth from `BS3_METRICS_TOKEN` / `S0_METRICS_TOKEN`.
+- Block metrics: `--metrics-addr 127.0.0.1:<port>` on `bs3 block serve` and `bs3 block attach` exposes loopback-only `/metrics` (`bs3_block_*`) and `/healthz`, with optional bearer auth from `BS3_METRICS_TOKEN` / `S0_METRICS_TOKEN`.
 - `bs3 help` lists commands. `./check.sh` runs the unit tests; the S3, security and client tests are the `suite` binary (`blood build suite.main`, then `suite`; `suite --help` lists the parts).
 - **Roadmap:** a dedicated standalone Admin Web Console is planned as a separate project/package outside the core storage binary.
 
