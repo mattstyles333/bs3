@@ -1,11 +1,13 @@
 <h1><img src="logo/logo.svg" alt="BS3" height="120"></h1>
 
-**Fast S3 storage in one 8.3 MiB Apache 2.0 binary.** Swap it in for MinIO or Garage and your S3 clients keep working. Written in [Blood](https://github.com/anomalyco/blood).
+**Fast S3 object store, FUSE filesystem, and block storage in one 12.9 MiB Apache 2.0 binary.** Swap it in for MinIO or Garage and your S3 clients keep working. Written in [Blood](https://github.com/anomalyco/blood).
 
 - **Faster and leaner than MinIO:** up to **8.7× faster 4 KB reads** (36k op/s), **5.9× faster writes under load**, **73× faster listing** (54 ms for 20k keys), **4.2× lower read p99 during checkpoint saves** (43 ms) and **4.8× less peak RAM** (137 MiB), while durably syncing every write to disk. [See the numbers](#benchmarks).
 - **Easy to move to:** S3 API, `MINIO_ROOT_*`, a built-in web console, and `bs3 migrate` to copy buckets from another S3 server (set up users and keys again).
 - **A Linux filesystem included:** `bs3 mount` turns a bucket into a folder, on BS3 or any S3 server. Strict mode delivers atomic server-side renames up to **61× faster than `s3fs-fuse`** on MinIO (100-file folder; **65×** for a 64 MiB file) and a 17 ms cold `ls -la` of 500 files; opt-in `--async` adds **7.4× faster durable deletes**, **9.3× faster durable small writes**, and **4.2× less FUSE CPU**.
 - **Static websites and CDN origin:** custom domains, CORS preflight, `Range`, `ETag`/`304`, and ready for Cloudflare Tunnel or proxied DNS.
+- **S3-backed block storage (`bs3 block`):** attach S3 volumes over NBD or Linux `ublk` (with live online resize on Linux 6.16+), RAM + persistent CRC32C NVMe read caches (**206k IOPS** 4 KiB RAM hit, **1,880 MB/s** RAM seq-read, **1,412 MB/s** NVMe cache seq-read), O(1) snapshots/clones (~34 ms / ~59 ms), snapshot retention (`snapshot prune`), and GC-isolated incremental offsite backup/restore.
+- **Kubernetes / k3s native (CSI + COSI + Helm):** unified CSI v1.9 driver (`bs3 block csi`) serving both RWO Block PVCs and RWX FUSE (`mode=rwx-fuse`) PVCs with `NodeGetVolumeStats`, Kubernetes COSI (`cosi.v1alpha1`) bucket provisioner (`bs3 cosi`), Helm chart (`deploy/charts/bs3/`), and single-apply k3s bundle (`deploy/kubernetes/bs3-k3s-bundle.yaml`).
 - **Scales with no external database or coordinator:** one server, 3-node Raft HA, a stretched WAN cluster with zones, or active-active replication between sites.
 
 BS3 builds on [**s0** by subplanehq](https://github.com/subplanehq/s0) (Apache 2.0): the object store is their work, BS3 adds to it, and s0's names (`S0_*`, `/s0/*`, the `s0` command, disk formats) keep working.
@@ -15,7 +17,7 @@ BS3 builds on [**s0** by subplanehq](https://github.com/subplanehq/s0) (Apache 2
 
 ## Benchmarks
 
-**Head to head with MinIO, Garage and `s3fs-fuse`:** same machine, 6 pinned cores, means of 2 interleaved rounds, zero errors. BS3 makes 3 `fdatasync` calls per 4 KiB PUT; MinIO makes 1, Garage by default 0. "×" is how many times better BS3 is.
+**Head to head with MinIO, Garage and `s3fs-fuse`:** same machine, 6 pinned cores, means of 2 interleaved rounds, zero errors. BS3 makes 3 `fdatasync` calls per 4 KiB PUT; MinIO makes 1, Garage by default 0. "×" is how many times better BS3 is. The S3 and FUSE comparison tables below were measured on the 8.3 MiB v0.4.0 binary; v0.5.0 adds S3-backed block storage, NBD/ublk, CSI and COSI in 12.9 MiB.
 
 ### S3 store: BS3 vs MinIO & Garage
 
@@ -47,6 +49,48 @@ A BS3 server adds atomic renames and faster listing; other servers get the stand
 | Sequential write, 64 MiB (MB/s) | 252 | **280** | **315** | 75 | 82 | **3.7×** |
 
 Ratios compare the bolded BS3 native column (strict or `--async`) to `s3fs` on MinIO. Interactive `--async` rates before `fsyncdir` are higher (3,001 op/s unlink, 1,119 op/s seq 4 KB write, 1,282 op/s 8-thread 4 KB write); full durable/interactive splits, `bs3` strict on MinIO, and trade-offs are below.
+
+### `v0.5.0` Block storage (`bs3 block serve --unix` on disk-backed BS3 S3)
+
+Same Linux x86_64 host, Blood 0.0.28 (`--release --opt 3 --lto thin`), pinned cores: 4 S3 server + 4 block server + 4 client, 64 MiB volume / 32 MiB working set, zero errors across all runs.
+
+| Workload | Throughput | Latency / notes |
+|---|---:|---|
+| RAM-hot 4 KiB rand-read (16 conns, qd=16) | **205,974 IOPS** (843.7 MB/s) | p50 0.99 ms |
+| Same with `--metrics-addr` enabled | 188,329 IOPS (771.4 MB/s) | p50 1.04 ms |
+| RAM-hot 4 KiB rand-read (1 conn, qd=16) | 73,250 IOPS (300.0 MB/s) | p50 197 µs, p99 431 µs |
+| RAM-hot 256 KiB seq-read (4 conns, qd=8) | 1,880.2 MB/s (7,173 IOPS) | p50 2.96 ms |
+| RAM-hot 256 KiB TRIM / WRITE_ZEROES (4 conns, qd=8) | 1,124.5 / 1,100.2 MB/s | p50 183 µs / 209 µs |
+| Persistent NVMe cache hit (`--ram-mb 0`, fresh process reopen), 256 KiB seq-read | 1,411.9 MB/s | **20.2×** over cold S3 (70.0 MB/s) |
+| Persistent NVMe cache hit (`--ram-mb 0`), 4 KiB rand-read (16 conns, qd=16) | 23,450 IOPS | **9.6×** over cold S3 (2,451 IOPS) |
+| Cold S3 (`--ram-mb 0`, no NVMe), 4 KiB rand-read (8 conns, qd=8) | 2,451 IOPS | p50 10.2 ms |
+| Durable `--fua` writes (real S3 WAL + disk `fdatasync`) | 77.7 IOPS (4 KiB rand-write, 4 conns, qd=4); 10.7 MB/s (256 KiB seq-write) | — |
+
+| Control plane & data protection (CLI wall-clock) | Time |
+|---|---:|
+| `create`, 64 MiB | 74 ms |
+| `detach` | 4.7 ms |
+| O(1) `snapshot create` / `clone` | 34 ms / 59 ms |
+| Full 32 MiB offsite `backup create` (128 chunks) | 3,071 ms |
+| 1-chunk incremental `backup create` (127/128 chunks skipped) | 53 ms (**57.5× faster**) |
+| Cold 32 MiB `restore` / deduplicated same-bucket restore | 3,204 ms / 89 ms |
+| `snapshot prune` / `gc --dry-run` | 38 ms / 33 ms |
+
+### `v0.4.0` → `v0.5.0` FUSE & S3 improvements
+
+Same Blood 0.0.28 compiler, same disk-backed host: `9398c53` (identical v0.4.0 S3/FUSE code on Blood 0.0.28) vs `473be1f` (v0.5.0), pinned cores, zero errors.
+
+| Workload | `v0.4.0` | `v0.5.0` | Change |
+|---|---:|---:|---:|
+| `bs3 mount --async` 4 KiB writes (op/s) | 12,935 | **18,001** | **+39.2%** |
+| `bs3 mount --async` 16 KiB random reads (op/s) | 7,711 | **8,847** | **+14.7%** |
+| `bs3 mount --async` 64 MiB seq-write (MB/s) | 241.8 | **264.3** | **+9.3%** |
+| `bs3 mount` strict 4 KiB writes (op/s) | 5,911 | **6,640** | **+12.3%** |
+| `bs3 mount` 8-thread hot 128 KiB reads (MB/s) | 1,122.5 | **1,206.1** | **+7.4%** |
+| `bs3 mount` 2,000-file warm readdir (ms) | 5.84 | **5.34** | **-8.6%** |
+| S3 4 KiB GET, 64 conns, 2-round mean (op/s) | 61,723 | **63,540** | **+2.9%** (peak 64,138 op/s, p50 0.90 ms) |
+| Erasure-coded 1 MiB PUT server CPU (µs/op) | 6,511 | **5,724** | **-12%** |
+| Binary size (`--release --opt 3 --lto thin`) | 10.7 MiB (`11,217,936 B`) | **12.9 MiB** (`13,515,792 B`) | Includes block engine, NBD, ublk, CSI, COSI |
 
 <a id="test-setup"></a>
 <details>
@@ -172,11 +216,52 @@ Linux only; needs `/dev/fuse` and `fusermount3`, not libfuse. `--mode s3` works 
 
 By default, `bs3 mount` uses strict close-to-open durability: `close()` and `unlink()` wait for the server. Pass `--async` (off by default) to write behind on `close()` and batch `unlink()`s via S3 `DeleteObjects`. `fsync`, `fsyncdir`, and `rename` still wait for durability, and after `umount` you should wait for the `bs3 mount` process to exit cleanly so pending operations drain.
 
+## Block storage (`bs3 block`)
+
+Volumes are chunked S3 objects in a BS3 bucket:
+
+```sh
+export BS3_ACCESS_KEY=... BS3_SECRET_KEY=...
+bs3 block create mybucket/vol1 --size 1G
+# Serve NBD on a Unix socket, with a local NVMe read cache and loopback-only metrics:
+bs3 block serve mybucket/vol1 --unix /tmp/vol1.nbd --ctrl /tmp/vol1.ctrl \
+  --cache-dir /mnt/nvme/bs3-cache --cache-mb 4096 --hydrate --metrics-addr 127.0.0.1:9108
+# Or attach directly to a kernel NBD or ublk device (auto prefers ublk when /dev/ublk-control exists):
+bs3 block attach mybucket/vol1 --driver auto --ctrl /tmp/vol1.ctrl \
+  --cache-dir /mnt/nvme/bs3-cache --cache-mb 4096 --hydrate --metrics-addr 127.0.0.1:9108
+```
+
+`--hydrate` warms the persistent NVMe cache in the background; `--cache-mb`/`--cache-gb` set its budget (the RAM cache defaults to 64 MiB, `--ram-mb`). `--metrics-addr` must be a loopback address. On Linux 6.16+, `bs3 block resize-online --ctrl /tmp/vol1.ctrl --size 2G` resizes a live ublk device; `bs3 block status --ctrl ...` and `bs3 block detach --ctrl ...` manage it.
+
+```sh
+bs3 block snapshot create mybucket/vol1 snap1
+bs3 block clone mybucket/vol1@snap1 mybucket/vol1-clone
+bs3 block snapshot prune mybucket/vol1 --keep-last 4 --keep-hourly 24 --keep-daily 7 --keep-weekly 4
+bs3 block backup create mybucket/vol1 --snapshot snap1 --backup-id b1 \
+  --target-bucket offsite --target-server https://offsite.example.com
+bs3 block restore mybucket/vol1 b1 mybucket/vol1-restored --target-server https://offsite.example.com
+bs3 block gc mybucket --dry-run
+```
+
+Snapshots and clones are O(1) metadata operations. Backups are incremental and deduplicated across immutable chunks, and GC is offline mark-and-sweep, isolated from the live server.
+
+## Kubernetes / k3s (Helm, CSI, COSI)
+
+```sh
+helm install bs3 ./deploy/charts/bs3
+# or a single apply without Helm:
+kubectl apply -f deploy/kubernetes/bs3-k3s-bundle.yaml
+```
+
+Create the `bs3-block` bucket before CSI provisioning or GC runs (for example `aws s3 mb s3://bs3-block --endpoint-url http://<host>:9000`). The chart installs the unified CSI v1.9 driver (`bs3 block csi`) with a RWO Block StorageClass `bs3-block` and a VolumeSnapshotClass. Opt in to the RWX FUSE StorageClass with `--set csi.storageClasses.fs.enabled=true` (`mode=rwx-fuse`). COSI (`bs3 cosi`, `cosi.v1alpha1`) is opt-in with `--set cosi.enabled=true` after installing the COSI CRDs/controller. Prometheus Operator scraping is opt-in with `--set monitoring.serviceMonitor.enabled=true` (set `csi.metrics.enabled=true` for block/CSI metrics too). All new opt-in features are off by default; BS3 listens on loopback behind the bundled Caddy proxy, and TLS terminates at Caddy or your edge proxy. See [deploy/README.md](deploy/README.md) for values and prerequisites.
+
 ## Operating
 
 - Health: `/bs3/health/live`, `/ready`, `/cluster` (also `/s0/…` and `/minio/health/…`).
 - Metrics: `/bs3/metrics` with the bearer token from `BS3_METRICS_TOKEN` (containers) or `S0_METRICS_TOKEN`.
+- Block metrics: `--metrics-addr 127.0.0.1:<port>` on `bs3 block serve`/`attach` exposes loopback-only `/metrics` (`bs3_block_*`) and `/healthz`, with optional bearer auth from `BS3_METRICS_TOKEN` / `S0_METRICS_TOKEN`.
 - `bs3 help` lists commands. `./check.sh` runs the unit tests; the S3, security and client tests are the `suite` binary (`blood build suite.main`, then `suite`; `suite --help` lists the parts).
+- **Roadmap:** a dedicated standalone Admin Web Console is planned as a separate project/package outside the core storage binary.
 
 ## License
 
