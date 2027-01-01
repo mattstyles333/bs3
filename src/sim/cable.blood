@@ -27,7 +27,7 @@ priv fn held(w: wire.Wire, me: u32, cut: Vec<(u32, u32)>, token: std.sys.Token) 
     cut.any({ c => (c.0 == far && c.1 == me) || (dialing && c.0 == me && c.1 == far) })
 }
 
-priv fn go_round(mut c: Cable, node: u32, now: base.Now, move mail: Vec<base.Mail>, cut: Vec<(u32, u32)>, tick: bool) -> Heard needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+priv fn go_round(mut c: Cable, node: u32, now: base.Now, move mail: Vec<base.Mail>, cut: Vec<(u32, u32)>, tick: bool) -> Heard needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.os.Libc } {
     let came = base.Out.new(base.at(node, .Observe))
     let events: Vec<std.sys.PollEvent> = []
     let busy = !mail.is_empty()
@@ -43,8 +43,8 @@ priv fn go_round(mut c: Cable, node: u32, now: base.Now, move mail: Vec<base.Mai
 
 priv fn take_out(s: Shared<Mutex<Plugs>>, node: u32) -> Option<Cable> { Shared.with_mutex(s) { mut r => r.all.remove(node) } }
 priv fn put_in(s: Shared<Mutex<Plugs>>, node: u32, move c: Cable) { Shared.with_mutex(s) { mut r => { r.all.insert(node, move c) } } }
-priv fn pull(s: Shared<Mutex<Plugs>>, node: u32) needs { std.sys.Net, std.sys.Poll } { if take_out(s, node) is .Some(c) { c.w.stop(mut c.poll) } }
-priv fn start_cable(node: u32, seed: Vec<u8>, door: wire.Door, state: base.Cluster) -> Cable needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { std.sys.IoError } {
+priv fn pull(s: Shared<Mutex<Plugs>>, node: u32) needs { std.sys.Net, std.sys.Poll, std.os.Libc } { if take_out(s, node) is .Some(c) { c.w.stop(mut c.poll) } }
+priv fn start_cable(node: u32, seed: Vec<u8>, door: wire.Door, state: base.Cluster) -> Cable needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.os.Libc } fails { std.sys.IoError } {
     let c = Cable { w: wire.Wire.new(wire.Config { listen: "${ip_of("$node")}:7000", trusted: false, seed: seed32(seed), release: RELEASE, level: control.LEVEL, door: door.clone() }, state), poll: std.sys.Poll.open()?, dead: false }
     c.w.start(mut c.poll)?
     c
@@ -52,7 +52,7 @@ priv fn start_cable(node: u32, seed: Vec<u8>, door: wire.Door, state: base.Clust
 
 priv fn set_clock(now: base.Now) needs { std.sim.ClockCtrl } { std.sim.ClockCtrl.set_mono(now.mono * 1000) }
 
-pub layer Cables.Live(): Cables needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sim.ClockCtrl, std.sim.NetCtrl, std.sim.TapeCtrl } {
+pub layer Cables.Live(): Cables needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sim.ClockCtrl, std.sim.NetCtrl, std.sim.TapeCtrl, std.os.Libc } {
     let s: Shared<Mutex<Plugs>> = Shared.new_mutex<Plugs>(Plugs { all: Map.new() })
     fn reset(seed: u64) {
         Shared.with_mutex(s) { mut r => { r.all = Map.new() } }

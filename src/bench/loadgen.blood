@@ -79,13 +79,13 @@ priv fn release_load_arg(move a: LoadWorkerArg) {
     std.sync.Shared.release_mutex(move a.acks)
 }
 
-priv fn loadgen_worker_entry(move a: LoadWorkerArg) needs { std.sys.Stdio, std.sys.Net, std.sys.Clock } {
+priv fn loadgen_worker_entry(move a: LoadWorkerArg) needs { std.sys.Stdio, std.sys.Net, std.sys.Clock, std.os.Libc } {
     loadgen_worker(a.w, a.cfg, a.order, a.next, a.phase, a.errs, a.not_ok, a.bad, a.noted, a.lat, a.acks)
     std.sync.Shared.with(a.done) { s => { let _ = s.fetch_add(1, .SeqCst) } }
     release_load_arg(move a)
 }
 
-priv fn loadgen_worker(w: u64, cfg: LoadCfg, order: view std.sync.Shared<Vec<u64>>, next: view std.sync.Shared<std.sync.Atomic<u64>>, phase: view std.sync.Shared<std.sync.Atomic<u64>>, errs: view std.sync.Shared<std.sync.Atomic<u64>>, not_ok: view std.sync.Shared<std.sync.Atomic<u64>>, bad: view std.sync.Shared<std.sync.Atomic<u64>>, noted: view std.sync.Shared<std.sync.Atomic<u64>>, lat: view std.sync.Shared<std.sync.Mutex<Vec<u64>>>, acks: view std.sync.Shared<std.sync.Mutex<Vec<u64>>>) needs { std.sys.Stdio, std.sys.Net, std.sys.Clock } {
+priv fn loadgen_worker(w: u64, cfg: LoadCfg, order: view std.sync.Shared<Vec<u64>>, next: view std.sync.Shared<std.sync.Atomic<u64>>, phase: view std.sync.Shared<std.sync.Atomic<u64>>, errs: view std.sync.Shared<std.sync.Atomic<u64>>, not_ok: view std.sync.Shared<std.sync.Atomic<u64>>, bad: view std.sync.Shared<std.sync.Atomic<u64>>, noted: view std.sync.Shared<std.sync.Atomic<u64>>, lat: view std.sync.Shared<std.sync.Mutex<Vec<u64>>>, acks: view std.sync.Shared<std.sync.Mutex<Vec<u64>>>) needs { std.sys.Stdio, std.sys.Net, std.sys.Clock, std.os.Libc } {
     let cl = Client.new(S3Auth { host: cfg.addr.clone(), access: cfg.access.clone(), secret: cfg.secret.clone(), aws_region: cfg.region_name.clone() }) catch {
         Prob { why } => {
             std.sync.Shared.with(errs) { s => { let _ = s.fetch_add(1, .SeqCst) } }
@@ -176,7 +176,7 @@ priv fn usage_snapshot(pids: str, disk: str) -> UsageSnap needs { std.sys.Fs } {
     UsageSnap { cpu, client: proc_cpu_seconds("self"), reads: d.reads, writes: d.writes, sector: d.sector, flushes: d.flushes }
 }
 
-pub fn loadgen_main(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Threads } {
+pub fn loadgen_main(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Threads, std.os.Libc } {
     if has_help(args) {
         out("usage: bench loadgen [flags]")
         out("  -addr 127.0.0.1:9000   server host:port")

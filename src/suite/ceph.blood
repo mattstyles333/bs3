@@ -193,7 +193,7 @@ fn outcomes(report: str) -> Map<str, (bool, str)> needs { std.sys.Fs } {
     out
 }
 
-fn ceph_run(server: Server, suite: str, repo: str, python: str, tests: Vec<str>, name: str, workers: u64, out: str) -> Map<str, (bool, str)> needs { std.sys.Host } fails { Failure } {
+fn ceph_run(server: Server, suite: str, repo: str, python: str, tests: Vec<str>, name: str, workers: u64, out: str) -> Map<str, (bool, str)> needs { std.sys.Host, std.os.Libc } fails { Failure } {
     let names = "$out/$name-tests.txt"
     let conf = "$out/$name.conf"
     let report = "$out/$name.jsonl"
@@ -246,7 +246,7 @@ fn sorted(list: Vec<str>) -> Vec<str> {
     dedup
 }
 
-pub fn run_s3(server: Server, servers: Servers, out: str, only: str, accept: bool, repo: str, cache: str) -> bool needs { std.sys.Host, std.sys.Threads } {
+pub fn run_s3(server: Server, servers: Servers, out: str, only: str, accept: bool, repo: str, cache: str) -> bool needs { std.sys.Host, std.sys.Threads, std.os.Libc } {
     let suite = match try ceph_suite(cache) {
         .Ok(s) => s,
         .Err(Failure { why }) => { say("s3: $why"); return false }
@@ -277,7 +277,7 @@ pub fn run_s3(server: Server, servers: Servers, out: str, only: str, accept: boo
     s3_runs(server, servers, suite, repo, python, chosen, out, accept)
 }
 
-fn s3_runs(server: Server, servers: Servers, suite: str, repo: str, python: str, chosen: Vec<(str, str)>, out: str, accept: bool) -> bool needs { std.sys.Host, std.sys.Threads } {
+fn s3_runs(server: Server, servers: Servers, suite: str, repo: str, python: str, chosen: Vec<(str, str)>, out: str, accept: bool) -> bool needs { std.sys.Host, std.sys.Threads, std.os.Libc } {
     let known_path = "$repo/tests/s3/known-failures.txt"
     let together: Vec<str> = []
     let alone: Vec<str> = []

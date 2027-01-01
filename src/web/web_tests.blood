@@ -52,7 +52,7 @@ priv fn Toy.push(mut _y: Toy, mut o: ToyOp, m: base.Mail, mut out: base.Out) {
     }
 }
 
-priv fn spin(mut w: Web, mut y: Toy, mut poll: std.sys.Poller, now: base.Now, tick: bool) needs { std.sys.Net, std.sys.Poll, Peers } fails { std.sys.IoError } {
+priv fn spin(mut w: Web, mut y: Toy, mut poll: std.sys.Poller, now: base.Now, tick: bool) needs { std.sys.Net, std.sys.Poll, Peers, std.os.Libc } fails { std.sys.IoError } {
     let me = base.at(0, .Http)
     let out = base.Out.new(me)
     let events: Vec<std.sys.PollEvent> = []
@@ -69,7 +69,7 @@ priv fn spin(mut w: Web, mut y: Toy, mut poll: std.sys.Poller, now: base.Now, ti
 
 priv struct Client { fd: i32, tx: std.bytes.Bytes, at: u64, rx: std.bytes.Bytes, ended: bool }
 
-priv fn Client.step(mut c: Client, most: u64) needs { std.sys.Net } {
+priv fn Client.step(mut c: Client, most: u64) needs { std.sys.Net, std.os.Libc } {
     let f = std.os.from_raw(c.fd)
     if c.at < c.tx.len() {
         let bit = std.bytes.Bytes.from_vec(std.slice.to_vec(c.tx.view_range(c.at, std.num.min(c.tx.len(), c.at + most))))
@@ -81,7 +81,7 @@ priv fn Client.step(mut c: Client, most: u64) needs { std.sys.Net } {
 }
 
 test "many clients over a bad network each get their own right answers" (seed: u64) {
-    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimNet, std.sim.SimPoll, Peers.Local } {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimNet, std.sim.SimPoll, Peers.Local, std.os.Libc } {
         std.sim.TapeCtrl.seed(seed)
         let poll = std.sys.Poll.open()?
         let w = Web.new(Config { addr: std.sys.SocketAddr.localhost(0) })?
@@ -165,7 +165,7 @@ priv fn summary(d: [u8]) -> str {
 }
 
 test "S3 hears when a client is reset, and its slot serves the next one" {
-    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimNet, std.sim.SimPoll, Peers.Local } {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimNet, std.sim.SimPoll, Peers.Local, std.os.Libc } {
         let poll = std.sys.Poll.open()?
         let w = Web.new(Config { addr: std.sys.SocketAddr.localhost(0), max_conns: 1, lane: 3 })?
         w.start(mut poll)?
@@ -206,7 +206,7 @@ test "S3 hears when a client is reset, and its slot serves the next one" {
 }
 
 test "when all places are taken, a new connection gets that of an idle one, then of an unfinished head, never of a request" {
-    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimNet, std.sim.SimPoll, Peers.Local } {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimNet, std.sim.SimPoll, Peers.Local, std.os.Libc } {
         let poll = std.sys.Poll.open()?
         let w = Web.new(Config { addr: std.sys.SocketAddr.localhost(0), max_conns: 4 })?
         w.start(mut poll)?
@@ -247,7 +247,7 @@ test "when all places are taken, a new connection gets that of an idle one, then
 }
 
 test "a connection that one gateway hands over is served by the other, and each counts only its own" {
-    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimNet, std.sim.SimPoll, Peers.Local } {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimNet, std.sim.SimPoll, Peers.Local, std.os.Libc } {
         let polls: [std.sys.Poller; 2] = [std.sys.Poll.open()?, std.sys.Poll.open()?]
         let webs: Vec<Web> = []
         for lane in [0u32, 1] { webs.push(Web.new(Config { addr: std.sys.SocketAddr.localhost(0), lane })?) }
@@ -293,7 +293,7 @@ layer std.sys.Net.Counted(move n: std.sync.Shared<std.sync.Mutex<u64>>): std.sys
 }
 
 test "an idle connection is looked at once a second" {
-    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimNet, std.sim.SimPoll, Peers.Local } {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimNet, std.sim.SimPoll, Peers.Local, std.os.Libc } {
         let reads = std.sync.Shared.new_mutex<u64>(0)
         defer std.sync.Shared.release_mutex(move reads)
         let poll = std.sys.Poll.open()?

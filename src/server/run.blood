@@ -62,7 +62,7 @@ pub fn Late.take(mut l: Late, room: u64, mut todo: Vec<base.Mail>) -> u64 {
     left
 }
 
-pub fn run_gateway(p: Post, seat: u64, mut poll: std.sys.Poller, mut w: web.Web, mut c: Gateway, addr: std.sys.SocketAddr) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, web.Peers, base.Drives } fails { std.sys.IoError } {
+pub fn run_gateway(p: Post, seat: u64, mut poll: std.sys.Poller, mut w: web.Web, mut c: Gateway, addr: std.sys.SocketAddr) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, web.Peers, base.Drives, std.os.Libc } fails { std.sys.IoError } {
     let http = base.at_lane(c.s3.me.node, .Http, c.s3.me.lane)
     let events: Vec<std.sys.PollEvent> = []
     let todo: Vec<base.Mail> = []
@@ -227,7 +227,7 @@ fn save_state(p: Post, dirs: [str], x: Saved, mut broken: Vec<(u32, str)>, mut f
     if kept == 0 && !dirs.is_empty() { match move last { .Some(e) => fail e, .None => fail std.sys.io(.Other { code: 5 }, dirs[0]) } }
 }
 
-pub fn run_links(p: Post, seat: u64, mut poll: std.sys.Poller, move w: wire.Wire) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError } {
+pub fn run_links(p: Post, seat: u64, mut poll: std.sys.Poller, move w: wire.Wire) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.os.Libc } fails { std.sys.IoError } {
     let events: Vec<std.sys.PollEvent> = []
     let todo: Vec<base.Mail> = []
     let next: u64 = 0

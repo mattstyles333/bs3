@@ -781,7 +781,7 @@ priv fn close_poll(mut p: std.sys.Poller) needs { std.sys.Poll } {
     }
 }
 
-priv fn Conn.drop(move c: Conn) needs { std.sys.Net, std.sys.Poll } {
+priv fn Conn.drop(move c: Conn) needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
     let Conn { fd, poll, used_ms: _ } = c
     let p = poll
     close_poll(mut p)
@@ -793,7 +793,7 @@ priv fn Conn.ready(mut c: Conn, ns: u64) -> bool needs { std.sys.Poll } fails { 
     std.sys.Poll.wait(mut c.poll, mut events, .Some(ns))? > 0
 }
 
-priv fn Conn.more(mut c: Conn, mut into: std.bytes.Bytes, max: u64, deadline_ms: u64) -> u64 needs { bs3blk.BootClock, std.sys.Net, std.sys.Poll } fails { Broken } {
+priv fn Conn.more(mut c: Conn, mut into: std.bytes.Bytes, max: u64, deadline_ms: u64) -> u64 needs { bs3blk.BootClock, std.sys.Net, std.sys.Poll, std.os.Libc } fails { Broken } {
     loop {
         let _ = rem_budget(deadline_ms)?
         let f = std.os.from_raw(c.fd)
@@ -826,7 +826,7 @@ priv fn Conn.drained(mut c: Conn, timeout_ms: u64) -> () needs { std.sys.Poll } 
     if !ready { fail Broken { why: "send timed out", early: false } }
 }
 
-priv fn Conn.send(mut c: Conn, head: [u8], body: [u8], deadline_ms: u64) -> () needs { bs3blk.BootClock, std.sys.Net, std.sys.Poll } fails { Broken } {
+priv fn Conn.send(mut c: Conn, head: [u8], body: [u8], deadline_ms: u64) -> () needs { bs3blk.BootClock, std.sys.Net, std.sys.Poll, std.os.Libc } fails { Broken } {
     let total = head.len() + body.len()
     let at: u64 = 0
     while at < total {
@@ -992,7 +992,7 @@ priv fn parse_status(tok: str) -> u32 fails { Broken } {
 }
 
 /// One line of a chunked body, without its ending CRLF.
-priv fn chunk_line(mut c: Conn, mut rest: std.bytes.Bytes, deadline_ms: u64) -> str needs { bs3blk.BootClock, std.sys.Net, std.sys.Poll } fails { Broken } {
+priv fn chunk_line(mut c: Conn, mut rest: std.bytes.Bytes, deadline_ms: u64) -> str needs { bs3blk.BootClock, std.sys.Net, std.sys.Poll, std.os.Libc } fails { Broken } {
     loop {
         let b = rest.view_of()
         let i: u64 = 0
@@ -1012,7 +1012,7 @@ priv fn chunk_line(mut c: Conn, mut rest: std.bytes.Bytes, deadline_ms: u64) -> 
     }
 }
 
-priv fn read_chunked(mut c: Conn, mut rest: std.bytes.Bytes, deadline_ms: u64) -> Vec<u8> needs { bs3blk.BootClock, std.sys.Net, std.sys.Poll } fails { Broken } {
+priv fn read_chunked(mut c: Conn, mut rest: std.bytes.Bytes, deadline_ms: u64) -> Vec<u8> needs { bs3blk.BootClock, std.sys.Net, std.sys.Poll, std.os.Libc } fails { Broken } {
     let out: Vec<u8> = []
     loop {
         let size_line = chunk_line(mut c, mut rest, deadline_ms)?
@@ -1113,7 +1113,7 @@ priv fn raw_etag_headers_ok(raw: [u8]) -> bool {
 
 /// Sends one request on `c` and reads its reply, bounded by `deadline_ms`.
 /// The bool says whether the connection can be kept for another request.
-priv fn exchange(mut c: Conn, request: [u8], body: [u8], head_only: bool, deadline_ms: u64) -> (base.HttpReply, bool) needs { bs3blk.BootClock, std.sys.Net, std.sys.Poll } fails { Broken } {
+priv fn exchange(mut c: Conn, request: [u8], body: [u8], head_only: bool, deadline_ms: u64) -> (base.HttpReply, bool) needs { bs3blk.BootClock, std.sys.Net, std.sys.Poll, std.os.Libc } fails { Broken } {
     try { c.send(request, body, deadline_ms)? } catch {
         Broken { why, .. } => fail Broken { why, early: true }
     }
@@ -1291,7 +1291,7 @@ priv fn has_header(headers: Vec<(str, str)>, name: str) -> bool {
     false
 }
 
-priv fn pop_idle(pool: std.sync.Mutex<Pool>, key: str) -> Option<Conn> needs { std.sys.Net, std.sys.Poll } {
+priv fn pop_idle(pool: std.sync.Mutex<Pool>, key: str) -> Option<Conn> needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
     pool.with { mut p =>
         let got: Option<Conn> = .None
         if p.idle.index_of_str_opt(key) is .Some(idx) {
@@ -1308,7 +1308,7 @@ priv fn pop_idle(pool: std.sync.Mutex<Pool>, key: str) -> Option<Conn> needs { s
     }
 }
 
-priv fn return_idle(pool: std.sync.Mutex<Pool>, key: str, move conn: Conn) -> Option<Conn> needs { std.sys.Net, std.sys.Poll } {
+priv fn return_idle(pool: std.sync.Mutex<Pool>, key: str, move conn: Conn) -> Option<Conn> needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
     pool.with { mut p =>
         let out: Option<Conn> = .None
         match p.idle.index_of_str_opt(key) {
@@ -1349,7 +1349,7 @@ priv fn return_idle(pool: std.sync.Mutex<Pool>, key: str, move conn: Conn) -> Op
 }
 
 /// An idle connection that is still quiet, newest first. A readable one was closed by the server.
-priv fn take_idle_pool(pool: std.sync.Mutex<Pool>, key: str, now: u64) -> Option<Conn> needs { std.sys.Net, std.sys.Poll } {
+priv fn take_idle_pool(pool: std.sync.Mutex<Pool>, key: str, now: u64) -> Option<Conn> needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
     loop {
         let .Some(conn) = pop_idle(pool, key) else { return .None }
         let stale = now > conn.used_ms + IDLE_FOR_MS || (conn.ready(0) catch { std.sys.IoError { .. } => true })
@@ -1473,7 +1473,7 @@ priv fn resolve_bounded(host: str, port: u16, deadline_ms: u64) -> std.sys.Socke
 }
 
 /// Drops idle raw connections, cached addresses, and returns any DNS helper thread handles.
-priv fn Pool.close_idle(move p: Pool) -> Vec<std.sys.Thread<()>> needs { std.sys.Net, std.sys.Poll } {
+priv fn Pool.close_idle(move p: Pool) -> Vec<std.sys.Thread<()>> needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
     let Pool { idle, addrs, dns_threads } = move p
     let keys = idle.keys()
     for k in keys {
@@ -1486,7 +1486,7 @@ priv fn Pool.close_idle(move p: Pool) -> Vec<std.sys.Thread<()>> needs { std.sys
     dns_threads
 }
 
-priv fn close_bounded(move pool: std.sync.Mutex<Pool>, move inflight: std.sync.Shared<std.sync.Atomic<u64>>, move pending: std.sync.Shared<std.sync.Atomic<u64>>) needs { std.sys.Net, std.sys.Poll } {
+priv fn close_bounded(move pool: std.sync.Mutex<Pool>, move inflight: std.sync.Shared<std.sync.Atomic<u64>>, move pending: std.sync.Shared<std.sync.Atomic<u64>>) needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
     let p = std.sync.Mutex.into_inner(move pool)
     let helpers = p.close_idle()
     helpers.drain_with { move t => { let _ = std.sys.Thread.join(move t) } }
@@ -1519,12 +1519,12 @@ pub fn BoundedPool.clone_handle(p: BoundedPool) -> BoundedPool {
     }
 }
 
-priv fn pool_drop_inner(move p: Pool) needs { std.sys.Net, std.sys.Poll } {
+priv fn pool_drop_inner(move p: Pool) needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
     let helpers = p.close_idle()
     helpers.drain_with { move t => { let _ = std.sys.Thread.join(move t) } }
 }
 
-pub fn BoundedPool.close(move p: BoundedPool) needs { std.sys.Net, std.sys.Poll } {
+pub fn BoundedPool.close(move p: BoundedPool) needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
     let BoundedPool { pool, inflight, pending } = move p
     std.sync.Shared.release_mutex_with(move pool, { move inner => pool_drop_inner(move inner) })
     std.sync.Shared.release_atomic(move pending)
@@ -1534,7 +1534,7 @@ pub fn BoundedPool.close(move p: BoundedPool) needs { std.sys.Net, std.sys.Poll 
 const SLOT_POOL_BASE: u32 = 16
 const SLOT_SHARDS: u64 = 8
 
-priv fn clear_pool_slots() needs { std.sys.Net, std.sys.Poll, std.sys.Clock, bs3blk.BlkSlots } {
+priv fn clear_pool_slots() needs { std.sys.Net, std.sys.Poll, std.sys.Clock, bs3blk.BlkSlots, std.os.Libc } {
     let raws: Vec<u64> = Vec.with_capacity(SLOT_SHARDS)
     let i: u64 = 0
     while i < SLOT_SHARDS {
@@ -1562,7 +1562,7 @@ priv fn clear_pool_slots() needs { std.sys.Net, std.sys.Poll, std.sys.Clock, bs3
 }
 
 /// Publishes 8 cloned handles of `p` in the process-wide atomic slot table.
-pub fn BoundedPool.box_handle(p: BoundedPool) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, bs3blk.BlkSlots } {
+pub fn BoundedPool.box_handle(p: BoundedPool) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, bs3blk.BlkSlots, std.os.Libc } {
     let key = std.hot.box_key<BoundedPool>()
     let i: u64 = 0
     while i < SLOT_SHARDS {
@@ -1581,7 +1581,7 @@ pub fn BoundedPool.box_handle(p: BoundedPool) -> bool needs { std.sys.Net, std.s
 }
 
 /// Takes every published hot-box handle back and releases its cloned pool handle.
-pub fn BoundedPool.unbox_close() needs { std.sys.Net, std.sys.Poll, std.sys.Clock, bs3blk.BlkSlots } {
+pub fn BoundedPool.unbox_close() needs { std.sys.Net, std.sys.Poll, std.sys.Clock, bs3blk.BlkSlots, std.os.Libc } {
     clear_pool_slots()
 }
 
@@ -1623,7 +1623,7 @@ pub fn BoundedPool.call(p: BoundedPool, c: base.HttpCall) -> base.HttpReply need
     outbound_call_shared(p, c)?
 }
 
-priv fn pop_idle_shared(pool: std.sync.Shared<std.sync.Mutex<Pool>>, key: str) -> Option<Conn> needs { std.sys.Net, std.sys.Poll } {
+priv fn pop_idle_shared(pool: std.sync.Shared<std.sync.Mutex<Pool>>, key: str) -> Option<Conn> needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
     std.sync.Shared.with_mutex(pool) { mut p =>
         let got: Option<Conn> = .None
         if p.idle.index_of_str_opt(key) is .Some(idx) {
@@ -1640,7 +1640,7 @@ priv fn pop_idle_shared(pool: std.sync.Shared<std.sync.Mutex<Pool>>, key: str) -
     }
 }
 
-priv fn return_idle_shared(pool: std.sync.Shared<std.sync.Mutex<Pool>>, key: str, move conn: Conn) -> Option<Conn> needs { std.sys.Net, std.sys.Poll } {
+priv fn return_idle_shared(pool: std.sync.Shared<std.sync.Mutex<Pool>>, key: str, move conn: Conn) -> Option<Conn> needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
     std.sync.Shared.with_mutex(pool) { mut p =>
         let out: Option<Conn> = .None
         match p.idle.index_of_str_opt(key) {
@@ -1680,7 +1680,7 @@ priv fn return_idle_shared(pool: std.sync.Shared<std.sync.Mutex<Pool>>, key: str
     }
 }
 
-priv fn take_idle_shared(pool: std.sync.Shared<std.sync.Mutex<Pool>>, key: str, now: u64) -> Option<Conn> needs { std.sys.Net, std.sys.Poll } {
+priv fn take_idle_shared(pool: std.sync.Shared<std.sync.Mutex<Pool>>, key: str, now: u64) -> Option<Conn> needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
     loop {
         let .Some(conn) = pop_idle_shared(pool, key) else { return .None }
         let stale = now > conn.used_ms + IDLE_FOR_MS || (conn.ready(0) catch { std.sys.IoError { .. } => true })
@@ -1722,7 +1722,7 @@ pub shareable service PoolState {
     fn share_inflight() -> std.sync.Shared<std.sync.Atomic<u64>>
 }
 
-pub layer PoolState.Live: PoolState needs { std.sys.Net, std.sys.Poll } {
+pub layer PoolState.Live: PoolState needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
     let pool: std.sync.Mutex<Pool> = std.sync.Mutex.new(Pool { idle: Map.new(), addrs: Map.new(), dns_threads: Vec.new_linear<std.sys.Thread<()>>() })
     let inflight: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(0)
     let pending: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(0)
@@ -1853,7 +1853,7 @@ priv layer PinnedLookup(ip: str): http.HostLookup {
     }
 }
 
-priv fn call_https(c: base.HttpCall, deadline_ms: u64) -> base.HttpReply needs { bs3blk.BootClock, BoundedDns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, tls.Tls, PoolState } fails { base.Unreachable } {
+priv fn call_https(c: base.HttpCall, deadline_ms: u64) -> base.HttpReply needs { bs3blk.BootClock, BoundedDns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, tls.Tls, PoolState, std.os.Libc } fails { base.Unreachable } {
     let t = try { target(c.url)? } catch {
         Broken { why, .. } => fail base.Unreachable { why },
     }
@@ -2134,7 +2134,7 @@ priv fn pooled_shared(p: BoundedPool, c: base.HttpCall, deadline_ms: u64) -> bas
     }
 }
 
-priv fn call_https_shared(p: BoundedPool, c: base.HttpCall, deadline_ms: u64) -> base.HttpReply needs { bs3blk.BootClock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, tls.Tls, std.sys.Threads } fails { base.Unreachable } {
+priv fn call_https_shared(p: BoundedPool, c: base.HttpCall, deadline_ms: u64) -> base.HttpReply needs { bs3blk.BootClock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, tls.Tls, std.sys.Threads, std.os.Libc } fails { base.Unreachable } {
     let t = try { target(c.url)? } catch {
         Broken { why, .. } => fail base.Unreachable { why },
     }

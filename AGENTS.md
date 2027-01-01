@@ -14,7 +14,7 @@ S3-compatible object store plus a built-in FUSE mount, in one Blood binary. Apac
 - `base` shared types and messages; `fake`, `sim`, `crash` test harnesses.
 - `deploy/` images, Caddy, Compose, systemd, Kubernetes. `tests/` S3 and client tests.
 
-## Checks (Blood 0.0.28, do not upgrade without a plan)
+## Checks (Blood 0.0.30, do not upgrade without a plan)
 - Fast: `deploy/check-quick.sh` (`blood check` + `blood lint` + `bandage`; errors fail, old warnings don't). Pre-push via prek.
 - Bandage `v0.3.0`: `bandage .` (tuned in `bandage.toml`; `bandage trace --cut <sym>` checks dead code before removing it; `bandage lint --fix --dry-run .` previews safe lint fixes).
 - Release: `./check.sh` (all tests and build). CI (`.github/workflows/ci.yml`) checks and builds.

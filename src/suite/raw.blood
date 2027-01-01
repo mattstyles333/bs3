@@ -296,13 +296,13 @@ struct Conn {
     closed: bool
 }
 
-fn close_conn(move c: Conn) needs { std.sys.Net, std.sys.Poll } {
+fn close_conn(move c: Conn) needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
     let _ = try std.sys.Poll.deregister(mut c.poll, c.fd)
     let _ = try std.sys.Poll.close(mut c.poll)
     std.sys.Net.close_quiet(std.os.from_raw(c.fd))
 }
 
-fn dial_conn(url: str, timeout_s: u64) -> Option<Conn> needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+fn dial_conn(url: str, timeout_s: u64) -> Option<Conn> needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.os.Libc } {
     let p = parse_url(url)
     let addr = try { std.sys.SocketAddr.parse_ip(p.host, p.port)? } catch { std.Malformed { .. } => return .None }
     let fd = try { std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: timeout_s.to_i64(), nsec: 0 }))? } catch { std.sys.IoError { .. } => return .None }
@@ -312,13 +312,13 @@ fn dial_conn(url: str, timeout_s: u64) -> Option<Conn> needs { std.sys.Clock, st
     .Some(Conn { fd: raw, poll, buf: std.bytes.Bytes.new(), timeout_ns: timeout_s * 1_000_000_000, closed: false })
 }
 
-fn set_nonblock(c: Conn) needs { std.sys.Net } {
+fn set_nonblock(c: Conn) needs { std.sys.Net, std.os.Libc } {
     let f = std.os.from_raw(c.fd)
     let _ = try std.sys.Net.set_nonblocking(f, true)
     let _ = std.os.into_raw(move f)
 }
 
-fn send_all_conn(c: Conn, data: [u8]) -> bool needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+fn send_all_conn(c: Conn, data: [u8]) -> bool needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.os.Libc } {
     let f = std.os.from_raw(c.fd)
     let ok = (try std.sys.Net.send(f, data)).is_ok()
     let _ = std.os.into_raw(move f)
@@ -327,7 +327,7 @@ fn send_all_conn(c: Conn, data: [u8]) -> bool needs { std.sys.Clock, std.sys.Net
 
 /// Waits up to timeout for readable data, appending to `buf`.
 /// Returns .Some(n) for bytes read, .Some(0) at end of stream, .None on timeout/error.
-fn pump(mut c: Conn) -> Option<u64> needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+fn pump(mut c: Conn) -> Option<u64> needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.os.Libc } {
     if c.closed { return .Some(0) }
     let events: Vec<std.sys.PollEvent> = []
     let waited = try { std.sys.Poll.wait(mut c.poll, mut events, .Some(c.timeout_ns))? } catch { std.sys.IoError { .. } => return .None }
@@ -346,7 +346,7 @@ fn pump(mut c: Conn) -> Option<u64> needs { std.sys.Clock, std.sys.Net, std.sys.
     .Some(n)
 }
 
-fn ensure(mut c: Conn, want: u64) -> bool needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+fn ensure(mut c: Conn, want: u64) -> bool needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.os.Libc } {
     while c.buf.len() < want {
         let got = pump(mut c) ?? return false
         if got == 0 { return false }
@@ -355,7 +355,7 @@ fn ensure(mut c: Conn, want: u64) -> bool needs { std.sys.Clock, std.sys.Net, st
     true
 }
 
-fn read_line(mut c: Conn) -> Option<Vec<u8>> needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+fn read_line(mut c: Conn) -> Option<Vec<u8>> needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.os.Libc } {
     let limit: u64 = 1024 * 1024
     loop {
         let view = c.buf.view_of()
@@ -373,7 +373,7 @@ fn read_line(mut c: Conn) -> Option<Vec<u8>> needs { std.sys.Clock, std.sys.Net,
     }
 }
 
-fn read_n(mut c: Conn, n: u64) -> Vec<u8> needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+fn read_n(mut c: Conn, n: u64) -> Vec<u8> needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.os.Libc } {
     let _ = ensure(mut c, n)
     let have = std.num.min(n, c.buf.len())
     let out = c.buf.view_of()[..have].to_vec()
@@ -381,7 +381,7 @@ fn read_n(mut c: Conn, n: u64) -> Vec<u8> needs { std.sys.Clock, std.sys.Net, st
     out
 }
 
-fn read_rest(mut c: Conn) -> Vec<u8> needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+fn read_rest(mut c: Conn) -> Vec<u8> needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.os.Libc } {
     loop {
         let view = c.buf.view_of()
         if view.len() > 0 { break }
@@ -422,7 +422,7 @@ fn parse_hex(s: str) -> Option<u64> {
     .Some(n)
 }
 
-fn read_answer(mut c: Conn, method: str) -> Option<Answer> needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+fn read_answer(mut c: Conn, method: str) -> Option<Answer> needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.os.Libc } {
     let status_line = read_line(mut c)?;
     let status = parse_status(status_line)
     if status == 0 { return .None }
@@ -476,7 +476,7 @@ fn read_answer(mut c: Conn, method: str) -> Option<Answer> needs { std.sys.Clock
     .Some(Answer { status, headers: move headers_view, body })
 }
 
-pub fn raw_bytes(url: str, data: [u8], answers: u64 = 1, method: str = "GET", timeout: u64 = 10) -> Vec<Answer> needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+pub fn raw_bytes(url: str, data: [u8], answers: u64 = 1, method: str = "GET", timeout: u64 = 10) -> Vec<Answer> needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.os.Libc } {
     let out: Vec<Answer> = []
     let .Some(c) = dial_conn(url, timeout) else { return out }
     let sent = send_all_conn(c, data)
@@ -490,7 +490,7 @@ pub fn raw_bytes(url: str, data: [u8], answers: u64 = 1, method: str = "GET", ti
     out
 }
 
-pub fn first_chunk(url: str, data: [u8], timeout: u64 = 5) -> Vec<u8> needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+pub fn first_chunk(url: str, data: [u8], timeout: u64 = 5) -> Vec<u8> needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.os.Libc } {
     let out: Vec<u8> = []
     let .Some(c) = dial_conn(url, timeout) else { return out }
     if !send_all_conn(c, data) { close_conn(move c); return out }
@@ -502,7 +502,7 @@ pub fn first_chunk(url: str, data: [u8], timeout: u64 = 5) -> Vec<u8> needs { st
     got
 }
 
-pub fn send(method: str, url: str, target: str, headers: Vec<(str, str)> = [], body: Vec<u8> = []) -> Answer needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+pub fn send(method: str, url: str, target: str, headers: Vec<(str, str)> = [], body: Vec<u8> = []) -> Answer needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.os.Libc } {
     let p = parse_url(url)
     let h: Vec<(str, str)> = []
     for x in headers { h.push((std.text.ascii_lower_str(x.0), x.1.clone())) }
@@ -525,12 +525,12 @@ pub fn send(method: str, url: str, target: str, headers: Vec<(str, str)> = [], b
     got[0].clone()
 }
 
-pub fn signed_at(method: str, url: str, target: str, key: Key, headers: Vec<(str, str)> = [], body: Vec<u8> = [], extra: Vec<(str, str)> = [], at: i64 = 0) -> Answer needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+pub fn signed_at(method: str, url: str, target: str, key: Key, headers: Vec<(str, str)> = [], body: Vec<u8> = [], extra: Vec<(str, str)> = [], at: i64 = 0) -> Answer needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.os.Libc } {
     let h = sign(method, url, target, key, headers, sha256_hex(body), at)
     send(method, url, target, merge_headers(h, extra), body)
 }
 
-pub fn signed(method: str, url: str, target: str, key: Key, headers: Vec<(str, str)> = [], body: Vec<u8> = [], extra: Vec<(str, str)> = []) -> Answer needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+pub fn signed(method: str, url: str, target: str, key: Key, headers: Vec<(str, str)> = [], body: Vec<u8> = [], extra: Vec<(str, str)> = []) -> Answer needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.os.Libc } {
     signed_at(method, url, target, key, headers, body, extra, 0)
 }
 

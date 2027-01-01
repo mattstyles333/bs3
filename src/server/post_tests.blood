@@ -94,7 +94,7 @@ priv fn hear(post: Post, seat: u64, polls: std.sync.Channel<std.sys.Poller>, hea
 }
 
 test "mail arrives once, in order and in time, however two senders and a sleeping owner meet" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
         let seats = Seats { node: 0, gates: 1, blobs_at_gates: true, disks: [1], linked: false }
         let seat = seats.reader(0, 0)
         let polls = std.sync.Channel.new<std.sys.Poller>(seats.count())
@@ -136,7 +136,7 @@ priv fn answers(post: Post) -> Vec<u64> needs { std.sys.Clock } {
 priv fn note_ids(into: std.sync.Mutex<Vec<u64>>, ids: Vec<u64>) { into.with { mut x => x.append_move(ids.clone()) } }
 
 test "a client's read goes before the background reads that came earlier" {
-    provide { std.sys.Host, std.tasks.PoolTasks, fake.Drives.Memory, LogStore.None } {
+    provide { std.sys.Host, std.tasks.PoolTasks, fake.Drives.Memory, LogStore.None, std.os.Libc } {
         let seats = Seats { node: 0, gates: 1, blobs_at_gates: true, disks: [1], linked: false }
         let seat = seats.reader(0, 0)
         let polls = std.sync.Channel.new<std.sys.Poller>(seats.count())
@@ -154,7 +154,7 @@ test "a client's read goes before the background reads that came earlier" {
 }
 
 test "no read waits while a reader of its disk sleeps, and all other mail goes to its one seat" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let seats = Seats { node: 0, gates: 1, blobs_at_gates: true, disks: [1, 2], linked: false }
         let polls = std.sync.Channel.new<std.sys.Poller>(seats.count())
         let reader = seats.reader(0, 0)
@@ -198,7 +198,7 @@ test "no read waits while a reader of its disk sleeps, and all other mail goes t
 }
 
 test "a new connection goes to a gateway with the fewest, once, and what is left over is closed" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let door = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { reuse_port: false, backlog: 8 })?
         defer std.sys.Net.close_quiet(move door)
         let client = std.sys.Net.connect(std.sys.SocketAddr.localhost(std.sys.Net.local_port(door)?), .None)?
@@ -252,7 +252,7 @@ priv fn save_twice(post: Post, dirs: [str], x: Saved) -> bool needs { std.sys.Cl
 }
 
 test "a disk that never answers holds up the cluster state once, for a moment" {
-    provide { std.sys.Host, std.tasks.PoolTasks, fake.Drives.Memory, LogStore.None } {
+    provide { std.sys.Host, std.tasks.PoolTasks, fake.Drives.Memory, LogStore.None, std.os.Libc } {
         let base_dir = "/tmp/s0-state-${std.bytes.load_u64_le(std.sys.Random.bytes(8)?, 0)}"
         let dirs: Vec<str> = ["$base_dir/a", "$base_dir/b"]
         for d in dirs { std.sys.Fs.make_dir_all(d)? }
@@ -277,7 +277,7 @@ test "a disk that never answers holds up the cluster state once, for a moment" {
 }
 
 test "a disk whose writes hang stops to look well, and one without work gets a small write" {
-    provide { std.sys.Host, std.tasks.PoolTasks, fake.Drives.Memory, LogStore.None } {
+    provide { std.sys.Host, std.tasks.PoolTasks, fake.Drives.Memory, LogStore.None, std.os.Libc } {
         let dir = "/tmp/s0-probe-${std.bytes.load_u64_le(std.sys.Random.bytes(8)?, 0)}"
         std.sys.Fs.make_dir_all(dir)?
         let seats = Seats { node: 0, gates: 1, blobs_at_gates: true, disks: [1], linked: false }

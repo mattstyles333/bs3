@@ -15,7 +15,7 @@ mkdir -p "$out/image/licenses" "$out/$name"
 
 bin="${BS3_BIN:-${S0_BIN:-}}"
 if [ -n "$bin" ]; then cp "$bin" "$out/image/bs3"
-# --release and --opt 3 are Blood 0.0.28's defaults (same bytes without them). Full LTO was measured: more than twice
+# --release and --opt 3 are Blood 0.0.30's defaults (same bytes without them). Full LTO was measured: more than twice
 # the build time of thin, a slightly larger binary and no clear throughput gain.
 # PGO is not wired in: on 0.0.24, `--pgo generate=DIR` needs clang's libclang_rt.profile and llvm-profdata. The
 # steps, not yet run end to end: build with `--pgo generate=DIR`, run a load, stop the server, then

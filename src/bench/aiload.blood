@@ -249,7 +249,7 @@ priv fn status_err(head: RespHead, body: [u8], method: str, path: str) -> str {
     "$method $path: status ${head.status} $text"
 }
 
-priv fn ai_get(mut c: Client, o: Op, pattern: [u8]) -> ExecOut needs { std.sys.Net, std.sys.Clock } {
+priv fn ai_get(mut c: Client, o: Op, pattern: [u8]) -> ExecOut needs { std.sys.Net, std.sys.Clock, std.os.Libc } {
     let whole = o.off == 0 && !o.key.starts_with("models/") && !o.key.starts_with("ckpt/")
     let range: Option<(u64, u64)> = if whole { .None } else { .Some((o.off.to_u64(), (o.off + o.len - 1).to_u64())) }
     let path = "/aibench/${o.key}"
@@ -289,7 +289,7 @@ priv fn ai_get(mut c: Client, o: Op, pattern: [u8]) -> ExecOut needs { std.sys.N
     out
 }
 
-priv fn ai_put(mut c: Client, o: Op, pattern: [u8]) -> ExecOut needs { std.sys.Net, std.sys.Clock } {
+priv fn ai_put(mut c: Client, o: Op, pattern: [u8]) -> ExecOut needs { std.sys.Net, std.sys.Clock, std.os.Libc } {
     let path = "/aibench/${o.key}"
     let head = client_put_pattern(mut c, path, "", pattern, o.key, o.off.to_u64(), o.len.to_u64()) catch {
         Prob { why } => return exec_err(why),
@@ -302,7 +302,7 @@ priv fn ai_put(mut c: Client, o: Op, pattern: [u8]) -> ExecOut needs { std.sys.N
     exec_ok(o.len.to_u64())
 }
 
-priv fn ai_multipart(mut c: Client, o: Op, pattern: [u8]) -> ExecOut needs { std.sys.Net, std.sys.Clock } {
+priv fn ai_multipart(mut c: Client, o: Op, pattern: [u8]) -> ExecOut needs { std.sys.Net, std.sys.Clock, std.os.Libc } {
     let path = "/aibench/${o.key}"
     let init = client_do(mut c, "POST", path, "uploads=", [], false) catch {
         Prob { why } => return exec_err(why),
@@ -345,7 +345,7 @@ priv fn ai_multipart(mut c: Client, o: Op, pattern: [u8]) -> ExecOut needs { std
     exec_ok(o.len.to_u64())
 }
 
-priv fn ai_list(mut c: Client, o: Op) -> ExecOut needs { std.sys.Net, std.sys.Clock } {
+priv fn ai_list(mut c: Client, o: Op) -> ExecOut needs { std.sys.Net, std.sys.Clock, std.os.Libc } {
     let got: u64 = 0
     let token: str = ""
     loop {
@@ -366,7 +366,7 @@ priv fn ai_list(mut c: Client, o: Op) -> ExecOut needs { std.sys.Net, std.sys.Cl
     exec_ok(0)
 }
 
-priv fn exec_op(mut c: Client, o: Op, pattern: [u8]) -> ExecOut needs { std.sys.Net, std.sys.Clock } {
+priv fn exec_op(mut c: Client, o: Op, pattern: [u8]) -> ExecOut needs { std.sys.Net, std.sys.Clock, std.os.Libc } {
     if o.verb == "GET" { return ai_get(mut c, o, pattern) }
     if o.verb == "PUT" { return ai_put(mut c, o, pattern) }
     if o.verb == "MPUT" { return ai_multipart(mut c, o, pattern) }
@@ -382,14 +382,14 @@ priv struct ReplayLaneArg {
     sink: std.sync.Shared<std.sync.Mutex<Vec<Sample>>>
 }
 
-priv fn replay_lane_entry(move a: ReplayLaneArg) needs { std.sys.Net, std.sys.Clock } {
+priv fn replay_lane_entry(move a: ReplayLaneArg) needs { std.sys.Net, std.sys.Clock, std.os.Libc } {
     let pat = std.sync.Shared.with(a.pattern) { p => p.clone() }
     replay_lane(a.ops, a.begin_ns, a.cfg, pat, a.sink)
     std.sync.Shared.release(move a.pattern)
     std.sync.Shared.release_mutex(move a.sink)
 }
 
-priv fn replay_lane(ops: [Op], begin_ns: u64, cfg: AiCfg, pattern: [u8], sink: view std.sync.Shared<std.sync.Mutex<Vec<Sample>>>) needs { std.sys.Net, std.sys.Clock } {
+priv fn replay_lane(ops: [Op], begin_ns: u64, cfg: AiCfg, pattern: [u8], sink: view std.sync.Shared<std.sync.Mutex<Vec<Sample>>>) needs { std.sys.Net, std.sys.Clock, std.os.Libc } {
     let cl = Client.new(S3Auth { host: cfg.host.clone(), access: cfg.access.clone(), secret: cfg.secret.clone(), aws_region: "us-east-1" }) catch {
         Prob { why } => {
             let mine: Vec<Sample> = []
@@ -491,7 +491,7 @@ pub fn summarize(samples: [Sample]) -> PhaseResult {
     PhaseResult { ops, errors, mismatches, seconds, mbps, ops_per_s, p50, p99, max_ms, ttfb50: t50, ttfb99: t99, bg_seconds, bg_mbps, first_error }
 }
 
-priv fn evict_tree(path: str) needs { std.sys.Fs, Advise } {
+priv fn evict_tree(path: str) needs { std.sys.Fs, Advise, std.os.Libc } {
     let entries = std.sys.Fs.list(path) catch { std.sys.IoError { .. } => return }
     for e in entries {
         let child = join_path(path, e.name)
@@ -508,7 +508,7 @@ priv fn evict_tree(path: str) needs { std.sys.Fs, Advise } {
     }
 }
 
-priv fn settle(evict_dir: str, no_drop: bool) -> f64 needs { std.sys.Fs, std.sys.Clock, Advise } {
+priv fn settle(evict_dir: str, no_drop: bool) -> f64 needs { std.sys.Fs, std.sys.Clock, Advise, std.os.Libc } {
     if no_drop { return 0.0 }
     if !evict_dir.is_empty() {
         let t0 = now_ns()
@@ -518,7 +518,7 @@ priv fn settle(evict_dir: str, no_drop: bool) -> f64 needs { std.sys.Fs, std.sys
     drop_caches()
 }
 
-priv fn replay_phase(cfg: AiCfg, ops: [Op], pattern: [u8]) -> Vec<Sample> needs { std.sys.Net, std.sys.Clock, std.sys.Threads } {
+priv fn replay_phase(cfg: AiCfg, ops: [Op], pattern: [u8]) -> Vec<Sample> needs { std.sys.Net, std.sys.Clock, std.sys.Threads, std.os.Libc } {
     let lanes: Vec<(i64, Vec<Op>)> = []
     for o in ops {
         let at: i64 = -1
@@ -597,7 +597,7 @@ priv fn aiload_usage(sub: str) needs { std.sys.Stdio } {
     out("  -addr 127.0.0.1:9900   null: listen address")
 }
 
-pub fn aiload_main(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Threads, Advise } {
+pub fn aiload_main(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Threads, Advise, std.os.Libc } {
     if args.is_empty() {
         aiload_usage("")
         return 2
@@ -664,7 +664,7 @@ pub fn aiload_main(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys
     return replay_all(cfg, traces_dir, pattern, names, system, run, pid.to_i64(), out_file, evict_dir, no_drop)
 }
 
-priv fn replay_all(cfg: AiCfg, traces_dir: str, pattern: [u8], names: [str], system: str, run: i64, pid_num: i64, out_file: str, evict_dir: str, no_drop: bool) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Threads, Advise } {
+priv fn replay_all(cfg: AiCfg, traces_dir: str, pattern: [u8], names: [str], system: str, run: i64, pid_num: i64, out_file: str, evict_dir: str, no_drop: bool) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Threads, Advise, std.os.Libc } {
     let pid_text = "$pid_num"
     for name in names {
         let path = join_path(traces_dir, "$name.tsv")
@@ -717,7 +717,7 @@ priv fn replay_all(cfg: AiCfg, traces_dir: str, pattern: [u8], names: [str], sys
     0
 }
 
-priv fn read_head_text(mut c: HttpConn) -> Option<str> needs { std.sys.Net } {
+priv fn read_head_text(mut c: HttpConn) -> Option<str> needs { std.sys.Net, std.os.Libc } {
     let end: u64 = 0
     loop {
         if find_head_end(c.buf.view_of()) is .Some(at) { end = at; break }
@@ -730,7 +730,7 @@ priv fn read_head_text(mut c: HttpConn) -> Option<str> needs { std.sys.Net } {
     .Some(text)
 }
 
-priv fn send_text(mut c: HttpConn, head: str, body: [u8]) needs { std.sys.Net } {
+priv fn send_text(mut c: HttpConn, head: str, body: [u8]) needs { std.sys.Net, std.os.Libc } {
     let ok = try { http_send(mut c, std.bytes.of_str(head), body)?; true } catch { Prob { .. } => false }
     let _ = ok
 }
@@ -742,7 +742,7 @@ priv struct NullWorkerArg {
     pattern: std.sync.Shared<Vec<u8>>
 }
 
-priv fn null_worker_entry(move a: NullWorkerArg) needs { std.sys.Net } {
+priv fn null_worker_entry(move a: NullWorkerArg) needs { std.sys.Net, std.os.Libc } {
     let pat = std.sync.Shared.with(a.pattern) { p => p.clone() }
     loop {
         if (std.sync.Shared.with(a.stop) { s => s.load(.SeqCst) }) != 0 { break }
@@ -768,7 +768,7 @@ priv fn null_worker_entry(move a: NullWorkerArg) needs { std.sys.Net } {
     std.sync.Shared.release(move a.pattern)
 }
 
-pub fn null_serve(addr: str) -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Threads } {
+pub fn null_serve(addr: str) -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Threads, std.os.Libc } {
     let traces = generate(20261223, 20000)
     let sizes: Map<str, u64> = Map.new()
     for (_name, ops) in traces {
@@ -829,7 +829,7 @@ pub fn null_serve(addr: str) -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.T
     0
 }
 
-priv fn null_conn(move conn: HttpConn, sizes: view std.sync.Shared<std.sync.Mutex<Map<str, u64>>>, pattern: [u8]) needs { std.sys.Net } {
+priv fn null_conn(move conn: HttpConn, sizes: view std.sync.Shared<std.sync.Mutex<Map<str, u64>>>, pattern: [u8]) needs { std.sys.Net, std.os.Libc } {
     let c = conn
     loop {
         let head_text = match read_head_text(mut c) {

@@ -48,7 +48,7 @@ priv fn Letterbox.is_full(b: Letterbox) -> bool { b.full.load(.SeqCst) }
 priv fn Letterbox.is_free(b: Letterbox) -> bool { b.asleep.load(.Relaxed) && !b.full.load(.Relaxed) }
 priv fn Letterbox.sleeps(b: Letterbox, yes: bool) { b.asleep.store(yes, .SeqCst) }
 
-priv fn Letterbox.close(move b: Letterbox) needs { std.sys.Net } {
+priv fn Letterbox.close(move b: Letterbox) needs { std.sys.Net, std.os.Libc } {
     let Letterbox { mail, callers, full, asleep } = move b
     let _ = std.sync.Mutex.into_inner(move mail)
     for fd in std.sync.Mutex.into_inner(move callers) { std.sys.Net.close_quiet(move std.os.from_raw(fd)) }
@@ -183,7 +183,7 @@ pub fn Post.refuse(p: Post) {
 }
 pub fn Post.has_refused(p: Post) -> bool { p.refused.load(.Acquire) }
 
-pub fn Post.close(move p: Post) needs { std.sys.Net } {
+pub fn Post.close(move p: Post) needs { std.sys.Net, std.os.Libc } {
     let Post { calls, boxes, wakers, stop, open, store_open, failed, refused, again, ready, sure, names, ips, crowd, states, .. } = move p
     let _ = std.sync.Mutex.into_inner(move states)
     Calls.close(move calls)

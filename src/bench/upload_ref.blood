@@ -6,7 +6,7 @@ pub struct UplCfg {
     nodisk: bool
 }
 
-priv fn uplift_head_text(mut c: HttpConn) -> Option<str> needs { std.sys.Net } {
+priv fn uplift_head_text(mut c: HttpConn) -> Option<str> needs { std.sys.Net, std.os.Libc } {
     let end: u64 = 0
     loop {
         if find_head_end(c.buf.view_of()) is .Some(at) { end = at; break }
@@ -19,7 +19,7 @@ priv fn uplift_head_text(mut c: HttpConn) -> Option<str> needs { std.sys.Net } {
     .Some(text)
 }
 
-priv fn uplift_serve_conn(move conn: HttpConn, cfg: UplCfg) needs { std.sys.Fs, std.sys.Net } {
+priv fn uplift_serve_conn(move conn: HttpConn, cfg: UplCfg) needs { std.sys.Fs, std.sys.Net, std.os.Libc } {
     let c = conn
     let stripes_seen: u64 = 0
     loop {
@@ -129,7 +129,7 @@ priv struct UplWorkerArg {
     cfg: UplCfg
 }
 
-priv fn uplift_worker_entry(move a: UplWorkerArg) needs { std.sys.Fs, std.sys.Net } {
+priv fn uplift_worker_entry(move a: UplWorkerArg) needs { std.sys.Fs, std.sys.Net, std.os.Libc } {
     loop {
         if (std.sync.Shared.with(a.stop) { s => s.load(.SeqCst) }) != 0 { break }
         let accepted: Option<i32> = std.sync.Shared.with_mutex(a.accept_mu) { mut lfd =>
@@ -152,7 +152,7 @@ priv fn uplift_worker_entry(move a: UplWorkerArg) needs { std.sys.Fs, std.sys.Ne
     std.sync.Shared.release_atomic(move a.stop)
 }
 
-pub fn upload_ref_main(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Threads } {
+pub fn upload_ref_main(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Threads, std.os.Libc } {
     if has_help(args) {
         out("usage: bench upload-ref PORT REACTORS DIR")
         out("       bench upload-ref -port PORT -dir DIR [-reactors N]")

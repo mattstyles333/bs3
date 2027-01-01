@@ -158,7 +158,7 @@ docker run --rm -p 127.0.0.1:9443:9443 \
   ghcr.io/mattstyles333/bs3:latest
 ```
 
-**Build from source** (needs Linux x86-64-v3 and Blood 0.0.28):
+**Build from source** (needs Linux x86-64-v3 and Blood 0.0.30):
 
 ```sh
 blood pkg fetch && blood build server.main -o bs3

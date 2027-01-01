@@ -1,6 +1,7 @@
 Package {
     name: "speed"
     version: "0.1.0"
+    ffi: Ffi {}
     deps: [
         Dep { name: "gc" }
         Dep { name: "lifecycle" }
