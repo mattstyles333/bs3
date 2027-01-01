@@ -34,7 +34,7 @@ struct Broken { why: str, early: bool }
 
 fn gone(why: str) -> Broken { Broken { why: why.clone(), early: false } }
 
-fn Conn.drop(move c: Conn) needs { std.sys.Net, std.sys.Poll } {
+fn Conn.drop(move c: Conn) needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
     let Conn { fd, poll, used_ms: _, wait_ms: _, events: _ } = c
     let p = poll
     let _ = try std.sys.Poll.close(mut p)
@@ -48,7 +48,7 @@ fn Conn.ready(mut c: Conn, ns: u64) -> bool needs { std.sys.Poll } fails { std.s
 }
 
 /// Appends at most `max` bytes of the answer. Zero once the peer closed.
-fn Conn.more(mut c: Conn, mut into: std.bytes.Bytes, max: u64) -> u64 needs { std.sys.Net, std.sys.Poll } fails { Broken } {
+fn Conn.more(mut c: Conn, mut into: std.bytes.Bytes, max: u64) -> u64 needs { std.sys.Net, std.sys.Poll, std.os.Libc } fails { Broken } {
     loop {
         let f = std.os.from_raw(c.fd)
         let got = try std.sys.Net.recv_upto(f, mut into, max)
@@ -75,7 +75,7 @@ fn Conn.drained(mut c: Conn) needs { std.sys.Poll } fails { std.sys.IoError } {
     if !ready? { fail std.sys.io_of(std.os.EPIPE, "") }
 }
 
-fn Conn.send(mut c: Conn, head: [u8], body: [u8]) needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+fn Conn.send(mut c: Conn, head: [u8], body: [u8]) needs { std.sys.Net, std.sys.Poll, std.os.Libc } fails { std.sys.IoError } {
     let total = head.len() + body.len()
     let at: u64 = 0
     while at < total {
@@ -156,7 +156,7 @@ fn head_end(b: [u8]) -> Option<u64> {
 }
 
 /// One line of a chunked body, without its end.
-fn line(mut c: Conn, mut rest: std.bytes.Bytes) -> str needs { std.sys.Net, std.sys.Poll } fails { Broken } {
+fn line(mut c: Conn, mut rest: std.bytes.Bytes) -> str needs { std.sys.Net, std.sys.Poll, std.os.Libc } fails { Broken } {
     loop {
         let b = rest.view_of()
         let i: u64 = 0
@@ -170,7 +170,7 @@ fn line(mut c: Conn, mut rest: std.bytes.Bytes) -> str needs { std.sys.Net, std.
     }
 }
 
-fn chunked(mut c: Conn, mut rest: std.bytes.Bytes) -> Vec<u8> needs { std.sys.Net, std.sys.Poll } fails { Broken } {
+fn chunked(mut c: Conn, mut rest: std.bytes.Bytes) -> Vec<u8> needs { std.sys.Net, std.sys.Poll, std.os.Libc } fails { Broken } {
     let out: Vec<u8> = []
     loop {
         let size = line(mut c, mut rest)?
@@ -263,7 +263,7 @@ fn has_chunked(raw: [u8], from: u64, to: u64) -> bool {
 }
 
 /// The reply, and whether the connection can serve again.
-fn exchange(mut c: Conn, request: [u8], body: [u8], head_only: bool) -> (base.HttpReply, bool) needs { std.sys.Net, std.sys.Poll } fails { Broken } {
+fn exchange(mut c: Conn, request: [u8], body: [u8], head_only: bool) -> (base.HttpReply, bool) needs { std.sys.Net, std.sys.Poll, std.os.Libc } fails { Broken } {
     if (try c.send(request, body)) is .Err(_) { fail Broken { why: "can't send", early: true } }
     let got = std.bytes.Bytes.with_capacity(4096)
     let end: u64 = 0
@@ -371,7 +371,7 @@ fn request_head(c: base.HttpCall, path: str) -> std.bytes.Bytes fails { Broken }
 
 /// An idle connection that is still quiet, the newest first. A readable one was closed by the server.
 /// Fresh connections skip the poll for repeatable requests, which can transparently redial on close.
-fn take_idle(pool: std.sync.Mutex<Pool>, now: u64, probe_fresh: bool) -> Option<Conn> needs { std.sys.Net, std.sys.Poll } {
+fn take_idle(pool: std.sync.Mutex<Pool>, now: u64, probe_fresh: bool) -> Option<Conn> needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
     loop {
         let .Some(c) = pool.with { mut p => (try p.idle.pop()).ok() } else { return .None }
         let conn = c

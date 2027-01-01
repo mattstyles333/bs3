@@ -63,7 +63,7 @@ pub fn endpoint_host(endpoint: str) -> str {
     rest[..slash].clone()
 }
 
-pub fn s3_dial(addr: str) -> HttpConn needs { std.sys.Net } fails { Prob } {
+pub fn s3_dial(addr: str) -> HttpConn needs { std.sys.Net, std.os.Libc } fails { Prob } {
     let parsed = try std.sys.SocketAddr.parse(addr)
     let sa = match parsed {
         .Ok(a) => a,
@@ -85,11 +85,11 @@ pub struct RespHead { pub status: u32, pub length: u64, pub etag: str, pub chunk
 
 pub struct HttpConn { pub fd: i32, pub buf: std.bytes.Bytes }
 
-pub fn http_close(move c: HttpConn) needs { std.sys.Net } {
+pub fn http_close(move c: HttpConn) needs { std.sys.Net, std.os.Libc } {
     std.sys.Net.close_quiet(std.os.from_raw(c.fd))
 }
 
-pub fn http_fill(mut c: HttpConn, max: u64) -> u64 needs { std.sys.Net } fails { Prob } {
+pub fn http_fill(mut c: HttpConn, max: u64) -> u64 needs { std.sys.Net, std.os.Libc } fails { Prob } {
     if max == 0 { return 0 }
     let f = std.os.from_raw(c.fd)
     let got = try { std.sys.Net.recv_upto(f, mut c.buf, max)? } catch {
@@ -109,7 +109,7 @@ fn find_head_end(b: [u8]) -> Option<u64> {
     .None
 }
 
-pub fn http_read_head(mut c: HttpConn) -> RespHead needs { std.sys.Net } fails { Prob } {
+pub fn http_read_head(mut c: HttpConn) -> RespHead needs { std.sys.Net, std.os.Libc } fails { Prob } {
     let end: u64 = 0
     loop {
         if find_head_end(c.buf.view_of()) is .Some(at) { end = at; break }
@@ -158,7 +158,7 @@ priv fn find_crlf(b: [u8]) -> Option<u64> {
     .None
 }
 
-priv fn http_read_crlf_line(mut c: HttpConn) -> str needs { std.sys.Net } fails { Prob } {
+priv fn http_read_crlf_line(mut c: HttpConn) -> str needs { std.sys.Net, std.os.Libc } fails { Prob } {
     let at: u64 = 0
     loop {
         if find_crlf(c.buf.view_of()) is .Some(pos) { at = pos; break }
@@ -192,7 +192,7 @@ priv fn parse_hex_u64(s: str) -> Option<u64> {
     .Some(acc)
 }
 
-priv fn http_read_exact(mut c: HttpConn, mut out: std.bytes.Bytes, count: u64) needs { std.sys.Net } fails { Prob } {
+priv fn http_read_exact(mut c: HttpConn, mut out: std.bytes.Bytes, count: u64) needs { std.sys.Net, std.os.Libc } fails { Prob } {
     let left = count
     while left > 0 {
         if c.buf.is_empty() {
@@ -207,7 +207,7 @@ priv fn http_read_exact(mut c: HttpConn, mut out: std.bytes.Bytes, count: u64) n
     }
 }
 
-priv fn http_read_chunked(mut c: HttpConn) -> Vec<u8> needs { std.sys.Net } fails { Prob } {
+priv fn http_read_chunked(mut c: HttpConn) -> Vec<u8> needs { std.sys.Net, std.os.Libc } fails { Prob } {
     let out = std.bytes.Bytes.new()
     loop {
         let raw_line = http_read_crlf_line(mut c)?
@@ -231,7 +231,7 @@ priv fn http_read_chunked(mut c: HttpConn) -> Vec<u8> needs { std.sys.Net } fail
     std.bytes.Bytes.into_vec(move out)
 }
 
-pub fn http_read_body(mut c: HttpConn, resp: RespHead) -> Vec<u8> needs { std.sys.Net } fails { Prob } {
+pub fn http_read_body(mut c: HttpConn, resp: RespHead) -> Vec<u8> needs { std.sys.Net, std.os.Libc } fails { Prob } {
     if resp.chunked { return http_read_chunked(mut c)? }
     let out = std.bytes.Bytes.with_capacity(resp.length)
     while out.len() < resp.length {
@@ -247,7 +247,7 @@ pub fn http_read_body(mut c: HttpConn, resp: RespHead) -> Vec<u8> needs { std.sy
     std.bytes.Bytes.into_vec(move out)
 }
 
-pub fn http_send(mut c: HttpConn, head: [u8], body: [u8]) needs { std.sys.Net } fails { Prob } {
+pub fn http_send(mut c: HttpConn, head: [u8], body: [u8]) needs { std.sys.Net, std.os.Libc } fails { Prob } {
     let total = head.len() + body.len()
     let at: u64 = 0
     while at < total {
@@ -274,17 +274,17 @@ pub struct Client {
     pub bad_sig: bool
 }
 
-pub fn Client.new(auth: S3Auth) -> Client needs { std.sys.Net } fails { Prob } {
+pub fn Client.new(auth: S3Auth) -> Client needs { std.sys.Net, std.os.Libc } fails { Prob } {
     Client { conn: s3_dial(auth.host)?, host: auth.host.clone(), access: auth.access.clone(), secret: auth.secret.clone(), region_name: auth.aws_region.clone(), bad_sig: false }
 }
 
 /// One signed request head: method, path, canonical query, and payload hash.
 pub struct Req { pub method: str, pub path: str, pub query: str, pub hash: str }
 
-pub fn Client.close(move c: Client) needs { std.sys.Net } { http_close(move c.conn) }
+pub fn Client.close(move c: Client) needs { std.sys.Net, std.os.Libc } { http_close(move c.conn) }
 
 /// Sends a signed head (no body). `hash` is the payload hash or `UNSIGNED-PAYLOAD`.
-pub fn client_send_head(mut c: Client, req: Req, length: Option<u64>, range: Option<(u64, u64)>) needs { std.sys.Net, std.sys.Clock } fails { Prob } {
+pub fn client_send_head(mut c: Client, req: Req, length: Option<u64>, range: Option<(u64, u64)>) needs { std.sys.Net, std.sys.Clock, std.os.Libc } fails { Prob } {
     let stamp = stamp_text(now_ms())
     let day = stamp[..8].clone()
     let scope = s3_scope(c.region_name, day)
@@ -303,21 +303,21 @@ pub fn client_send_head(mut c: Client, req: Req, length: Option<u64>, range: Opt
 }
 
 /// Sends a signed head and reads the response head.
-pub fn client_begin(mut c: Client, req: Req, length: Option<u64>, range: Option<(u64, u64)>) -> RespHead needs { std.sys.Net, std.sys.Clock } fails { Prob } {
+pub fn client_begin(mut c: Client, req: Req, length: Option<u64>, range: Option<(u64, u64)>) -> RespHead needs { std.sys.Net, std.sys.Clock, std.os.Libc } fails { Prob } {
     client_send_head(mut c, req, length, range)?
     http_read_head(mut c.conn)?
 }
 
-pub fn client_send(mut c: Client, bytes: [u8]) needs { std.sys.Net } fails { Prob } {
+pub fn client_send(mut c: Client, bytes: [u8]) needs { std.sys.Net, std.os.Libc } fails { Prob } {
     http_send(mut c.conn, [], bytes)?
 }
 
-pub fn client_finish(mut c: Client) -> RespHead needs { std.sys.Net } fails { Prob } { http_read_head(mut c.conn)? }
+pub fn client_finish(mut c: Client) -> RespHead needs { std.sys.Net, std.os.Libc } fails { Prob } { http_read_head(mut c.conn)? }
 
-pub fn client_read_body(mut c: Client, resp: RespHead) -> Vec<u8> needs { std.sys.Net } fails { Prob } { http_read_body(mut c.conn, resp)? }
+pub fn client_read_body(mut c: Client, resp: RespHead) -> Vec<u8> needs { std.sys.Net, std.os.Libc } fails { Prob } { http_read_body(mut c.conn, resp)? }
 
 /// Up to `max` body bytes from the buffer/fresh fill; empty means the peer closed.
-pub fn http_take(mut c: HttpConn, max: u64) -> Vec<u8> needs { std.sys.Net } fails { Prob } {
+pub fn http_take(mut c: HttpConn, max: u64) -> Vec<u8> needs { std.sys.Net, std.os.Libc } fails { Prob } {
     if c.buf.is_empty() {
         let n = http_fill(mut c, 262144)?
         if n == 0 { return [] }
@@ -333,13 +333,13 @@ pub fn payload_hash(payload: [u8]) -> str {
 }
 
 /// One whole request with an in-memory body, returning (head, body).
-pub fn client_do(mut c: Client, method: str, path: str, query: str, payload: [u8], hash_the_payload: bool) -> Result<(RespHead, Vec<u8>), Prob> needs { std.sys.Net, std.sys.Clock } {
+pub fn client_do(mut c: Client, method: str, path: str, query: str, payload: [u8], hash_the_payload: bool) -> Result<(RespHead, Vec<u8>), Prob> needs { std.sys.Net, std.sys.Clock, std.os.Libc } {
     try { .Ok(client_do_inner(mut c, method, path, query, payload, hash_the_payload)?) } catch {
         Prob { why } => .Err(Prob { why }),
     }
 }
 
-pub fn client_do_inner(mut c: Client, method: str, path: str, query: str, payload: [u8], hash_the_payload: bool) -> (RespHead, Vec<u8>) needs { std.sys.Net, std.sys.Clock } fails { Prob } {
+pub fn client_do_inner(mut c: Client, method: str, path: str, query: str, payload: [u8], hash_the_payload: bool) -> (RespHead, Vec<u8>) needs { std.sys.Net, std.sys.Clock, std.os.Libc } fails { Prob } {
     let hash = if hash_the_payload { payload_hash(payload) } else { "UNSIGNED-PAYLOAD" }
     let length: Option<u64> = if method == "PUT" || method == "POST" { .Some(payload.len()) } else { .None }
     if method == "PUT" || method == "POST" {
@@ -389,7 +389,7 @@ pub fn content_next(mut c: ContentCur, pattern: [u8], max: u64) -> Vec<u8> {
 }
 
 /// Streams a `PUT` of `len` pattern bytes for `key` at `off`, unsigned hash, then reads the answer head.
-pub fn client_put_pattern(mut c: Client, path: str, query: str, pattern: [u8], key: str, off: u64, len: u64) -> RespHead needs { std.sys.Net, std.sys.Clock } fails { Prob } {
+pub fn client_put_pattern(mut c: Client, path: str, query: str, pattern: [u8], key: str, off: u64, len: u64) -> RespHead needs { std.sys.Net, std.sys.Clock, std.os.Libc } fails { Prob } {
     client_send_head(mut c, Req { method: "PUT", path: path.clone(), query: query.clone(), hash: "UNSIGNED-PAYLOAD" }, .Some(len), .None)?
     let cur = content_start(key, off, len)
     while cur.left > 0 {

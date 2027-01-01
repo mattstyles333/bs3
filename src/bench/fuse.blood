@@ -32,7 +32,7 @@ priv fn fuse_read_all(fd: std.os.Fd, want: u64) -> (u64, u64) needs { std.sys.Fs
     (got, sum)
 }
 
-pub fn fuse_main(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
+pub fn fuse_main(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.os.Libc } {
     if has_help(args) {
         out("usage: bench fuse DIR [flags]   (DIR is usually a FUSE mountpoint)")
         out("  -dir DIR          mountpoint directory (or positional)")

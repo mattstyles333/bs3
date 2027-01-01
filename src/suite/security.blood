@@ -13,7 +13,7 @@ pub fn cond(op: str, key: str, value: str) -> str {
     "{${json_quote(op)}:{${json_quote(key)}:${json_quote(value)}}}"
 }
 
-fn World.bucket(w: World, keys: Vec<str> = []) -> str needs { std.sys.Host } fails { Failure } {
+fn World.bucket(w: World, keys: Vec<str> = []) -> str needs { std.sys.Host, std.os.Libc } fails { Failure } {
     let suffix = random_hex(8)?
     let name = "sec-$suffix"
     let s3 = w.s3()
@@ -25,14 +25,14 @@ fn World.bucket(w: World, keys: Vec<str> = []) -> str needs { std.sys.Host } fai
     name
 }
 
-fn World.locked_bucket(w: World) -> str needs { std.sys.Host } fails { Failure } {
+fn World.locked_bucket(w: World) -> str needs { std.sys.Host, std.os.Libc } fails { Failure } {
     let suffix = random_hex(8)?
     let name = "sec-$suffix"
     need_ok(w.s3().create_bucket(name, true))?;
     name
 }
 
-fn World.user(w: World, rules: Vec<str> = []) -> Key needs { std.sys.Host } fails { Failure } {
+fn World.user(w: World, rules: Vec<str> = []) -> Key needs { std.sys.Host, std.os.Libc } fails { Failure } {
     let list: Vec<str> = []
     for r in rules { list.push(r.clone()) }
     if list.is_empty() {
@@ -43,7 +43,7 @@ fn World.user(w: World, rules: Vec<str> = []) -> Key needs { std.sys.Host } fail
     make_user(w.url, w.root, "u-$suffix", policy)?
 }
 
-fn World.read(w: World, bucket: str, key: str) -> Vec<u8> needs { std.sys.Host } fails { Failure } {
+fn World.read(w: World, bucket: str, key: str) -> Vec<u8> needs { std.sys.Host, std.os.Libc } fails { Failure } {
     let r = w.s3().get_object(bucket, key)
     if r.status != 200 { fail Failure { why: "read $bucket/$key: ${r.status} ${Answer.text(r)}" } }
     r.body
@@ -59,7 +59,7 @@ const SNEAKY: [str; 6] = ["../{b}/victim", "x/../../{b}/victim", "..%2f{b}%2fvic
 
 fn has_secret(body: [u8]) -> bool { std.text.from_utf8_lossy(body).contains("SECRET") }
 
-fn test_copy_source_traversal(w: World) needs { std.sys.Host } fails { Failure } {
+fn test_copy_source_traversal(w: World) needs { std.sys.Host, std.os.Libc } fails { Failure } {
     let mine = w.bucket(["own"])?
     let theirs = w.bucket(["victim"])?
     let u = w.client(w.user([rule("Allow", ["s3:*"], [arn(mine), arn(mine, "*")])])?)
@@ -70,7 +70,7 @@ fn test_copy_source_traversal(w: World) needs { std.sys.Host } fails { Failure }
     }
 }
 
-fn test_part_copy_from_a_denied_bucket(w: World) needs { std.sys.Host } fails { Failure } {
+fn test_part_copy_from_a_denied_bucket(w: World) needs { std.sys.Host, std.os.Libc } fails { Failure } {
     let mine = w.bucket(["own"])?
     let theirs = w.bucket(["victim"])?
     let u = w.client(w.user([rule("Allow", ["s3:*"], [arn(mine), arn(mine, "*")])])?)
@@ -81,7 +81,7 @@ fn test_part_copy_from_a_denied_bucket(w: World) needs { std.sys.Host } fails { 
     expect_refused(u.upload_part_copy(mine, "big", up, 1, "$theirs/victim"), [])?
 }
 
-fn test_delete_body_traversal(w: World) needs { std.sys.Host } fails { Failure } {
+fn test_delete_body_traversal(w: World) needs { std.sys.Host, std.os.Libc } fails { Failure } {
     let mine = w.bucket(["own"])?
     let theirs = w.bucket(["victim"])?
     let u = w.client(w.user([rule("Allow", ["s3:*"], [arn(mine), arn(mine, "*")])])?)
@@ -94,7 +94,7 @@ fn test_delete_body_traversal(w: World) needs { std.sys.Host } fails { Failure }
     expect_refused(w.s3().get_object(mine, "own"), ["NoSuchKey"])?
 }
 
-fn test_url_traversal(w: World) needs { std.sys.Host } fails { Failure } {
+fn test_url_traversal(w: World) needs { std.sys.Host, std.os.Libc } fails { Failure } {
     let mine = w.bucket(["own"])?
     let theirs = w.bucket(["victim"])?
     let key = w.user([rule("Allow", ["s3:*"], [arn(mine), arn(mine, "*")])])?
@@ -112,7 +112,7 @@ fn test_url_traversal(w: World) needs { std.sys.Host } fails { Failure } {
     }
 }
 
-fn test_dots_are_plain_letters_of_a_key(w: World) needs { std.sys.Host } fails { Failure } {
+fn test_dots_are_plain_letters_of_a_key(w: World) needs { std.sys.Host, std.os.Libc } fails { Failure } {
     let b = w.bucket()?
     let names: Vec<str> = ["a", "/a", "a/", "a//b", "a/b", "./a", "../a", "a/../b", "a/.", "a\\b", "%2e", "é", "é", "a b", "a+b"]
     for n in names { need_ok(w.s3().put_object(b, n.clone(), std.bytes.of_str(n.clone())))? }
@@ -130,7 +130,7 @@ fn test_dots_are_plain_letters_of_a_key(w: World) needs { std.sys.Host } fails {
     if keys != want { fail Failure { why: "listing keys mismatch: ${std.text.join(keys, ",")}" } }
 }
 
-fn test_a_wrong_secret_opens_nothing(w: World) needs { std.sys.Host } fails { Failure } {
+fn test_a_wrong_secret_opens_nothing(w: World) needs { std.sys.Host, std.os.Libc } fails { Failure } {
     let b = w.bucket()?
     let bad = Key { name: w.root.name.clone(), id: w.root.id.clone(), access: w.root.access.clone(), secret: "wrongwrongwrongwrongwrongwrongwrongwrong", token: "" }
     let body = std.bytes.of_str("5\r\nhello\r\n0\r\nx-amz-checksum-crc32:NhCmhg==\r\n\r\n")
@@ -158,7 +158,7 @@ fn test_a_wrong_secret_opens_nothing(w: World) needs { std.sys.Host } fails { Fa
     expect_refused(w.s3().get_object(b, "t"), ["NoSuchKey"])?
 }
 
-fn test_changed_body_is_refused(w: World) needs { std.sys.Host } fails { Failure } {
+fn test_changed_body_is_refused(w: World) needs { std.sys.Host, std.os.Libc } fails { Failure } {
     let b = w.bucket()?
     let h = sign("PUT", w.url, "/$b/k", w.root, [], sha256_hex(std.bytes.of_str("honest")), 0)
     let st = send("PUT", w.url, "/$b/k", h.clone(), std.bytes.of_str("forged")).status
@@ -168,7 +168,7 @@ fn test_changed_body_is_refused(w: World) needs { std.sys.Host } fails { Failure
     if ok.status != 200 { fail Failure { why: "honest body: ${Answer.show(ok)}" } }
 }
 
-fn test_changed_chunk_is_refused(w: World) needs { std.sys.Host } fails { Failure } {
+fn test_changed_chunk_is_refused(w: World) needs { std.sys.Host, std.os.Libc } fails { Failure } {
     let b = w.bucket()?
     let parts: Vec<Vec<u8>> = [bytes_n('a', 8192), bytes_n('b', 8192), bytes_n('c', 10)]
     let mut_size: u64 = 0
@@ -205,7 +205,7 @@ fn test_changed_chunk_is_refused(w: World) needs { std.sys.Host } fails { Failur
     if got != want { fail Failure { why: "chunked body mismatch" } }
 }
 
-fn test_unsigned_header_is_never_obeyed(w: World) needs { std.sys.Host } fails { Failure } {
+fn test_unsigned_header_is_never_obeyed(w: World) needs { std.sys.Host, std.os.Libc } fails { Failure } {
     let b = w.bucket(["source"])?
     let sha = EMPTY_SHA
     let extras: Vec<Vec<(str, str)>> = [
@@ -229,7 +229,7 @@ fn test_unsigned_header_is_never_obeyed(w: World) needs { std.sys.Host } fails {
     if ok.status != 200 { fail Failure { why: "control presign put: ${Answer.show(ok)}" } }
 }
 
-fn test_signature_covers_everything(w: World) needs { std.sys.Host } fails { Failure } {
+fn test_signature_covers_everything(w: World) needs { std.sys.Host, std.os.Libc } fails { Failure } {
     let b = w.bucket(["one", "two"])?
     let h = sign("GET", w.url, "/$b/one", w.root, [], EMPTY_SHA, 0)
     let good = send("GET", w.url, "/$b/one", h.clone(), [])
@@ -249,7 +249,7 @@ fn test_signature_covers_everything(w: World) needs { std.sys.Host } fails { Fai
     }
 }
 
-fn test_presigned_url_limits(w: World) needs { std.sys.Host } fails { Failure } {
+fn test_presigned_url_limits(w: World) needs { std.sys.Host, std.os.Libc } fails { Failure } {
     let b = w.bucket(["k"])?
     let good = presign("GET", w.url, "/$b/k", w.root, 60, 0, [])
     let ok = send("GET", w.url, good.clone(), [], [])
@@ -274,7 +274,7 @@ fn test_presigned_url_limits(w: World) needs { std.sys.Host } fails { Failure } 
     if put.status != 403 { fail Failure { why: "presigned get used for put: ${Answer.show(put)}" } }
 }
 
-fn test_old_signed_request_is_refused(w: World) needs { std.sys.Host } fails { Failure } {
+fn test_old_signed_request_is_refused(w: World) needs { std.sys.Host, std.os.Libc } fails { Failure } {
     let b = w.bucket(["k"])?
     let old_ok = signed_at("GET", w.url, "/$b/k", w.root, [], [], [], now_secs(-300))
     if old_ok.status != 200 { fail Failure { why: "5 min old: ${Answer.show(old_ok)}" } }
@@ -284,7 +284,7 @@ fn test_old_signed_request_is_refused(w: World) needs { std.sys.Host } fails { F
     }
 }
 
-fn test_two_identities_in_one_request(w: World) needs { std.sys.Host } fails { Failure } {
+fn test_two_identities_in_one_request(w: World) needs { std.sys.Host, std.os.Libc } fails { Failure } {
     let b = w.bucket(["k"])?
     let nobody = w.user()?
     let target = presign("GET", w.url, "/$b/k", w.root, 60, 0, [])
@@ -303,7 +303,7 @@ fn test_two_identities_in_one_request(w: World) needs { std.sys.Host } fails { F
     }
 }
 
-fn test_version_2_signatures(w: World) needs { std.sys.Host } fails { Failure } {
+fn test_version_2_signatures(w: World) needs { std.sys.Host, std.os.Libc } fails { Failure } {
     let b = w.bucket(["k"])?
     let date = http_date_of(now_secs())
     let mac = sigv2_auth(w.root.secret.clone(), date.clone(), "/$b/k")
@@ -311,7 +311,7 @@ fn test_version_2_signatures(w: World) needs { std.sys.Host } fails { Failure } 
     if !(got.status == 400 || got.status == 403) { fail Failure { why: "sigv2: ${Answer.show(got)}" } }
 }
 
-fn test_nobody_gets_nothing(w: World) needs { std.sys.Host } fails { Failure } {
+fn test_nobody_gets_nothing(w: World) needs { std.sys.Host, std.os.Libc } fails { Failure } {
     let b = w.bucket(["victim"])?
     let subs = ["", "?versions", "?uploads", "?list-type=2", "?location", "?versioning", "?lifecycle", "?cors", "?policy", "?policyStatus", "?tagging", "?notification",
         "?replication", "?encryption", "?object-lock", "?publicAccessBlock", "?ownershipControls"]
@@ -348,7 +348,7 @@ fn test_nobody_gets_nothing(w: World) needs { std.sys.Host } fails { Failure } {
     if body != std.bytes.of_str("SECRET victim") { fail Failure { why: "victim changed" } }
 }
 
-fn test_version_needs_its_own_right(w: World) needs { std.sys.Host } fails { Failure } {
+fn test_version_needs_its_own_right(w: World) needs { std.sys.Host, std.os.Libc } fails { Failure } {
     let b = w.bucket()?
     let s3 = w.s3()
     need_ok(s3.put_bucket_versioning(b.clone(), "Enabled"))?
@@ -371,7 +371,7 @@ fn test_version_needs_its_own_right(w: World) needs { std.sys.Host } fails { Fai
     if old.body != std.bytes.of_str("old") { fail Failure { why: "old version" } }
 }
 
-fn test_version_is_never_overwritten(w: World) needs { std.sys.Host } fails { Failure } {
+fn test_version_is_never_overwritten(w: World) needs { std.sys.Host, std.os.Libc } fails { Failure } {
     let b = w.bucket()?
     let s3 = w.s3()
     need_ok(s3.put_bucket_versioning(b.clone(), "Enabled"))?
@@ -385,7 +385,7 @@ fn test_version_is_never_overwritten(w: World) needs { std.sys.Host } fails { Fa
     if old.body != std.bytes.of_str("old") { fail Failure { why: "old version changed" } }
 }
 
-fn test_object_rights_change_no_settings(w: World) needs { std.sys.Host } fails { Failure } {
+fn test_object_rights_change_no_settings(w: World) needs { std.sys.Host, std.os.Libc } fails { Failure } {
     let b = w.bucket(["k"])?
     let key = w.user([rule("Allow", ["s3:PutObject", "s3:GetObject", "s3:DeleteObject"], [arn(b.clone()), arn(b.clone(), "*")])])?
     let put = signed("PUT", w.url, "/$b/k", key.clone(), [], std.bytes.of_str("x"), [])
@@ -403,7 +403,7 @@ fn test_object_rights_change_no_settings(w: World) needs { std.sys.Host } fails 
     if del.status != 403 { fail Failure { why: "delete bucket: ${Answer.show(del)}" } }
 }
 
-fn test_deny_beats_allow(w: World) needs { std.sys.Host } fails { Failure } {
+fn test_deny_beats_allow(w: World) needs { std.sys.Host, std.os.Libc } fails { Failure } {
     let b = w.bucket(["open/k", "closed/k"])?
     let u = w.client(w.user([rule("Allow", ["s3:*"], [arn(b.clone()), arn(b.clone(), "*")])])?)
     if u.get_object(b.clone(), "closed/k").status != 200 { fail Failure { why: "before deny" } }
@@ -414,7 +414,7 @@ fn test_deny_beats_allow(w: World) needs { std.sys.Host } fails { Failure } {
     if u.get_object(b, "open/k").status != 200 { fail Failure { why: "open key denied" } }
 }
 
-fn test_client_address_cannot_be_claimed(w: World) needs { std.sys.Host } fails { Failure } {
+fn test_client_address_cannot_be_claimed(w: World) needs { std.sys.Host, std.os.Libc } fails { Failure } {
     let b = w.bucket(["k"])?
     let here = w.user([rule("Allow", ["s3:GetObject"], [arn(b.clone(), "*")], cond("IpAddress", "aws:SourceIp", "127.0.0.0/8"))])?
     let elsewhere = w.user([rule("Allow", ["s3:GetObject"], [arn(b.clone(), "*")], cond("IpAddress", "aws:SourceIp", "203.0.113.9/32"))])?
@@ -430,7 +430,7 @@ fn test_client_address_cannot_be_claimed(w: World) needs { std.sys.Host } fails 
     }
 }
 
-fn test_tls_cannot_be_claimed(w: World) needs { std.sys.Host } fails { Failure } {
+fn test_tls_cannot_be_claimed(w: World) needs { std.sys.Host, std.os.Libc } fails { Failure } {
     let b = w.bucket(["k"])?
     let key = w.user([rule("Allow", ["s3:GetObject"], [arn(b.clone(), "*")], cond("Bool", "aws:SecureTransport", "true"))])?
     let extras: Vec<Vec<(str, str)>> = [[], [("x-forwarded-proto", "https")], [("forwarded", "proto=https")]]
@@ -440,7 +440,7 @@ fn test_tls_cannot_be_claimed(w: World) needs { std.sys.Host } fails { Failure }
     }
 }
 
-fn test_identity_cannot_be_claimed(w: World) needs { std.sys.Host } fails { Failure } {
+fn test_identity_cannot_be_claimed(w: World) needs { std.sys.Host, std.os.Libc } fails { Failure } {
     let b = w.bucket(["k"])?
     let root_only = w.user([rule("Allow", ["s3:GetObject"], [arn(b.clone(), "*")], cond("StringEquals", "aws:username", "root"))])?
     let not_mallory = w.user([rule("Allow", ["s3:GetObject"], [arn(b.clone(), "*")], cond("StringNotEquals", "aws:PrincipalType", "User"))])?
@@ -462,7 +462,7 @@ fn test_identity_cannot_be_claimed(w: World) needs { std.sys.Host } fails { Fail
     if other.status != 403 { fail Failure { why: "other object: ${Answer.show(other)}" } }
 }
 
-fn test_keys_never_give_more_than_their_maker_has(w: World) needs { std.sys.Host } fails { Failure } {
+fn test_keys_never_give_more_than_their_maker_has(w: World) needs { std.sys.Host, std.os.Libc } fails { Failure } {
     let b = w.bucket(["k"])?
     let everything = policy_of([rule("Allow", ["*"], ["*"])])
     let plain = w.user([rule("Allow", ["s3:GetObject"], [arn(b.clone(), "*")])])?
@@ -503,7 +503,7 @@ fn test_keys_never_give_more_than_their_maker_has(w: World) needs { std.sys.Host
     if !(refused2.status == 400 || refused2.status == 403) { fail Failure { why: "temporary key without token: ${Answer.show(refused2)}" } }
 }
 
-fn test_admin_commands_need_their_own_right(w: World) needs { std.sys.Host } fails { Failure } {
+fn test_admin_commands_need_their_own_right(w: World) needs { std.sys.Host, std.os.Libc } fails { Failure } {
     let key = w.user([rule("Allow", ["s3:*"], ["*"])])?
     for name in ["status", "config.get", "config.set", "disk.wipe", "machine.remove", "token.create", "nonsense"] {
         let got = signed("POST", w.url, "/s0/admin/v1/$name", key, [], std.bytes.of_str("{}"), [])
@@ -515,7 +515,7 @@ fn test_admin_commands_need_their_own_right(w: World) needs { std.sys.Host } fai
     }
 }
 
-fn test_removed_user_and_key_stop_working(w: World) needs { std.sys.Host } fails { Failure } {
+fn test_removed_user_and_key_stop_working(w: World) needs { std.sys.Host, std.os.Libc } fails { Failure } {
     let b = w.bucket(["k"])?
     let u = w.user([rule("Allow", ["s3:GetObject"], [arn(b.clone(), "*")])])?
     let ok = signed("GET", w.url, "/$b/k", u.clone(), [], [], [])
@@ -538,7 +538,7 @@ fn value_form(base: Vec<(str, str)>, extra: Vec<(str, str)>) -> Vec<(str, str)> 
     out
 }
 
-fn post_form(w: World, b: str, key: Key, name: str, data: Vec<u8>, change: Vec<(str, str)>, fields: Vec<(str, str)>, conditions: Vec<str>) -> u32 needs { std.sys.Host } fails { Failure } {
+fn post_form(w: World, b: str, key: Key, name: str, data: Vec<u8>, change: Vec<(str, str)>, fields: Vec<(str, str)>, conditions: Vec<str>) -> u32 needs { std.sys.Host, std.os.Libc } fails { Failure } {
     let api = w.client(key)
     let form = api.presigned_post(b, name, fields, conditions, 60)
     let sent = value_form(form, change)
@@ -546,7 +546,7 @@ fn post_form(w: World, b: str, key: Key, name: str, data: Vec<u8>, change: Vec<(
     resp.status
 }
 
-fn test_form_upload_follows_its_policy(w: World) needs { std.sys.Host } fails { Failure } {
+fn test_form_upload_follows_its_policy(w: World) needs { std.sys.Host, std.os.Libc } fails { Failure } {
     let b = w.bucket()?
     let key = w.user([rule("Allow", ["s3:PutObject"], [arn(b.clone(), "up/*")])])?
     let hello = std.bytes.of_str("hello")
@@ -576,7 +576,7 @@ fn test_form_upload_follows_its_policy(w: World) needs { std.sys.Host } fails { 
     if keys != ["up/ok"] { fail Failure { why: "keys after form: ${std.text.join(keys, ",")}" } }
 }
 
-fn locked(w: World, mode: str, days: i64) -> (str, str) needs { std.sys.Host } fails { Failure } {
+fn locked(w: World, mode: str, days: i64) -> (str, str) needs { std.sys.Host, std.os.Libc } fails { Failure } {
     let b = w.locked_bucket()?
     let r = w.s3().put_object(b.clone(), "k", std.bytes.of_str("kept"), object_lock_mode: mode.clone(), object_lock_retain_until: tomorrow(days))
     need_ok(r)?
@@ -584,7 +584,7 @@ fn locked(w: World, mode: str, days: i64) -> (str, str) needs { std.sys.Host } f
     (b, vid)
 }
 
-fn test_governance_lock(w: World) needs { std.sys.Host } fails { Failure } {
+fn test_governance_lock(w: World) needs { std.sys.Host, std.os.Libc } fails { Failure } {
     let (b, vid) = locked(w, "GOVERNANCE", 1)?
     let s3 = w.s3()
     expect_refused(s3.delete_object(b.clone(), "k", version_id: vid.clone()), [])?
@@ -598,7 +598,7 @@ fn test_governance_lock(w: World) needs { std.sys.Host } fails { Failure } {
     expect_refused(s3.get_object(b, "k", version_id: vid), ["NoSuchVersion"])?
 }
 
-fn test_compliance_lock_binds_root(w: World) needs { std.sys.Host } fails { Failure } {
+fn test_compliance_lock_binds_root(w: World) needs { std.sys.Host, std.os.Libc } fails { Failure } {
     let (b, vid) = locked(w, "COMPLIANCE", 2)?
     let s3 = w.s3()
     expect_refused(s3.delete_object(b.clone(), "k", version_id: vid.clone(), bypass: true), [])?
@@ -621,7 +621,7 @@ fn test_compliance_lock_binds_root(w: World) needs { std.sys.Host } fails { Fail
     need_ok(s3.put_object_retention(b.clone(), "k", vid, "COMPLIANCE", tomorrow(3), false))?
 }
 
-fn test_legal_hold(w: World) needs { std.sys.Host } fails { Failure } {
+fn test_legal_hold(w: World) needs { std.sys.Host, std.os.Libc } fails { Failure } {
     let b = w.locked_bucket()?
     let s3 = w.s3()
     let r = s3.put_object(b.clone(), "k", std.bytes.of_str("x"), object_lock_legal_hold: "ON")
@@ -632,7 +632,7 @@ fn test_legal_hold(w: World) needs { std.sys.Host } fails { Failure } {
     need_ok(s3.delete_object(b.clone(), "k", version_id: vid))?
 }
 
-fn test_no_lock_without_a_lock_bucket(w: World) needs { std.sys.Host } fails { Failure } {
+fn test_no_lock_without_a_lock_bucket(w: World) needs { std.sys.Host, std.os.Libc } fails { Failure } {
     let b = w.bucket()?
     let s3 = w.s3()
     need_ok(s3.put_bucket_versioning(b.clone(), "Enabled"))?
@@ -643,7 +643,7 @@ fn test_no_lock_without_a_lock_bucket(w: World) needs { std.sys.Host } fails { F
     expect_refused(s3.put_object(b.clone(), "k", std.bytes.of_str("x"), object_lock_mode: "COMPLIANCE", object_lock_retain_until: tomorrow(1)), ["InvalidRequest"])?
 }
 
-fn test_customer_key_etag(w: World) needs { std.sys.Host } fails { Failure } {
+fn test_customer_key_etag(w: World) needs { std.sys.Host, std.os.Libc } fails { Failure } {
     let b = w.bucket()?
     let key = bytes_n('k', 32)
     let body = std.bytes.of_str("guess me")
@@ -660,7 +660,7 @@ fn test_customer_key_etag(w: World) needs { std.sys.Host } fails { Failure } {
     expect_refused(w.s3().get_object(b, "k"), ["InvalidRequest", "400"])?
 }
 
-fn test_encryption_is_never_skipped_in_silence(w: World) needs { std.sys.Host } fails { Failure } {
+fn test_encryption_is_never_skipped_in_silence(w: World) needs { std.sys.Host, std.os.Libc } fails { Failure } {
     let b = w.bucket()?
     let s3 = w.s3()
     let names = ["s3", "kms", "customer"]
@@ -681,7 +681,7 @@ fn test_encryption_is_never_skipped_in_silence(w: World) needs { std.sys.Host } 
     }
 }
 
-fn test_internal_metadata_cannot_be_sent(w: World) needs { std.sys.Host } fails { Failure } {
+fn test_internal_metadata_cannot_be_sent(w: World) needs { std.sys.Host, std.os.Libc } fails { Failure } {
     let b = w.bucket()?
     let h: Vec<(str, str)> = [
         ("x-amz-meta-x-minio-internal-server-side-encryption-iv", "AAAA"),
@@ -698,7 +698,7 @@ fn test_internal_metadata_cannot_be_sent(w: World) needs { std.sys.Host } fails 
     }
 }
 
-fn test_wrong_checksum_stores_nothing(w: World) needs { std.sys.Host } fails { Failure } {
+fn test_wrong_checksum_stores_nothing(w: World) needs { std.sys.Host, std.os.Libc } fails { Failure } {
     let b = w.bucket()?
     let hello = std.bytes.of_str("hello")
     let good: Vec<(str, str)> = [
@@ -727,7 +727,7 @@ fn test_wrong_checksum_stores_nothing(w: World) needs { std.sys.Host } fails { F
     if keys != mut_want { fail Failure { why: "checksum keys: ${std.text.join(keys, ",")}" } }
 }
 
-fn test_answers_cannot_be_dressed_up_by_strangers(w: World) needs { std.sys.Host } fails { Failure } {
+fn test_answers_cannot_be_dressed_up_by_strangers(w: World) needs { std.sys.Host, std.os.Libc } fails { Failure } {
     let b = w.bucket(["page"])?
     let pol = policy_of([rule("Allow", ["s3:GetObject"], [arn(b.clone(), "*")], "", "*")])
     need_ok(w.s3().put_bucket_policy(b.clone(), pol))?
@@ -737,7 +737,7 @@ fn test_answers_cannot_be_dressed_up_by_strangers(w: World) needs { std.sys.Host
     if !(got.status == 400 || got.status == 403) { fail Failure { why: "response override: ${Answer.show(got)}" } }
 }
 
-fn test_answer_headers_cannot_be_split(w: World) needs { std.sys.Host } fails { Failure } {
+fn test_answer_headers_cannot_be_split(w: World) needs { std.sys.Host, std.os.Libc } fails { Failure } {
     let b = w.bucket(["k"])?
     for value in ["a%0D%0Aset-cookie%3A%20x%3D1", "a%0Aset-cookie%3A%20x%3D1", "a%00b"] {
         let got = signed("GET", w.url, "/$b/k?response-content-disposition=$value", w.root, [], [], [])
@@ -746,7 +746,7 @@ fn test_answer_headers_cannot_be_split(w: World) needs { std.sys.Host } fails { 
     }
 }
 
-fn test_two_readings_of_one_request(w: World) needs { std.sys.Host } fails { Failure } {
+fn test_two_readings_of_one_request(w: World) needs { std.sys.Host, std.os.Libc } fails { Failure } {
     let host = parse_url(w.url).hostport
     let hidden = "GET /hidden HTTP/1.1\r\nhost: $host\r\n\r\n"
     let hl = hidden.len()
@@ -770,7 +770,7 @@ fn test_two_readings_of_one_request(w: World) needs { std.sys.Host } fails { Fai
     }
 }
 
-fn test_odd_requests_do_no_harm(w: World) needs { std.sys.Host } fails { Failure } {
+fn test_odd_requests_do_no_harm(w: World) needs { std.sys.Host, std.os.Libc } fails { Failure } {
     let host = parse_url(w.url).hostport
     let weird: Vec<u8> = [0x16u8, 0x03, 0x01, 0x02, 0x00, 0x01, 0x00, 0x01, 0xfc, 0x03, 0x03]
     let long = std.bytes.Bytes.new()
@@ -809,7 +809,7 @@ fn test_odd_requests_do_no_harm(w: World) needs { std.sys.Host } fails { Failure
     let _ = host
 }
 
-fn test_hostile_documents(w: World) needs { std.sys.Host } fails { Failure } {
+fn test_hostile_documents(w: World) needs { std.sys.Host, std.os.Libc } fails { Failure } {
     let b = w.bucket(["k"])?
     let bomb = std.bytes.Bytes.new()
     bomb.push_str("<!DOCTYPE x [<!ENTITY a \"aaaaaaaaaa\">")
@@ -861,7 +861,7 @@ fn test_hostile_documents(w: World) needs { std.sys.Host } fails { Failure } {
     if kept != std.bytes.of_str("SECRET k") { fail Failure { why: "key changed" } }
 }
 
-fn test_huge_claims_reserve_nothing(w: World) needs { std.sys.Host } fails { Failure } {
+fn test_huge_claims_reserve_nothing(w: World) needs { std.sys.Host, std.os.Libc } fails { Failure } {
     let b = w.bucket()?
     let p = parse_url(w.url)
     let socks: Vec<i32> = []
@@ -888,7 +888,7 @@ fn test_huge_claims_reserve_nothing(w: World) needs { std.sys.Host } fails { Fai
     expect_refused(w.s3().get_object(b, "k"), ["NoSuchKey"])?
 }
 
-fn test_idle_strangers_do_not_shut_others_out(w: World) needs { std.sys.Host } fails { Failure } {
+fn test_idle_strangers_do_not_shut_others_out(w: World) needs { std.sys.Host, std.os.Libc } fails { Failure } {
     let p = parse_url(w.url)
     let socks: Vec<i32> = []
     for _ in 0..800 {
@@ -909,7 +909,7 @@ fn test_idle_strangers_do_not_shut_others_out(w: World) needs { std.sys.Host } f
     if took >= 3_000_000_000 { fail Failure { why: "list_buckets took too long" } }
 }
 
-fn test_no_secret_in_the_log(w: World) needs { std.sys.Host } fails { Failure } {
+fn test_no_secret_in_the_log(w: World) needs { std.sys.Host, std.os.Libc } fails { Failure } {
     let b = w.bucket(["k"])?
     let u = w.user([rule("Allow", ["s3:GetObject"], [arn(b.clone(), "*")])])?
     let _ = signed("GET", w.url, "/$b/k", u.clone(), [], [], [])
@@ -970,7 +970,7 @@ const TESTS: [str; 42] = [
     "test_no_secret_in_the_log",
 ]
 
-fn dispatch_security(name: str, w: World) needs { std.sys.Host } fails { Failure } {
+fn dispatch_security(name: str, w: World) needs { std.sys.Host, std.os.Libc } fails { Failure } {
     match name {
         "test_copy_source_traversal" => test_copy_source_traversal(w)?,
         "test_part_copy_from_a_denied_bucket" => test_part_copy_from_a_denied_bucket(w)?,
@@ -1024,7 +1024,7 @@ pub struct SecuritySummary {
     pub skipped: u64,
 }
 
-pub fn run_security(server: Server, out: str, only: str) -> SecuritySummary needs { std.sys.Host } {
+pub fn run_security(server: Server, out: str, only: str) -> SecuritySummary needs { std.sys.Host, std.os.Libc } {
     let w = World { url: server.url.clone(), root: server.root.clone(), log: server.log.clone() }
     let _ = out
     let selected: Vec<str> = []

@@ -1,6 +1,7 @@
 Package {
     name: "wire"
     version: "0.1.0"
+    ffi: Ffi {}
     deps: [
         Dep { name: "base" }
     ]

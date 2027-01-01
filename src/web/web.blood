@@ -96,8 +96,8 @@ pub fn Web.owns(_w: Web, token: std.sys.Token) -> bool { token.raw & MINE != 0 &
 
 priv fn watch() -> std.sys.Interest { std.sys.Interest.of(.Readable).with(.Writable).with(.Edge) }
 
-pub fn Web.start(mut w: Web, mut poll: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
-    if w.listener >= 0 { return }
+pub fn Web.start(mut w: Web, mut poll: std.sys.Poller) needs { std.sys.Net, std.sys.Poll, std.os.Libc } fails { std.sys.IoError } {
+    if w.listener != -1 { return }
     let fd = std.os.into_raw(move std.sys.Net.listen(w.cfg.addr, std.sys.ListenOptions { reuse_port: w.cfg.reuse_port, backlog: 1024 })?)
     let f = std.os.from_raw(fd)
     let up = try {
@@ -109,21 +109,21 @@ pub fn Web.start(mut w: Web, mut poll: std.sys.Poller) needs { std.sys.Net, std.
     w.listener = fd
 }
 
-pub fn Web.port(w: Web) -> u16 needs { std.sys.Net } {
-    if w.listener < 0 { return 0 }
+pub fn Web.port(w: Web) -> u16 needs { std.sys.Net, std.os.Libc } {
+    if w.listener == -1 { return 0 }
     let f = std.os.from_raw(w.listener)
     let p = std.sys.Net.local_port(f) ?? 0
     let _ = std.os.into_raw(move f)
     p
 }
 
-pub fn Web.stop(mut w: Web, mut poll: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } {
-    if w.listener >= 0 {
+pub fn Web.stop(mut w: Web, mut poll: std.sys.Poller) needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
+    if w.listener != -1 {
         let _ = try std.sys.Poll.deregister(mut poll, w.listener)
         std.sys.Net.close_quiet(move std.os.from_raw(w.listener))
         w.listener = -1
     }
-    for i in 0..w.conns.len() { if w.conns[i].fd >= 0 { w.conns[i].flow.finish(); w.note(i) } }
+    for i in 0..w.conns.len() { if w.conns[i].fd != -1 { w.conns[i].flow.finish(); w.note(i) } }
 }
 
 pub fn Web.busy(w: Web) -> u64 { w.conns.len() - w.free.len() }
@@ -133,11 +133,11 @@ pub fn Web.left(mut w: Web) -> u64 { let n = w.left; w.left = 0; n }
 priv fn Web.note(mut w: Web, i: u64) { if !w.conns[i].noted { w.conns[i].noted = true; w.noted.push(i) } }
 
 /// `stays` says whether a new connection is for this `Web`. If not, another one adopts it.
-pub fn Web.ready(mut w: Web, mut poll: std.sys.Poller, e: std.sys.PollEvent, now: base.Now, mut out: base.Out, stays: |i32| -> bool) needs { std.sys.Net, std.sys.Poll, Peers } {
+pub fn Web.ready(mut w: Web, mut poll: std.sys.Poller, e: std.sys.PollEvent, now: base.Now, mut out: base.Out, stays: |i32| -> bool) needs { std.sys.Net, std.sys.Poll, Peers, std.os.Libc } {
     w.tell_time(now)
     if e.token.raw == LISTENER { w.accept(mut poll, now, mut out, stays); return }
     let i = e.token.raw & 0xffff
-    if i >= w.conns.len() || w.conns[i].fd < 0 || w.conns[i].born != e.token.raw & ~MINE { return }
+    if i >= w.conns.len() || w.conns[i].fd == -1 || w.conns[i].born != e.token.raw & ~MINE { return }
     if e.hangup || e.error { w.conns[i].ending = true }
     if e.readable || e.hangup || e.error { w.conns[i].readable = true }
     if e.writable || e.hangup || e.error { w.conns[i].writable = true }
@@ -147,7 +147,7 @@ pub fn Web.ready(mut w: Web, mut poll: std.sys.Poller, e: std.sys.PollEvent, now
 pub fn Web.send(mut w: Web, mut _poll: std.sys.Poller, move m: base.Mail) {
     let i = m.id & 0xffff
     let id = m.id
-    if i >= w.conns.len() || w.conns[i].fd < 0 { return }
+    if i >= w.conns.len() || w.conns[i].fd == -1 { return }
     if move m.msg is .HttpAct { a } {
         let date = w.date
         w.conns[i].flow.act(id, move a, date)
@@ -155,17 +155,17 @@ pub fn Web.send(mut w: Web, mut _poll: std.sys.Poller, move m: base.Mail) {
     }
 }
 
-pub fn Web.settle(mut w: Web, mut poll: std.sys.Poller, now: base.Now, mut out: base.Out) needs { std.sys.Net, std.sys.Poll } {
+pub fn Web.settle(mut w: Web, mut poll: std.sys.Poller, now: base.Now, mut out: base.Out) needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
     w.tell_time(now)
     for i in std.mem.take(mut w.noted) {
         w.conns[i].noted = false
-        if w.conns[i].fd >= 0 { w.turn(mut poll, i, mut out) }
+        if w.conns[i].fd != -1 { w.turn(mut poll, i, mut out) }
     }
 }
 
-pub fn Web.on_time(mut w: Web, mut poll: std.sys.Poller, now: base.Now, mut out: base.Out, stays: |i32| -> bool) needs { std.sys.Net, std.sys.Poll, Peers } {
+pub fn Web.on_time(mut w: Web, mut poll: std.sys.Poller, now: base.Now, mut out: base.Out, stays: |i32| -> bool) needs { std.sys.Net, std.sys.Poll, Peers, std.os.Libc } {
     w.settle(mut poll, now, mut out)
-    if w.listener >= 0 { w.accept(mut poll, now, mut out, stays) }
+    if w.listener != -1 { w.accept(mut poll, now, mut out, stays) }
     let n = w.conns.len()
     for _ in 0..(n + 99) / 100 {
         if w.sweep >= n {
@@ -175,7 +175,7 @@ pub fn Web.on_time(mut w: Web, mut poll: std.sys.Poller, now: base.Now, mut out:
         }
         let i = w.sweep
         w.sweep += 1
-        if w.conns[i].fd < 0 { continue }
+        if w.conns[i].fd == -1 { continue }
         w.conns[i].flow.tick(now.mono)
         // Costs one refused call at most, and heals a missed event.
         w.conns[i].readable = true
@@ -189,7 +189,7 @@ priv fn Web.tell_time(mut w: Web, now: base.Now) {
     if s != w.date_s { w.date_s = s; w.date = http.date_header(std.time.Timestamp { ns: std.num.min(s, 9_000_000_000).to_i64() * 1_000_000_000 }) }
 }
 
-priv fn Web.accept(mut w: Web, mut poll: std.sys.Poller, now: base.Now, mut out: base.Out, stays: |i32| -> bool) needs { std.sys.Net, std.sys.Poll, Peers } {
+priv fn Web.accept(mut w: Web, mut poll: std.sys.Poller, now: base.Now, mut out: base.Out, stays: |i32| -> bool) needs { std.sys.Net, std.sys.Poll, Peers, std.os.Libc } {
     for _ in 0..1024 {
         let l = std.os.from_raw(w.listener)
         let got: Result<i32, std.sys.IoError> = try { std.os.into_raw(move std.sys.Net.accept_nonblocking(l)?) }
@@ -204,7 +204,7 @@ priv fn Web.accept(mut w: Web, mut poll: std.sys.Poller, now: base.Now, mut out:
     }
 }
 
-pub fn Web.adopt(mut w: Web, mut poll: std.sys.Poller, fd: i32, now: base.Now, mut out: base.Out) needs { std.sys.Net, std.sys.Poll, Peers } {
+pub fn Web.adopt(mut w: Web, mut poll: std.sys.Poller, fd: i32, now: base.Now, mut out: base.Out) needs { std.sys.Net, std.sys.Poll, Peers, std.os.Libc } {
     let f = std.os.from_raw(fd)
     let .Some(ip) = Peers.of(f) else { w.left += 1; std.sys.Net.close_quiet(move f); return }
     if w.busy() >= w.cfg.max_conns && !w.make_room(mut poll, mut out) { w.left += 1; std.sys.Net.close_quiet(move f); return }
@@ -230,12 +230,12 @@ pub fn Web.adopt(mut w: Web, mut poll: std.sys.Poller, fd: i32, now: base.Now, m
 }
 
 /// Ends an idle connection, or one whose request has not fully come. It goes around, so that a new one is the last to be hit.
-priv fn Web.make_room(mut w: Web, mut poll: std.sys.Poller, mut out: base.Out) -> bool needs { std.sys.Net, std.sys.Poll } {
+priv fn Web.make_room(mut w: Web, mut poll: std.sys.Poller, mut out: base.Out) -> bool needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
     let n = w.conns.len()
     for idle in [true, false] {
         for k in 0..n {
             let i = (w.next_out + k) % n
-            if w.conns[i].fd < 0 || !(if idle { w.conns[i].flow.idle() } else { w.conns[i].flow.unasked() }) { continue }
+            if w.conns[i].fd == -1 || !(if idle { w.conns[i].flow.idle() } else { w.conns[i].flow.unasked() }) { continue }
             w.next_out = i + 1
             w.conns[i].flow.cut()
             w.turn(mut poll, i, mut out)
@@ -250,7 +250,7 @@ priv enum Did { Moved(u64), Blocked, Ended, Broke }
 
 priv fn failed(e: std.sys.IoError) -> Did { if e.kind is .WouldBlock { .Blocked } else { .Broke } }
 
-priv fn recv(fd: i32, mut into: std.bytes.Bytes, max: u64) -> Did needs { std.sys.Net } {
+priv fn recv(fd: i32, mut into: std.bytes.Bytes, max: u64) -> Did needs { std.sys.Net, std.os.Libc } {
     let f = std.os.from_raw(fd)
     let r: Did = try {
         let n = std.sys.Net.recv_upto(f, mut into, max)?
@@ -260,7 +260,7 @@ priv fn recv(fd: i32, mut into: std.bytes.Bytes, max: u64) -> Did needs { std.sy
     r
 }
 
-priv fn write(fd: i32, tx: std.VecDeque<Seg>) -> Did needs { std.sys.Net } {
+priv fn write(fd: i32, tx: std.VecDeque<Seg>) -> Did needs { std.sys.Net, std.os.Libc } {
     let .Some(a) = tx.front() else { return .Moved(0) }
     let f = std.os.from_raw(fd)
     let none: Vec<u8> = []
@@ -286,7 +286,7 @@ priv fn Web.keep_buf(mut w: Web, move b: Vec<u8>) {
     w.pool.push(move kept)
 }
 
-priv fn Web.turn(mut w: Web, mut poll: std.sys.Poller, i: u64, mut out: base.Out) needs { std.sys.Net, std.sys.Poll } {
+priv fn Web.turn(mut w: Web, mut poll: std.sys.Poller, i: u64, mut out: base.Out) needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
     let fd = w.conns[i].fd
     let lingered = w.conns[i].flow.stage == Stage.Linger
     let turns: u64 = 0

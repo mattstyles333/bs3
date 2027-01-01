@@ -538,7 +538,7 @@ priv fn bm_read_request(
     mut poll: std.sys.Poller,
     deadline_ms: u64,
     stop: std.sync.Shared<std.sync.Atomic<bool>>,
-) -> (std.bytes.Bytes, bool) needs { bs3blk.BootClock, std.sys.Net, std.sys.Poll } {
+) -> (std.bytes.Bytes, bool) needs { bs3blk.BootClock, std.sys.Net, std.sys.Poll, std.os.Libc } {
     let req = std.bytes.Bytes.new()
     let complete = false
     let broken = false
@@ -594,7 +594,7 @@ priv fn bm_send_response(
     deadline_ms: u64,
     stop: std.sync.Shared<std.sync.Atomic<bool>>,
     wire: str,
-) needs { bs3blk.BootClock, std.sys.Net, std.sys.Poll } {
+) needs { bs3blk.BootClock, std.sys.Net, std.sys.Poll, std.os.Libc } {
     let modified = match try std.sys.Poll.modify(mut poll, fd_raw, std.sys.Token { raw: bm_TOKEN_CONN }, std.sys.Interest.of(.Writable)) {
         .Ok(_) => true,
         .Err(_) => false,
@@ -635,7 +635,7 @@ priv fn bm_handle_connection(
     vol: Volume,
     metrics: BlockMetrics,
     stop: std.sync.Shared<std.sync.Atomic<bool>>,
-) needs { bs3blk.BootClock, std.sys.Net, std.sys.Poll } {
+) needs { bs3blk.BootClock, std.sys.Net, std.sys.Poll, std.os.Libc } {
     defer std.sys.Net.close_quiet(std.os.from_raw(fd_raw))
     let now = match bm_now_ms() {
         .Some(v) => v,
@@ -673,7 +673,7 @@ priv fn bm_accept_batch(
     vol: Volume,
     metrics: BlockMetrics,
     stop: std.sync.Shared<std.sync.Atomic<bool>>,
-) needs { bs3blk.BootClock, std.sys.Net, std.sys.Poll } {
+) needs { bs3blk.BootClock, std.sys.Net, std.sys.Poll, std.os.Libc } {
     let accepted: u64 = 0
     while accepted < bm_ACCEPT_BATCH {
         if bm_stop_requested(stop) { break }
@@ -714,7 +714,7 @@ pub fn serve_metrics_loop(
     vol: Volume,
     metrics: BlockMetrics,
     stop: std.sync.Shared<std.sync.Atomic<bool>>,
-) -> Result<(), BlkErr> needs { bs3blk.BootClock, std.sys.Net, std.sys.Poll } {
+) -> Result<(), BlkErr> needs { bs3blk.BootClock, std.sys.Net, std.sys.Poll, std.os.Libc } {
     if !bm_is_loopback(addr) {
         return Result.Err(BlkErr { errno: EINVAL, msg: "metrics listener must bind a loopback address" })
     }

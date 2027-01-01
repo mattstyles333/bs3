@@ -269,7 +269,7 @@ fn test_s3cmd(c: ClientTest) needs { std.sys.Host } fails { Failure } {
     let _ = run_prog(c, mut6, [], true)?;
 }
 
-fn test_multipart_transfers(c: ClientTest) needs { std.sys.Host, std.sys.Threads } fails { Failure } {
+fn test_multipart_transfers(c: ClientTest) needs { std.sys.Host, std.sys.Threads, std.os.Libc } fails { Failure } {
     let tree = make_tree(c.home.clone())?
     let api = api_of(c.url.clone(), c.key.clone())
     need_ok(api.create_bucket(c.bucket.clone()))?
@@ -340,7 +340,7 @@ struct PartBatch {
     assignments: Vec<(u64, Vec<u8>)>,
 }
 
-fn upload_batch_run(move a: PartBatch) -> Vec<(u64, u32, str)> needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+fn upload_batch_run(move a: PartBatch) -> Vec<(u64, u32, str)> needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.os.Libc } {
     let out: Vec<(u64, u32, str)> = []
     let api = api_of(a.url.clone(), a.key.clone())
     for pair in a.assignments {
@@ -350,7 +350,7 @@ fn upload_batch_run(move a: PartBatch) -> Vec<(u64, u32, str)> needs { std.sys.C
     out
 }
 
-fn test_early_answers_close_the_connection(c: ClientTest) needs { std.sys.Host } fails { Failure } {
+fn test_early_answers_close_the_connection(c: ClientTest) needs { std.sys.Host, std.os.Libc } fails { Failure } {
     let api = api_of(c.url.clone(), c.key.clone())
     need_ok(api.create_bucket(c.bucket.clone()))?
     let bad = Key { name: c.key.name.clone(), id: c.key.id.clone(), access: c.key.access.clone(), secret: "wrong", token: "" }
@@ -376,7 +376,7 @@ struct WriterArg {
     size: u64,
 }
 
-fn writer_run(move a: WriterArg) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+fn writer_run(move a: WriterArg) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.os.Libc } {
     let api = api_of(a.url.clone(), a.key.clone())
     let body = bytes_n(a.letter, a.size)
     let going = true
@@ -394,7 +394,7 @@ struct ReaderArg {
     size: u64,
 }
 
-fn reader_run(move a: ReaderArg) -> (u64, u64) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+fn reader_run(move a: ReaderArg) -> (u64, u64) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.os.Libc } {
     let api = api_of(a.url.clone(), a.key.clone())
     let reads: u64 = 0
     let wrong: u64 = 0
@@ -413,7 +413,7 @@ fn reader_run(move a: ReaderArg) -> (u64, u64) needs { std.sys.Clock, std.sys.Ne
     (reads, wrong)
 }
 
-fn test_readers_never_see_a_mix(c: ClientTest) needs { std.sys.Host, std.sys.Threads } fails { Failure } {
+fn test_readers_never_see_a_mix(c: ClientTest) needs { std.sys.Host, std.sys.Threads, std.os.Libc } fails { Failure } {
     let api = api_of(c.url.clone(), c.key.clone())
     need_ok(api.create_bucket(c.bucket.clone()))?
     let size: u64 = 300_000
@@ -476,13 +476,13 @@ struct WinnerArg {
     n: u64,
 }
 
-fn winner_run(move a: WinnerArg) -> (u64, u32) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+fn winner_run(move a: WinnerArg) -> (u64, u32) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.os.Libc } {
     let api = api_of(a.url.clone(), a.key.clone())
     let r = api.put_object(a.bucket.clone(), a.key_name.clone(), std.bytes.of_str("${a.n}"), if_none_match: "*")
     (a.n, r.status)
 }
 
-fn test_one_winner(c: ClientTest) needs { std.sys.Host, std.sys.Threads } fails { Failure } {
+fn test_one_winner(c: ClientTest) needs { std.sys.Host, std.sys.Threads, std.os.Libc } fails { Failure } {
     let api = api_of(c.url.clone(), c.key.clone())
     need_ok(api.create_bucket(c.bucket.clone()))?
     for i in 0..30u64 {
@@ -531,7 +531,7 @@ const CLIENT_TESTS: [str; 9] = [
     "test_one_winner",
 ]
 
-fn dispatch_client(name: str, c: ClientTest) needs { std.sys.Host, std.sys.Threads } fails { Failure } {
+fn dispatch_client(name: str, c: ClientTest) needs { std.sys.Host, std.sys.Threads, std.os.Libc } fails { Failure } {
     match name {
         "test_aws" => test_aws(c)?,
         "test_mc" => test_mc(c)?,
@@ -546,7 +546,7 @@ fn dispatch_client(name: str, c: ClientTest) needs { std.sys.Host, std.sys.Threa
     }
 }
 
-pub fn run_clients(server: Server, out: str, only: str) -> SecuritySummary needs { std.sys.Host, std.sys.Threads } {
+pub fn run_clients(server: Server, out: str, only: str) -> SecuritySummary needs { std.sys.Host, std.sys.Threads, std.os.Libc } {
     let selected: Vec<str> = []
     for t in CLIENT_TESTS { if only.is_empty() || t.contains(only) { selected.push(t.clone()) } }
     let passed: u64 = 0

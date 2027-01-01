@@ -1599,7 +1599,7 @@ priv struct MetricsThreadArg {
     stop: std.sync.Shared<std.sync.Atomic<bool>>,
 }
 
-priv fn metrics_thread_main(move arg: MetricsThreadArg) -> bool needs { bs3blk.BootClock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio } {
+priv fn metrics_thread_main(move arg: MetricsThreadArg) -> bool needs { bs3blk.BootClock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.os.Libc } {
     let MetricsThreadArg { addr, token, volume, driver, vol, metrics, stop } = move arg
     let res: Result<(), bs3blk.BlkErr> = try {
         Result.Ok(bs3blk.serve_metrics_loop(addr, token, volume, driver, vol, metrics, stop)?)
@@ -1625,7 +1625,7 @@ priv fn metrics_start(
     stop: std.sync.Shared<std.sync.Atomic<bool>>,
     volume_label: str,
     driver_label: str,
-) -> Result<Option<std.sys.Thread<bool>>, str> needs { bs3blk.BlkSlots, bs3blk.BootClock, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Threads } {
+) -> Result<Option<std.sys.Thread<bool>>, str> needs { bs3blk.BlkSlots, bs3blk.BootClock, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Threads, std.os.Libc } {
     let addr = match addr_opt {
         .Some(a) => a,
         .None => return .Ok(.None),

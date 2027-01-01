@@ -279,11 +279,11 @@ priv fn print_header() needs { std.sys.Stdio } {
 // NBD wire client
 // ---------------------------------------------------------------------------
 
-priv fn wire_close(fd: i32) needs { std.sys.Net } {
+priv fn wire_close(fd: i32) needs { std.sys.Net, std.os.Libc } {
     if fd >= 0 { std.sys.Net.close_quiet(std.os.from_raw(fd)) }
 }
 
-priv fn wire_send2(fd: i32, head: [u8], body: [u8]) needs { std.sys.Net } fails { Fail } {
+priv fn wire_send2(fd: i32, head: [u8], body: [u8]) needs { std.sys.Net, std.os.Libc } fails { Fail } {
     let head_len = head.len()
     let total = head_len + body.len()
     let at: u64 = 0
@@ -304,7 +304,7 @@ priv fn wire_send2(fd: i32, head: [u8], body: [u8]) needs { std.sys.Net } fails 
     }
 }
 
-priv fn wire_recv_exact(fd: i32, mut buf: std.bytes.Bytes, len: u64) needs { std.sys.Net } fails { Fail } {
+priv fn wire_recv_exact(fd: i32, mut buf: std.bytes.Bytes, len: u64) needs { std.sys.Net, std.os.Libc } fails { Fail } {
     while buf.len() < len {
         let f = std.os.from_raw(fd)
         let want = len - buf.len()
@@ -328,7 +328,7 @@ priv struct NbdEnd {
     tflags: u16
 }
 
-priv fn nbd_handshake(fd: i32, export_name: str) -> (u64, u16) needs { std.sys.Net } fails { Fail } {
+priv fn nbd_handshake(fd: i32, export_name: str) -> (u64, u16) needs { std.sys.Net, std.os.Libc } fails { Fail } {
     let g = std.bytes.Bytes.new()
     wire_recv_exact(fd, mut g, 18)?
     let gv = g.view_of()
@@ -430,7 +430,7 @@ priv fn nbd_connect(unix_path: str, tcp_addr: str, export_name: str) -> NbdEnd n
     NbdEnd { fd, export_size: ans.0, tflags: ans.1 }
 }
 
-priv fn nbd_disconnect(fd: i32) needs { std.sys.Net } {
+priv fn nbd_disconnect(fd: i32) needs { std.sys.Net, std.os.Libc } {
     let h = std.bytes.Bytes.with_capacity(28)
     h.push_u32_be(nbd.REQUEST_MAGIC)
     h.push_u16_be(0)
@@ -491,7 +491,7 @@ priv fn pipe_note(mut p: Pipe, msg: str) {
     if p.first_err.is_empty() { p.first_err = msg.clone() }
 }
 
-priv fn send_op(mut p: Pipe, cmd: u16, flags: u16, off: u64, len: u64, payload: [u8], verify: bool, sample: bool) needs { std.sys.Net, std.sys.Clock } fails { Fail } {
+priv fn send_op(mut p: Pipe, cmd: u16, flags: u16, off: u64, len: u64, payload: [u8], verify: bool, sample: bool) needs { std.sys.Net, std.sys.Clock, std.os.Libc } fails { Fail } {
     let h = p.next_handle
     p.next_handle += 1
     p.head.clear()
@@ -506,7 +506,7 @@ priv fn send_op(mut p: Pipe, cmd: u16, flags: u16, off: u64, len: u64, payload: 
     p.inflight.push(Inflight { handle: h, cmd, len, off, sent_ns: sent, verify, sample })
 }
 
-priv fn drain_one(mut p: Pipe, chunk: [u8]) needs { std.sys.Net, std.sys.Clock } fails { Fail } {
+priv fn drain_one(mut p: Pipe, chunk: [u8]) needs { std.sys.Net, std.sys.Clock, std.os.Libc } fails { Fail } {
     p.hdr.clear()
     wire_recv_exact(p.fd, mut p.hdr, 16)?
     let hv = p.hdr.view_of()
@@ -544,7 +544,7 @@ priv fn drain_one(mut p: Pipe, chunk: [u8]) needs { std.sys.Net, std.sys.Clock }
     if item.sample { p.lats.push(dt) }
 }
 
-priv fn nbd_run_phase(fd: i32, phase: Phase, w: u64, cfg: PhaseCfg) -> Pipe needs { std.sys.Net, std.sys.Clock } fails { Fail } {
+priv fn nbd_run_phase(fd: i32, phase: Phase, w: u64, cfg: PhaseCfg) -> Pipe needs { std.sys.Net, std.sys.Clock, std.os.Libc } fails { Fail } {
     let chunk = loadgen_body(3, BLK_PATTERN_LEN)
     let p = Pipe {
         fd,
@@ -878,7 +878,7 @@ priv fn release_dev_arg(move a: DevArg) {
     std.sync.Shared.release_mutex(move a.acc)
 }
 
-priv fn dev_worker_entry(move a: DevArg) needs { std.sys.Fs, std.sys.Clock } {
+priv fn dev_worker_entry(move a: DevArg) needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
     let fd = std.os.from_raw(a.raw_fd)
     std.sync.Shared.with(a.ready) { r => { let _ = r.fetch_add(1, .SeqCst) } }
     while (std.sync.Shared.with(a.start) { s => s.load(.SeqCst) }) == 0 {
@@ -898,7 +898,7 @@ priv fn dev_worker_entry(move a: DevArg) needs { std.sys.Fs, std.sys.Clock } {
     release_dev_arg(move a)
 }
 
-priv fn run_dev_phase(phase: Phase, cfg: PhaseCfg, raw_fd: i32) -> PhaseReport needs { std.sys.Fs, std.sys.Clock, std.sys.Threads } {
+priv fn run_dev_phase(phase: Phase, cfg: PhaseCfg, raw_fd: i32) -> PhaseReport needs { std.sys.Fs, std.sys.Clock, std.sys.Threads, std.os.Libc } {
     let ready = std.sync.Shared.new_atomic<u64>(0)
     let start = std.sync.Shared.new_atomic<u64>(0)
     let acc = std.sync.Shared.new_mutex<Accum>(Accum.fresh())

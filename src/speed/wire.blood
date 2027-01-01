@@ -1,3 +1,3 @@
 namespace speed.wire
 
-pub fn main() -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Stdio } { wire.speed.bench() }
+pub fn main() -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.os.Libc } { wire.speed.bench() }

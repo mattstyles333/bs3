@@ -84,7 +84,7 @@ pub struct ListOpts {
     pub max_keys: u64 = 0
 }
 
-pub fn Api.request(a: Api, method: str, target: str, headers: Vec<(str, str)> = [], body: Vec<u8> = []) -> Answer needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+pub fn Api.request(a: Api, method: str, target: str, headers: Vec<(str, str)> = [], body: Vec<u8> = []) -> Answer needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.os.Libc } {
     let hs: Vec<(str, str)> = []
     for x in headers { hs.push(x.clone()) }
     if !a.key.token.is_empty() { hs.push(("x-amz-security-token", a.key.token.clone())) }
@@ -94,23 +94,23 @@ pub fn Api.request(a: Api, method: str, target: str, headers: Vec<(str, str)> = 
 
 // ---- S3 buckets ----
 
-pub fn Api.create_bucket(a: Api, bucket: str, lock: bool = false) -> Answer needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+pub fn Api.create_bucket(a: Api, bucket: str, lock: bool = false) -> Answer needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.os.Libc } {
     let h: Vec<(str, str)> = []
     if lock { h.push(("x-amz-bucket-object-lock-enabled", "true")) }
     a.request("PUT", target_of(bucket), h, [])
 }
 
-pub fn Api.delete_bucket(a: Api, bucket: str) -> Answer needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+pub fn Api.delete_bucket(a: Api, bucket: str) -> Answer needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.os.Libc } {
     a.request("DELETE", target_of(bucket), [], [])
 }
 
-pub fn Api.list_buckets(a: Api) -> Answer needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+pub fn Api.list_buckets(a: Api) -> Answer needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.os.Libc } {
     a.request("GET", "/", [], [])
 }
 
 // ---- S3 objects ----
 
-pub fn Api.put_object(a: Api, bucket: str, key: str, body: Vec<u8> = [], opts: PutOpts = PutOpts {}) -> Answer needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+pub fn Api.put_object(a: Api, bucket: str, key: str, body: Vec<u8> = [], opts: PutOpts = PutOpts {}) -> Answer needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.os.Libc } {
     let h: Vec<(str, str)> = []
     if !opts.content_type.is_empty() { h.push(("content-type", opts.content_type.clone())) }
     if !opts.sse_customer_key.is_empty() {
@@ -128,7 +128,7 @@ pub fn Api.put_object(a: Api, bucket: str, key: str, body: Vec<u8> = [], opts: P
     a.request("PUT", target_key(bucket, key), h, body)
 }
 
-pub fn Api.get_object(a: Api, bucket: str, key: str, opts: GetOpts = GetOpts {}) -> Answer needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+pub fn Api.get_object(a: Api, bucket: str, key: str, opts: GetOpts = GetOpts {}) -> Answer needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.os.Libc } {
     let q: Vec<(str, str)> = []
     if !opts.version_id.is_empty() { q.push(("versionId", opts.version_id.clone())) }
     let h: Vec<(str, str)> = []
@@ -142,7 +142,7 @@ pub fn Api.get_object(a: Api, bucket: str, key: str, opts: GetOpts = GetOpts {})
     a.request("GET", target_key(bucket, key, query_of(q)), h, [])
 }
 
-pub fn Api.head_object(a: Api, bucket: str, key: str, opts: GetOpts = GetOpts {}) -> Answer needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+pub fn Api.head_object(a: Api, bucket: str, key: str, opts: GetOpts = GetOpts {}) -> Answer needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.os.Libc } {
     let q: Vec<(str, str)> = []
     if !opts.version_id.is_empty() { q.push(("versionId", opts.version_id.clone())) }
     let h: Vec<(str, str)> = []
@@ -155,7 +155,7 @@ pub fn Api.head_object(a: Api, bucket: str, key: str, opts: GetOpts = GetOpts {}
     a.request("HEAD", target_key(bucket, key, query_of(q)), h, [])
 }
 
-pub fn Api.delete_object(a: Api, bucket: str, key: str, opts: DeleteOpts = DeleteOpts {}) -> Answer needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+pub fn Api.delete_object(a: Api, bucket: str, key: str, opts: DeleteOpts = DeleteOpts {}) -> Answer needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.os.Libc } {
     let q: Vec<(str, str)> = []
     if !opts.version_id.is_empty() { q.push(("versionId", opts.version_id.clone())) }
     let h: Vec<(str, str)> = []
@@ -163,7 +163,7 @@ pub fn Api.delete_object(a: Api, bucket: str, key: str, opts: DeleteOpts = Delet
     a.request("DELETE", target_key(bucket, key, query_of(q)), h, [])
 }
 
-pub fn Api.delete_objects(a: Api, bucket: str, objects: Vec<(str, str)>, bypass: bool = false) -> Answer needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+pub fn Api.delete_objects(a: Api, bucket: str, objects: Vec<(str, str)>, bypass: bool = false) -> Answer needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.os.Libc } {
     let body = "<Delete xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">"
     for o in objects {
         body.push("<Object><Key>${xml_escape(o.0)}</Key>")
@@ -177,12 +177,12 @@ pub fn Api.delete_objects(a: Api, bucket: str, objects: Vec<(str, str)>, bypass:
     a.request("POST", target_of(bucket, "delete"), h, bytes)
 }
 
-pub fn Api.copy_object(a: Api, bucket: str, key: str, copy_source: str) -> Answer needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+pub fn Api.copy_object(a: Api, bucket: str, key: str, copy_source: str) -> Answer needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.os.Libc } {
     let h: Vec<(str, str)> = [("x-amz-copy-source", copy_source.clone())]
     a.request("PUT", target_key(bucket, key), h, [])
 }
 
-pub fn Api.list_objects_v2(a: Api, bucket: str, opts: ListOpts = ListOpts {}) -> Answer needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+pub fn Api.list_objects_v2(a: Api, bucket: str, opts: ListOpts = ListOpts {}) -> Answer needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.os.Libc } {
     let q: Vec<(str, str)> = [("list-type", "2")]
     if !opts.prefix.is_empty() { q.push(("prefix", opts.prefix.clone())) }
     if !opts.delimiter.is_empty() { q.push(("delimiter", opts.delimiter.clone())) }
@@ -192,23 +192,23 @@ pub fn Api.list_objects_v2(a: Api, bucket: str, opts: ListOpts = ListOpts {}) ->
 
 // ---- multipart ----
 
-pub fn Api.create_multipart_upload(a: Api, bucket: str, key: str) -> Answer needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+pub fn Api.create_multipart_upload(a: Api, bucket: str, key: str) -> Answer needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.os.Libc } {
     a.request("POST", target_key(bucket, key, "uploads"), [], [])
 }
 
 pub fn upload_id(a: Answer) -> str { xml_between(Answer.text(a), "<UploadId>", "</UploadId>") }
 
-pub fn Api.upload_part(a: Api, bucket: str, key: str, upload: str, part: u64, body: Vec<u8>) -> Answer needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+pub fn Api.upload_part(a: Api, bucket: str, key: str, upload: str, part: u64, body: Vec<u8>) -> Answer needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.os.Libc } {
     let q = query_of([("partNumber", "$part"), ("uploadId", upload.clone())])
     a.request("PUT", target_key(bucket, key, q), [], body)
 }
 
-pub fn Api.upload_part_copy(a: Api, bucket: str, key: str, upload: str, part: u64, copy_source: str) -> Answer needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+pub fn Api.upload_part_copy(a: Api, bucket: str, key: str, upload: str, part: u64, copy_source: str) -> Answer needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.os.Libc } {
     let q = query_of([("partNumber", "$part"), ("uploadId", upload.clone())])
     a.request("PUT", target_key(bucket, key, q), [("x-amz-copy-source", copy_source.clone())], [])
 }
 
-pub fn Api.complete_multipart_upload(a: Api, bucket: str, key: str, upload: str, parts: Vec<(u64, str)>) -> Answer needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+pub fn Api.complete_multipart_upload(a: Api, bucket: str, key: str, upload: str, parts: Vec<(u64, str)>) -> Answer needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.os.Libc } {
     let body = "<CompleteMultipartUpload xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">"
     for p in parts { body.push("<Part><ETag>${xml_escape(p.1)}</ETag><PartNumber>${p.0}</PartNumber></Part>") }
     body.push("</CompleteMultipartUpload>")
@@ -218,16 +218,16 @@ pub fn Api.complete_multipart_upload(a: Api, bucket: str, key: str, upload: str,
 
 // ---- bucket settings and object locks ----
 
-pub fn Api.put_bucket_versioning(a: Api, bucket: str, status: str) -> Answer needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+pub fn Api.put_bucket_versioning(a: Api, bucket: str, status: str) -> Answer needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.os.Libc } {
     let body = std.bytes.of_str("<VersioningConfiguration xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Status>${xml_escape(status)}</Status></VersioningConfiguration>")
     a.request("PUT", target_of(bucket, "versioning"), [("content-type", "application/xml")], body)
 }
 
-pub fn Api.put_bucket_policy(a: Api, bucket: str, policy: str) -> Answer needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+pub fn Api.put_bucket_policy(a: Api, bucket: str, policy: str) -> Answer needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.os.Libc } {
     a.request("PUT", target_of(bucket, "policy"), [("content-type", "application/json")], std.bytes.of_str(policy))
 }
 
-pub fn Api.put_object_retention(a: Api, bucket: str, key: str, version_id: str, mode: str, until: str, bypass: bool = false) -> Answer needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+pub fn Api.put_object_retention(a: Api, bucket: str, key: str, version_id: str, mode: str, until: str, bypass: bool = false) -> Answer needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.os.Libc } {
     let q: Vec<(str, str)> = []
     if !version_id.is_empty() { q.push(("versionId", version_id.clone())) }
     let query = if q.is_empty() { "retention" } else { "retention&${query_of(q)}" }
@@ -237,7 +237,7 @@ pub fn Api.put_object_retention(a: Api, bucket: str, key: str, version_id: str, 
     a.request("PUT", target_key(bucket, key, query), h, body)
 }
 
-pub fn Api.put_object_legal_hold(a: Api, bucket: str, key: str, version_id: str, status: str) -> Answer needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+pub fn Api.put_object_legal_hold(a: Api, bucket: str, key: str, version_id: str, status: str) -> Answer needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.os.Libc } {
     let q: Vec<(str, str)> = []
     if !version_id.is_empty() { q.push(("versionId", version_id.clone())) }
     let query = if q.is_empty() { "legal-hold" } else { "legal-hold&${query_of(q)}" }
@@ -276,7 +276,7 @@ pub fn delete_error_codes(a: Answer) -> Vec<str> {
 
 // ---- IAM and STS ----
 
-pub fn Api.iam(a: Api, action: str, params: Vec<(str, str)>) -> Answer needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+pub fn Api.iam(a: Api, action: str, params: Vec<(str, str)>) -> Answer needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.os.Libc } {
     let sts = action == "AssumeRole" || action == "GetSessionToken" || action == "GetCallerIdentity"
     let service = if sts { "sts" } else { "iam" }
     let version = if sts { "2011-06-15" } else { "2010-05-08" }
@@ -289,19 +289,19 @@ pub fn Api.iam(a: Api, action: str, params: Vec<(str, str)>) -> Answer needs { s
     send("POST", a.url, "/", signed, body)
 }
 
-pub fn create_user(url: str, root: Key, name: str) -> Answer needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+pub fn create_user(url: str, root: Key, name: str) -> Answer needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.os.Libc } {
     api_of(url, root).iam("CreateUser", [("UserName", name.clone())])
 }
 
-pub fn put_user_policy(url: str, root: Key, user: str, policy_name: str, policy: str) -> Answer needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+pub fn put_user_policy(url: str, root: Key, user: str, policy_name: str, policy: str) -> Answer needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.os.Libc } {
     api_of(url, root).iam("PutUserPolicy", [("UserName", user.clone()), ("PolicyName", policy_name.clone()), ("PolicyDocument", policy.clone())])
 }
 
-pub fn create_access_key(url: str, root: Key, user: str) -> Answer needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+pub fn create_access_key(url: str, root: Key, user: str) -> Answer needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.os.Libc } {
     api_of(url, root).iam("CreateAccessKey", [("UserName", user.clone())])
 }
 
-pub fn update_access_key(url: str, root: Key, user: str, access_id: str, status: str) -> Answer needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+pub fn update_access_key(url: str, root: Key, user: str, access_id: str, status: str) -> Answer needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.os.Libc } {
     api_of(url, root).iam("UpdateAccessKey", [("UserName", user.clone()), ("AccessKeyId", access_id.clone()), ("Status", status.clone())])
 }
 
@@ -368,7 +368,7 @@ pub fn Api.presigned_post(a: Api, bucket: str, key: str, fields: Vec<(str, str)>
     out
 }
 
-pub fn post_multipart(url: str, bucket: str, fields: Vec<(str, str)>, filename: str, data: Vec<u8>) -> Answer needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+pub fn post_multipart(url: str, bucket: str, fields: Vec<(str, str)>, filename: str, data: Vec<u8>) -> Answer needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.os.Libc } {
     let boundary = "----bs3suiteboundary7MA4YWxkTrZu0gW"
     let body = std.bytes.Bytes.new()
     for f in fields {

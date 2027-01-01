@@ -267,7 +267,7 @@ priv fn founders(s: Settings) -> (Vec<u8>, Vec<base.Disk>) needs { std.sys.Fs, d
     (move id, move out)
 }
 
-priv fn begin(s: Settings, bad: Vec<Bad>) -> Start needs { std.sys.Host, disk.Volume } fails { BadSetting, std.sys.IoError, std.os.Errno } {
+priv fn begin(s: Settings, bad: Vec<Bad>) -> Start needs { std.sys.Host, disk.Volume, std.os.Libc } fails { BadSetting, std.sys.IoError, std.os.Errno } {
     let looks: Vec<Look> = []
     for d in s.data { looks.push(look(d)?) }
     let wiping: Vec<str> = []
@@ -378,7 +378,7 @@ enum Seat {
 }
 priv enum Store { Memory { c: MemoryStore }, Disks { c: DiskStore<meta.Meta>, dirs: Vec<str> } }
 
-fn run_all(s: Settings, own: str, seats: Seats, move store: Store, cluster: Option<(base.Cluster, Links)>, ring: crypt.Ring, signals: std.sys.SignalWatcher) -> Option<u8> needs { Limits, std.sys.Host, std.tasks.Tasks, web.Peers, base.Drives, base.LogStore, base.Outbound } fails { std.sys.IoError } {
+fn run_all(s: Settings, own: str, seats: Seats, move store: Store, cluster: Option<(base.Cluster, Links)>, ring: crypt.Ring, signals: std.sys.SignalWatcher) -> Option<u8> needs { Limits, std.sys.Host, std.tasks.Tasks, web.Peers, base.Drives, base.LogStore, base.Outbound, std.os.Libc } fails { std.sys.IoError } {
     let conns = conns_for(raise_files(), s.gates)
     let count = seats.count()
     let jobs = std.sync.Channel.new<Seat>(count + 1)
@@ -435,7 +435,7 @@ fn open_poll(mut wakers: Vec<std.sys.Waker>) -> std.sys.Poller needs { std.sys.P
     poll
 }
 
-priv fn take_seats(jobs: std.sync.Channel<Seat>, p: Post, addr: std.sys.SocketAddr) needs { std.sys.Dns, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Random, web.Peers, base.Drives, base.LogStore, base.Outbound } {
+priv fn take_seats(jobs: std.sync.Channel<Seat>, p: Post, addr: std.sys.SocketAddr) needs { std.sys.Dns, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Random, web.Peers, base.Drives, base.LogStore, base.Outbound, std.os.Libc } {
     std.tasks.parallel_for(32) { _i => take_seat(jobs, p, addr) }
 }
 
@@ -457,7 +457,7 @@ fn call_roll(jobs: std.sync.Channel<Seat>, p: Post, until: u64) needs { std.sys.
     }
 }
 
-priv fn take_seat(jobs: std.sync.Channel<Seat>, p: Post, addr: std.sys.SocketAddr) needs { std.sys.Dns, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Random, web.Peers, base.Drives, base.LogStore, base.Outbound } {
+priv fn take_seat(jobs: std.sync.Channel<Seat>, p: Post, addr: std.sys.SocketAddr) needs { std.sys.Dns, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Random, web.Peers, base.Drives, base.LogStore, base.Outbound, std.os.Libc } {
     let .Ok(s) = jobs.try_recv() else { return }
     match move s {
         .Gate { seat, poll, w, c } => {

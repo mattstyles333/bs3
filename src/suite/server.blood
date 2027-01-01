@@ -51,7 +51,7 @@ fn spawn_server(binary: str, port: u16, options: Vec<str>, env_extra: Vec<(str, 
     }
 }
 
-pub fn wait_for(url: str, root: Key, seconds: u64) -> bool needs { std.sys.Host } {
+pub fn wait_for(url: str, root: Key, seconds: u64) -> bool needs { std.sys.Host, std.os.Libc } {
     let deadline = std.sys.Clock.now() + seconds * 1_000_000_000
     while std.sys.Clock.now() < deadline {
         let a = api_of(url, root).list_buckets()
@@ -86,14 +86,14 @@ struct Relay {
     backend_shut: bool,
 }
 
-fn relay_close(mut r: Relay) needs { std.sys.Net } {
+fn relay_close(mut r: Relay) needs { std.sys.Net, std.os.Libc } {
     std.sys.Net.close_quiet(std.os.from_raw(r.client))
     std.sys.Net.close_quiet(std.os.from_raw(r.backend))
     r.to_backend.clear()
     r.to_client.clear()
 }
 
-fn relay_flush(fd: i32, mut pending: std.bytes.Bytes) -> bool needs { std.sys.Net } {
+fn relay_flush(fd: i32, mut pending: std.bytes.Bytes) -> bool needs { std.sys.Net, std.os.Libc } {
     let f = std.os.from_raw(fd)
     let all = true
     while pending.len() > 0 {
@@ -107,7 +107,7 @@ fn relay_flush(fd: i32, mut pending: std.bytes.Bytes) -> bool needs { std.sys.Ne
     all
 }
 
-fn accept_conn(listener: i32) -> Option<std.os.Fd> needs { std.sys.Net } {
+fn accept_conn(listener: i32) -> Option<std.os.Fd> needs { std.sys.Net, std.os.Libc } {
     let lf = std.os.from_raw(listener)
     let res = try std.sys.Net.accept_nonblocking(lf)
     let _ = std.os.into_raw(move lf)
@@ -117,13 +117,13 @@ fn accept_conn(listener: i32) -> Option<std.os.Fd> needs { std.sys.Net } {
     }
 }
 
-fn shutdown_write_raw(raw: i32) needs { std.sys.Net } {
+fn shutdown_write_raw(raw: i32) needs { std.sys.Net, std.os.Libc } {
     let f = std.os.from_raw(raw)
     let _ = try std.sys.Net.shutdown_write(f)
     let _ = std.os.into_raw(move f)
 }
 
-fn proxy_run(move a: ProxyArg) needs { std.sys.Net, std.sys.Poll } {
+fn proxy_run(move a: ProxyArg) needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
     let ProxyArg { listener, stop, backends } = move a
     let poll = try { std.sys.Poll.open()? } catch {
         std.sys.IoError { .. } => { std.sync.Shared.release_atomic(move stop); std.sys.Net.close_quiet(std.os.from_raw(listener)); return }
@@ -239,7 +239,7 @@ pub struct Proxy {
     stop: std.sync.Shared<std.sync.Atomic<bool>>,
 }
 
-fn start_proxy(move backends: Vec<u16>) -> Option<(Proxy, u16)> needs { std.sys.Net, std.sys.Poll, std.sys.Threads } {
+fn start_proxy(move backends: Vec<u16>) -> Option<(Proxy, u16)> needs { std.sys.Net, std.sys.Poll, std.sys.Threads, std.os.Libc } {
     let bind = try { std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1024 })? } catch { std.sys.IoError { .. } => return .None }
     let port = try { std.sys.Net.local_port(bind)? } catch { std.sys.IoError { .. } => { std.sys.Net.close_quiet(move bind); return .None } }
     let raw = std.os.into_raw(move bind)
@@ -295,11 +295,11 @@ fn panic_word(text: str) -> bool {
     w == "panic" || w == "trap" || w == "trapped"
 }
 
-pub fn Server.start(binary: str, log: str, options: Vec<str>) -> Server needs { std.sys.Host } fails { Failure } {
+pub fn Server.start(binary: str, log: str, options: Vec<str>) -> Server needs { std.sys.Host, std.os.Libc } fails { Failure } {
     start_server(binary, log, options)?
 }
 
-fn start_server(binary: str, log: str, options: Vec<str>) -> Server needs { std.sys.Host } fails { Failure } {
+fn start_server(binary: str, log: str, options: Vec<str>) -> Server needs { std.sys.Host, std.os.Libc } fails { Failure } {
     let secret = random_token(30)?
     let root = Key { name: "root", id: "root", access: "s0suite", secret: secret, token: "" }
     let port = free_port()
@@ -316,11 +316,11 @@ fn start_server(binary: str, log: str, options: Vec<str>) -> Server needs { std.
     Server { url, port, root, log: log.clone(), procs, proxy: .None }
 }
 
-pub fn Cluster.start(binary: str, log: str, folder: str, options: Vec<str>) -> Server needs { std.sys.Host, std.sys.Threads } fails { Failure } {
+pub fn Cluster.start(binary: str, log: str, folder: str, options: Vec<str>) -> Server needs { std.sys.Host, std.sys.Threads, std.os.Libc } fails { Failure } {
     start_cluster(binary, log, folder, options)?
 }
 
-fn start_cluster(binary: str, log: str, folder: str, options: Vec<str>) -> Server needs { std.sys.Host, std.sys.Threads } fails { Failure } {
+fn start_cluster(binary: str, log: str, folder: str, options: Vec<str>) -> Server needs { std.sys.Host, std.sys.Threads, std.os.Libc } fails { Failure } {
     let secret = random_token(30)?
     let root = Key { name: "root", id: "root", access: "s0suite", secret: secret, token: "" }
     let inside = [free_port(), free_port(), free_port()]
@@ -425,7 +425,7 @@ pub fn Servers.new(binary: str, out: str, on_disk: bool, cluster: bool) -> Serve
     Servers { binary: binary.clone(), out: out.clone(), on_disk, cluster, keys }
 }
 
-pub fn Servers.start(s: Servers, name: str, options: Vec<str>) -> Server needs { std.sys.Host, std.sys.Threads } fails { Failure } {
+pub fn Servers.start(s: Servers, name: str, options: Vec<str>) -> Server needs { std.sys.Host, std.sys.Threads, std.os.Libc } fails { Failure } {
     let log = "${s.out}/$name-server.log"
     let folder = "${s.out}/$name-data"
     if s.on_disk || s.cluster {
@@ -437,7 +437,7 @@ pub fn Servers.start(s: Servers, name: str, options: Vec<str>) -> Server needs {
     Server.start(s.binary, log, opts)?
 }
 
-pub fn make_user(url: str, root: Key, name: str, policy: str) -> Key needs { std.sys.Host } fails { Failure } {
+pub fn make_user(url: str, root: Key, name: str, policy: str) -> Key needs { std.sys.Host, std.os.Libc } fails { Failure } {
     let made = create_user(url, root, name)
     need_ok(made)?
     let id = user_id(made)
